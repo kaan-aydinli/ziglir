@@ -52,6 +52,42 @@ fn nv3_ut_read_file_cap(path: string, max_bytes: i64, out_len: *i64) -> *u8 {
     return buf
 }
 
+/// Read an entire file, or fail. Unlike nv3_ut_read_file_cap this cannot
+/// truncate: the size comes from the file itself (@lseek SEEK_END), the buffer is
+/// exactly that size, and a short read is an error rather than a shorter corpus.
+/// The capped path returned the first `max_bytes` of any larger file with nothing
+/// to distinguish "the corpus is 4 MiB" from "the corpus is 16 MiB and you just
+/// lost three quarters of it" - which is what the production training path did,
+/// so a 16 MB upload trained on 4 MB and still reported ok=1.
+fn nv3_ut_read_file_whole(path: string, out_len: *i64) -> *u8 {
+    out_len[0] = 0
+    if @string_len(path) == 0 or @string_eq(path, "-") { return 0 as *u8 }
+    let fd = @open(path, 0, 0)
+    if fd < 0 { return 0 as *u8 }
+    let size = @lseek(fd, 0, 2)
+    let _rw = @lseek(fd, 0, 0)
+    if size <= 0 { @close(fd) return 0 as *u8 }
+    let buf = @malloc(size)
+    if (buf as i64) == 0 { @close(fd) return 0 as *u8 }
+    var used: i64 = 0
+    while used < size {
+        let chunk = if (size - used) > 1048576 { 1048576 } else { size - used }
+        let got = @read(fd, @ptr_add(buf, used), chunk)
+        if got <= 0 { break }
+        used = used + got
+    }
+    @close(fd)
+    if used != size {
+        // Fail closed. A partial corpus is not a smaller corpus, it is a broken
+        // read, and training on it would publish a model that silently saw less
+        // than the operator uploaded.
+        @free(buf)
+        return 0 as *u8
+    }
+    out_len[0] = used
+    return buf
+}
+
 fn nv3_ut_next_line(buf: *u8, pos_box: *i64, total: i64) -> string {
     let start = pos_box[0]
     if start >= total { return "" }
@@ -126,14 +162,22 @@ fn nv3_ut_write_shard_meta(dir: string, num_docs: i64) {
     while k < 5 {
         let name = if k == 0 { n_stream } else if k == 1 { n_prov } else if k == 2 { n_reset } else if k == 3 { n_weight } else { n_docs }
         let path = dir + "/" + name
-        // SoA files are bounded by this trainer's own 4 MiB corpus cap:
-        // stream.bin/prov.bin <= ~4 MiB, reset.bit <= stream/8,
-        // weight.bin = 4 x stream <= 16 MiB, docs.idx is small. A 32 MiB read
-        // cap therefore covers every file the trainer can emit. The old
-        // 8 MiB cap silently truncated weight.bin for corpora above ~2 MiB
-        // and published a wrong byte_length plus a prefix-only sha256 in
-        // shard_meta.json (found by the 3.95 MB E2E corpus: declared
-        // 8388608 vs actual 15569536).
+        // `@sha256` is one-shot, so a digest needs the whole file in one
+        // contiguous buffer - hence a read cap here. The old justification for
+        // this number ("SoA files are bounded by the trainer's 4 MiB corpus cap")
+        // is gone: the corpus is no longer capped, so weight.bin (= 4 x stream)
+        // can exceed 32 MiB. What stays true is the failure mode, which is loud
+        // and fail-closed rather than silently wrong - the entry is omitted from
+        // shard_meta.json with `shard_meta_omitted=` printed, never published with
+        // a prefix digest. (The 8 MiB cap this replaced did exactly that: it
+        // truncated weight.bin above ~2 MiB and published a wrong byte_length plus
+        // a prefix-only sha256, found by the 3.95 MB E2E corpus: declared
+        // 8388608 vs actual 15569536.)
+        //
+        // Raising the cap is not the fix - it only moves the number, and reading a
+        // 4x-corpus file into RAM would push peak memory well above main_buf. The
+        // fix is a streaming digest (init/update/final), which needs an
+        // incremental `@sha256`; tracked in ai/SCALABILITY_REPORT.md section 4.
         let fb = nv3_ut_read_file_cap(path, 33554432, nb)
         if (fb as i64) != 0 {
             if nb[0] >= 33554432 {
@@ -202,7 +246,13 @@ fn main() -> i64 {
     }
 
     let len_box = @malloc(16) as *i64
-    let main_buf = nv3_ut_read_file_cap(in_txt, 4194304, len_box)
+    // The whole corpus, not a 4 MiB prefix of it. The graph ingester's own
+    // capacity is dynamic now (see noema_v3_nv3g.lir), so the only bound left on
+    // what the model learns from an upload is the memory needed to hold the text
+    // and its graph - and if that is not available this fails with
+    // error=failed_to_read_input_txt instead of training on a quarter of the
+    // upload and reporting success.
+    let main_buf = nv3_ut_read_file_whole(in_txt, len_box)
     let main_len = len_box[0]
     if main_len <= 0 or (main_buf as i64) == 0 {
         @free(len_box as *u8) @free(in_cfg)
@@ -260,8 +310,9 @@ fn main() -> i64 {
     // error. nv3_stream_pack_shards reads the ENTIRE file through a fixed NV3_UT_STREAM_CHUNK
     // window (O(chunk) memory, independent of corpus size) and fans out to out_soa/shard_N,
     // the format nv3_mt_train_multishard_npg / nv3_soa_stream_window already consume.
-    // The graph/NPG model still trains on the bounded main_buf sample because the model
-    // itself is fixed-capacity (NV3_SYN_MAX_ATOMS/TOPICS); only the DATA store scales here.
+    // The graph/NPG model and the DATA store both scale now: the ingester's atom,
+    // arena, token, topic and hash tables grow on demand (noema_v3_nv3g.lir), and
+    // main_buf is the whole corpus rather than a capped prefix of it.
     var soa_docs: i64 = 0
     if @string_len(out_soa) > 0 and @string_eq(out_soa, "-") == false {
         let _mk = @mkdir(out_soa, 493)
@@ -396,6 +447,14 @@ fn main() -> i64 {
     print("anti_verbatim_audit_ok=") printInt(av_ok)
     print("probe_emitted_bytes=") printInt(p_emit)
     print("soa_docs=") printInt(soa_docs)
+    // Ingest telemetry from the graph builder: how much text was learned, which
+    // of its structures had to grow to learn it, and how much was lost. A
+    // non-zero ingest_loss means the machine ran out of memory mid-corpus; a
+    // non-zero ingest_flags means the corpus outgrew the initial allocation,
+    // which used to be the point where data was dropped without a word.
+    print("corpus_bytes=") printInt(main_len)
+    print("ingest_flags=") printInt(gh[26])
+    print("ingest_loss=") printInt(gh[27])
 
     nv3_syn_graph_free(gh)
     @free(main_buf) @free(len_box as *u8) @free(in_cfg)
