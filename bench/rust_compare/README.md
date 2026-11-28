@@ -152,6 +152,48 @@ operand. Ten instructions per point, 21% off the wall clock (11.53 -> 9.41 ms),
 ratio 1.83 -> 1.50 - and the first check still traps, which the out-of-chunk
 regression test pins at all three optimisation levels.
 
+Where sieve's remaining 1.43 actually is
+-----------------------------------------
+
+The whole row is one loop. Marking composites runs about six million times per
+pass - `sum(n/p)` over the primes below `sqrt(n)` - and its body is nine
+instructions, five of which are the bounds check and the `lea` that feeds it:
+
+    lea (%rbx,%r12,1),%rax ; cmp chunk_lo,%rax ; jb cold
+                           ; cmp chunk_hi,%rax ; ja cold
+    movb $0x0,(%rax) ; add %rsi,%r12 ; cmp $0x1e8480,%r12 ; jle top
+
+The counting loop beside it has no check at all - six instructions, folded
+address included - because its stride is the constant 1 and its trip count is
+known, so span hoisting proves `[sieve, sieve + limit]` and emits one guard
+outside. The marking loop's stride is `p`, a runtime value, and the span
+hoisting arithmetic reaches its bound as `init + stride * (trips - 1)`, which
+needs both.
+
+Neither is actually required. The loop's own exit test bounds the index: the
+store runs only where `m <= limit`, the buffer is `malloc(limit + 1)`, and `m`
+starts at `p * p >= 0`, so every address it touches is in
+`[sieve, sieve + limit]` regardless of what `p` is. The proof that is missing is
+not a span computation but a sign proof on the step - `m += p` only stays inside
+`[init, limit]` if `p > 0`, and `p` is itself an induction variable two loops
+out, starting at 2 and stepping by 1. That is a small range analysis over
+nested induction variables, and it is the difference between sieve at 1.43 and
+something near 1.1, worth roughly two points of geomean on its own. It is
+deliberately not attempted yet: a wrong sign proof here is a silent
+out-of-bounds write, which is the one failure mode this backend has no runtime
+backstop for once the check is gone.
+
+A cheaper second-order item is visible in the counting loop. Its step cannot run
+in place, because the folded load reads the index register at the load, so the
+allocator emits `lea 0x1(%rdi),%r12` + `mov %r12,%rdi` where `add $0x1,%rdi`
+would do - two instructions and a two-cycle loop-carried chain instead of one
+and one. Flipping it means incrementing first and letting the fold absorb the
+step as a negative displacement (`movzbq -0x1(%rbx,%r12,1)`), which is sound
+and which `foldWindowAdjust` already knows how to express in the other
+direction. Ten million iterations here, and the same shape in most of the other
+workloads, but it is a throughput win on loops that are usually memory-bound, so
+it needs measuring before it is believed.
+
 The general lesson is the one worth keeping: the backend is now close enough to
 the twins that per-loop instruction counts no longer point at the gap. Find it
 by disassembling both sides and counting instructions per *iteration of the
