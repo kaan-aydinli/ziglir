@@ -279,6 +279,12 @@ pub const IRCodegen = struct {
     vreg_fold_idx: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
     vreg_fold_scale: [MAX_VREGS]u8 = .{0} ** MAX_VREGS,
     vreg_fold_disp: [MAX_VREGS]i32 = .{0} ** MAX_VREGS,
+    /// Set when the folded access is a byte access rather than a 64-bit one, so
+    /// the emitter picks `movzbl`/`movb` instead of `mov`. Decided together with
+    /// the rest of the fold in planAddrFolds and read only by
+    /// emitFoldedMemAccess; the two can never disagree about the width because
+    /// there is one table.
+    vreg_fold_byte: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
     /// A vreg whose defining instruction is folded into a memory operand and
     /// therefore must not be emitted at all.
     vreg_fold_away: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
@@ -1092,6 +1098,84 @@ pub const IRCodegen = struct {
         }
     }
 
+    /// `movzbl disp(base,index,scale), dst` - the folded byte load. REX.W is
+    /// what makes the zero-extension 64-bit wide, and REX.R/X/B reach r8..r15;
+    /// the source is a memory operand, so the legacy high-byte registers
+    /// (ah/ch/dh/bh, which an REX-less encoding would select for 4..7) cannot
+    /// appear here.
+    fn emitMemLoadByteIdxScaleDisp(self: *IRCodegen, dst: u8, base: u8, idx: u8, scale_log2: u2, disp: i32) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x48; // REX.W: movzbl zero-extends all the way to 64 bits
+        if (dst >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0x0F);
+        self.emit8(0xB6);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// `movb src, disp(base,index,scale)` - the store twin. Here `src` *is* an
+    /// 8-bit register operand, so REX is emitted unconditionally: without it a
+    /// `src` of 4..7 would store ah/ch/dh/bh instead of spl/bpl/sil/dil.
+    fn emitMemStoreByteIdxScaleDisp(self: *IRCodegen, base: u8, idx: u8, scale_log2: u2, disp: i32, src: u8) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x40;
+        if (src >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0x88);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// `movb $imm8, disp(base,index,scale)` - a byte store of a constant with a
+    /// folded address, which is what a buffer-clearing loop wants: one
+    /// instruction, no register holding the value and none holding the address.
+    fn emitMemStoreByteImmIdxScaleDisp(self: *IRCodegen, base: u8, idx: u8, scale_log2: u2, disp: i32, imm8: u8) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x40;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0xC6);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04); // ModRM mod=00 reg=0 rm=SIB
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44);
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84);
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+        self.emit8(imm8);
+    }
+
     fn emitMemStoreByteImm(self: *IRCodegen, base: u8, imm8: u8) void {
         if (base >= 8) self.emit8(0x41);
         self.emit8(0xC6);
@@ -1146,16 +1230,22 @@ pub const IRCodegen = struct {
     }
 
     /// `instReadsVreg`, extended with the operands a planned address fold moves
-    /// to the access site. A folded `@read_u64`/`@write_u64` reads its base and
-    /// its index where the *access* sits, not where the `@ptr_add` it replaced
-    /// sat, and neither vreg appears in the access's `args` - so a scan that
-    /// only reads the IR operands concludes an access does not touch a vreg it
-    /// is about to read out of a SIB operand. The live-range builder has the
-    /// same exception for the same reason; this is its read-side twin.
+    /// to the access site. A folded `@read_u64`/`@write_u64`/`@read_u8`/
+    /// `@write_u8` reads its base and its index where the *access* sits, not
+    /// where the `@ptr_add` it replaced sat, and neither vreg appears in the
+    /// access's `args` - so a scan that only reads the IR operands concludes an
+    /// access does not touch a vreg it is about to read out of a SIB operand.
+    /// The live-range builder has the same exception for the same reason; this
+    /// is its read-side twin.
     fn instReadsVregFolded(self: *const IRCodegen, inst: IRInst, v: u16) bool {
         if (v == 0) return false;
         if (instReadsVreg(inst, v)) return true;
-        if ((inst.op == .call_read_u64 or inst.op == .call_write_u64) and inst.arg_count >= 1) {
+        // Which ops can fold is decided once, in planAddrFolds; `fa` has a
+        // non-zero entry exactly when this access is one of them. Testing the
+        // table rather than an op list here means a newly foldable width cannot
+        // be read by the emitter while this scan still believes the access
+        // leaves the vreg alone.
+        if (inst.arg_count >= 1) {
             const fa = inst.args[0];
             if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
                 if (self.vreg_fold_base[fa] == v or self.vreg_fold_idx[fa] == v) return true;
@@ -1681,6 +1771,81 @@ pub const IRCodegen = struct {
         return null;
     }
 
+    /// The index of the instruction in `blk` that defines `v` strictly before
+    /// `before`, or null if there is none. Only used for vregs whose single
+    /// definition singleDefBefore has already established.
+    fn defIndexOf(blk: *const IRBlock, v: u16, before: usize) ?usize {
+        if (v == 0) return null;
+        for (0..@min(before, blk.inst_count)) |oi| {
+            if (blk.insts[oi].dest == v) return oi;
+        }
+        return null;
+    }
+
+    /// rotateLoops moves the induction-variable step to the top of the body, so
+    /// between the `call_ptr_add` that formed the address and the access that
+    /// folds it the offset register can already have moved on:
+    ///
+    ///     addr = @ptr_add(sieve, q)   // wants q
+    ///     q = q + 1                   // the register now holds q+1
+    ///     count += @read_u8(addr)     // folds against the register => q+1
+    ///
+    /// Folding naively there reads one element late, which is both a wrong
+    /// answer and a read one past the span the bounds-hoist guard proved.
+    ///
+    /// Only one shape can be compensated. When the window redefines the offset
+    /// itself as `idx = idx + c`, the register the access reads holds idx+c no
+    /// matter how the allocator placed it, and the wanted address
+    /// `[base + (idx_new - c)*scale]` is `[base + idx_new*scale - c*scale]`, so
+    /// the displacement absorbs the drift exactly.
+    ///
+    /// An instruction that merely *reads* the offset needs no reaction here,
+    /// however tempting it looks. Out of SSA the step usually arrives as
+    ///
+    ///     addr = @ptr_add(a, q)
+    ///     t = q + 1          // a different vreg, dead at the copy below
+    ///     v = @read_u8(addr)
+    ///     q = t
+    ///
+    /// and since `t` is a two-address add of `q` with no later reader of `q`,
+    /// the allocator would like to run it in place on q's own register - which
+    /// would leave the access reading q+1. What stops it is not this scan but
+    /// instReadsVregFolded: the folded access counts as a reader of the offset
+    /// at its own position, so the in-place alias is refused and `t` gets a
+    /// register of its own. Live ranges cover the rest, because the offset
+    /// stays live to the access. Refusing the fold here as well would only
+    /// throw away the win: measured on a 64-bit accumulate-and-step loop, it
+    /// cost both of the loop's folded accesses and left the shift and the add
+    /// standing. The base, which nothing else guards, is never allowed to move.
+    ///
+    /// Returns the displacement correction to add, or null to refuse the fold.
+    fn foldWindowAdjust(self: *const IRCodegen, blk: *const IRBlock, from: usize, to: usize, base: u16, idx: u16, scale: u8) ?i32 {
+        var drift: i64 = 0;
+        var ii = from + 1;
+        while (ii < to) : (ii += 1) {
+            const inst = blk.insts[ii];
+            const d = inst.dest;
+            if (d == base) return null;
+            if (idx == 0) continue;
+            if (d != idx) continue;
+            // The offset itself is redefined here, so the register the access
+            // reads holds the new value; only a constant step can be undone.
+            if (inst.op != .add) return null;
+            const a = inst.src1;
+            const b = inst.src2;
+            if (a == idx and b > 0 and b < MAX_VREGS and self.vreg_const_known[b]) {
+                drift += @as(i64, @bitCast(self.vreg_const_imm[b]));
+            } else if (b == idx and a > 0 and a < MAX_VREGS and self.vreg_const_known[a]) {
+                drift += @as(i64, @bitCast(self.vreg_const_imm[a]));
+            } else return null;
+        }
+        if (drift == 0) return 0;
+        const scaled: i64 = drift << @intCast(scale);
+        const back: i64 = -scaled;
+        if (back < std.math.minInt(i32) or back > std.math.maxInt(i32)) return null;
+        return @intCast(back);
+    }
+
     /// Decide every addressing-mode fold in this function.
     fn planAddrFolds(self: *IRCodegen, ir_fn: *const IRFn, fused: *[MAX_VREGS]bool) void {
         const n: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
@@ -1689,6 +1854,7 @@ pub const IRCodegen = struct {
         @memset(self.vreg_fold_scale[0..n], 0);
         @memset(self.vreg_fold_disp[0..n], 0);
         @memset(self.vreg_fold_away[0..n], false);
+        @memset(self.vreg_fold_byte[0..n], false);
 
         var use_cnt: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
         countVregUses(ir_fn, &use_cnt);
@@ -1701,11 +1867,18 @@ pub const IRCodegen = struct {
             const blk = &ir_fn.blocks[bi];
             for (0..blk.inst_count) |ii| {
                 const acc = blk.insts[ii];
-                // Only the 64-bit forms: every buffer benchmark uses them, and
-                // one width keeps the encoding table small enough to audit.
-                if (acc.op != .call_read_u64 and acc.op != .call_write_u64) continue;
+                // The 64-bit forms and the byte forms. Both address memory, so
+                // both have an addressing mode to fold into; a byte load with an
+                // index is exactly `movzbl disp(base,index,scale)`. The u32
+                // forms stay out because nothing in the corpus uses them and
+                // every width added here is another encoding to audit.
+                const is_byte: bool = switch (acc.op) {
+                    .call_read_byte, .call_write_byte => true,
+                    .call_read_u64, .call_write_u64 => false,
+                    else => continue,
+                };
                 if (acc.arg_count < 1) continue;
-                if (acc.op == .call_write_u64 and acc.arg_count < 2) continue;
+                if ((acc.op == .call_write_u64 or acc.op == .call_write_byte) and acc.arg_count < 2) continue;
                 const addr = acc.args[0];
                 if (addr == 0 or addr >= MAX_VREGS) continue;
                 // One reader only. Anything else still needs the pointer as a
@@ -1722,7 +1895,12 @@ pub const IRCodegen = struct {
                 var idx: u16 = off;
                 var scale: u8 = 0;
                 var disp: i32 = 0;
+                var consumed_off = false;
                 if (off < MAX_VREGS and self.vreg_const_known[off]) {
+                    // A byte access folded onto a constant offset would need a
+                    // base+disp byte encoding for no real gain (the pointer is
+                    // loop-invariant anyway), so leave that shape unfolded.
+                    if (is_byte) continue;
                     // A constant offset is a displacement, not an index.
                     const cv = self.vreg_const_imm[off];
                     if (!fitsI32NonMin(cv)) continue;
@@ -1759,14 +1937,37 @@ pub const IRCodegen = struct {
                     if (src > 0 and src < MAX_VREGS and src != base) {
                         idx = src;
                         scale = sh;
-                        folded_off_uses[off] +|= 1;
+                        // Not recorded yet: the window check below can still
+                        // refuse this fold, and an offset counted as consumed
+                        // by a fold that never happened is dropped by the
+                        // second sweep while the unfolded `call_ptr_add` still
+                        // needs it - the store then adds a zero offset.
+                        consumed_off = true;
                     }
                 }
+
+                // The fold reads base and idx at the *access*, not where the
+                // pointer expression sat. Walk the window in between: refuse if
+                // the base moved or the offset moved by anything but a constant
+                // step, and otherwise let the displacement absorb that step.
+                const pa_ii = defIndexOf(blk, addr, ii) orelse continue;
+                var win = pa_ii;
+                if (idx != 0 and idx != off) {
+                    // The index is the pre-shift value, read by the shift that
+                    // defined `off`, which sits at or before the `call_ptr_add`.
+                    if (defIndexOf(blk, off, ii)) |sd_ii| win = @min(win, sd_ii);
+                }
+                const adj = self.foldWindowAdjust(blk, win, ii, base, idx, scale) orelse continue;
+                const disp_sum: i64 = @as(i64, disp) + @as(i64, adj);
+                if (disp_sum < std.math.minInt(i32) or disp_sum > std.math.maxInt(i32)) continue;
+                disp = @intCast(disp_sum);
+                if (consumed_off) folded_off_uses[off] +|= 1;
 
                 self.vreg_fold_base[addr] = base;
                 self.vreg_fold_idx[addr] = idx;
                 self.vreg_fold_scale[addr] = scale;
                 self.vreg_fold_disp[addr] = disp;
+                self.vreg_fold_byte[addr] = is_byte;
                 self.vreg_fold_away[addr] = true;
                 fused[addr] = true;
             }
@@ -1819,8 +2020,9 @@ pub const IRCodegen = struct {
         return s;
     }
 
-    /// Emit a 64-bit access whose address planAddrFolds folded. Returns false when
-    /// this access is not folded, so the caller runs its ordinary path.
+    /// Emit an access whose address planAddrFolds folded, at the width the plan
+    /// recorded (64-bit or byte). Returns false when this access is not folded,
+    /// so the caller runs its ordinary path.
     fn emitFoldedMemAccess(self: *IRCodegen, inst: IRInst, is_write: bool) bool {
         if (inst.arg_count < 1) return false;
         const addr = inst.args[0];
@@ -1831,16 +2033,25 @@ pub const IRCodegen = struct {
         const idx_v = self.vreg_fold_idx[addr];
         const scale: u2 = @intCast(self.vreg_fold_scale[addr]);
         const disp = self.vreg_fold_disp[addr];
+        const is_byte = self.vreg_fold_byte[addr];
 
         var taken: u16 = 0;
         const base_reg = self.foldOperandReg(base_v, &taken);
         // rsp is not in any allocator pool and not in the scratch list, so it
         // can never come back as an index; emitMemLoadIdxScaleDisp asserts the
         // same invariant the unfolded paths already rely on.
-        const idx_reg: u8 = if (idx_v != 0) self.foldOperandReg(idx_v, &taken) else 0;
+        // NO_REG, not 0, marks "this access has no index register". rax is
+        // register 0 and it is the first scratch pickScratchReg offers, so an
+        // index that has to be reloaded from a spill slot arrives here *as* 0.
+        // Testing the register for 0 instead of the vreg silently dropped the
+        // index and emitted `mov (%base)` for `base[idx]` - a wrong element and
+        // no trap, because the address is still inside its chunk. The checked
+        // path below never had this bug: it branches on `idx_v`, not on the
+        // register.
+        const idx_reg: u8 = if (idx_v != 0) self.foldOperandReg(idx_v, &taken) else NO_REG;
 
         var mem_base = base_reg;
-        var mem_idx: u8 = idx_reg;
+        var mem_idx: u8 = idx_reg; // NO_REG when the access has no index
         var mem_scale: u2 = scale;
         var mem_disp = disp;
         if (!inst.unchecked_access) {
@@ -1854,9 +2065,9 @@ pub const IRCodegen = struct {
             } else {
                 self.emitLeaRegIdxScaleDisp(probe, base_reg, idx_reg, scale, disp);
             }
-            self.emitPtrTrapN(probe, 8);
+            self.emitPtrTrapN(probe, if (is_byte) 1 else 8);
             mem_base = probe;
-            mem_idx = 0;
+            mem_idx = NO_REG;
             mem_scale = 0;
             mem_disp = 0;
             taken = @as(u16, 1) << @intCast(probe);
@@ -1864,7 +2075,13 @@ pub const IRCodegen = struct {
 
         if (!is_write) {
             const dst_reg: u8 = self.vregPhys(inst.dest) orelse self.pickScratchReg(taken);
-            if (mem_idx == 0) {
+            if (is_byte) {
+                if (mem_idx == NO_REG) {
+                    self.emitMemLoadByte(dst_reg, mem_base);
+                } else {
+                    self.emitMemLoadByteIdxScaleDisp(dst_reg, mem_base, mem_idx, mem_scale, mem_disp);
+                }
+            } else if (mem_idx == NO_REG) {
                 self.emitMemLoadDisp(dst_reg, mem_base, mem_disp);
             } else {
                 self.emitMemLoadIdxScaleDisp(dst_reg, mem_base, mem_idx, mem_scale, mem_disp);
@@ -1874,17 +2091,35 @@ pub const IRCodegen = struct {
         }
 
         const val_v = inst.args[1];
-        var val_reg: u8 = NO_REG;
-        if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
-        if (val_reg == NO_REG) {
-            val_reg = self.pickScratchReg(taken);
-            taken |= @as(u16, 1) << @intCast(val_reg);
-            self.loadVregToReg(val_v, val_reg);
-        }
-        if (mem_idx == 0) {
-            self.emitMemStoreDisp(mem_base, val_reg, mem_disp);
+        // A byte store of a constant needs no register for the value at all:
+        // `movb $imm8, disp(base,index,scale)` is one instruction. Buffer
+        // clearing - the marking loops of 03_sieve - is exactly this shape.
+        if (is_byte and val_v > 0 and val_v < MAX_VREGS and self.vreg_const_known[val_v]) {
+            const imm8: u8 = @truncate(@as(u64, @bitCast(self.vreg_const_imm[val_v])));
+            if (mem_idx == NO_REG) {
+                self.emitMemStoreByteImm(mem_base, imm8);
+            } else {
+                self.emitMemStoreByteImmIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, imm8);
+            }
         } else {
-            self.emitMemStoreIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+            var val_reg: u8 = NO_REG;
+            if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
+            if (val_reg == NO_REG) {
+                val_reg = self.pickScratchReg(taken);
+                taken |= @as(u16, 1) << @intCast(val_reg);
+                self.loadVregToReg(val_v, val_reg);
+            }
+            if (is_byte) {
+                if (mem_idx == NO_REG) {
+                    self.emitMemStoreByte(mem_base, val_reg);
+                } else {
+                    self.emitMemStoreByteIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                }
+            } else if (mem_idx == NO_REG) {
+                self.emitMemStoreDisp(mem_base, val_reg, mem_disp);
+            } else {
+                self.emitMemStoreIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+            }
         }
         if (inst.dest != 0) {
             if (self.vregPhys(inst.dest)) |dr| {
@@ -2176,7 +2411,10 @@ pub const IRCodegen = struct {
                 // hand that register to the instruction in between. Extending
                 // both operands to the access is what keeps the folded form
                 // reading the values it was planned against.
-                if ((inst.op == .call_read_u64 or inst.op == .call_write_u64) and inst.arg_count >= 1) {
+                // Deliberately keyed on the fold table, not on an op list: the
+                // emitter folds whatever planAddrFolds marked, so the live
+                // ranges have to cover exactly that set and no less.
+                if (inst.arg_count >= 1) {
                     const fa = inst.args[0];
                     if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
                         const fold_ops = [2]u16{ self.vreg_fold_base[fa], self.vreg_fold_idx[fa] };
@@ -5522,16 +5760,18 @@ pub const IRCodegen = struct {
                 self.compileRegBinOp(add_inst);
             },
             .call_read_byte => {
-                const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
-                    self.loadVregToReg(inst.args[0], 0);
-                    break :blk 0;
-                };
-                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 1);
-                const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
-                self.emitMemLoadByte(dst_reg, ptr_reg);
-                if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                if (!self.emitFoldedMemAccess(inst, false)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 1);
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                    self.emitMemLoadByte(dst_reg, ptr_reg);
+                    if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                }
             },
-            .call_write_byte => {
+            .call_write_byte => if (self.emitFoldedMemAccess(inst, true)) {} else {
                 const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
                     self.loadVregToReg(inst.args[0], 0);
                     break :blk 0;
@@ -7057,9 +7297,40 @@ pub const IRCodegen = struct {
 
             // ── Portable Bitwise Operations ──
             .call_popcount => {
-                // Baseline x86-64 SWAR popcount (does not require POPCNT CPUID)
-                self.loadVregToReg(inst.args[0], 0);
                 if (self.cpu_popcnt) {
+                    // `popcnt r64, r/m64` takes any two registers, so the count
+                    // can land straight in the register the allocator gave the
+                    // result and read straight from the one holding the
+                    // argument. The old form routed both through rax, which cost
+                    // a move on each side of a single instruction:
+                    //
+                    //     mov %rsi,%rax ; popcnt %rax,%rax ; mov %rax,%r10
+                    //     popcnt %rsi,%r10
+                    //
+                    // In 08_bitmix that is two of the hot loop's twenty-two
+                    // instructions, twenty million times. The CPUID gate, the
+                    // fail-closed guard in emitStartStub and the --cpu=baseline
+                    // opt-out below are untouched: this only re-encodes the
+                    // operands of an instruction that was already guarded.
+                    const src_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    // No register of its own: count into rax, or into rcx when
+                    // rax already holds the argument, and let the store below
+                    // put the result where it belongs.
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse if (src_reg == 0) 1 else 0;
+                    self.emit8(0xF3);
+                    self.emitRex(dst_reg, src_reg);
+                    self.emit8(0x0F);
+                    self.emit8(0xB8);
+                    self.emitModRM(3, dst_reg, src_reg);
+                    if (inst.dest != 0 and self.vregPhys(inst.dest) == null) {
+                        self.storeRegToVreg(dst_reg, inst.dest);
+                    }
+                } else {
+                    // Baseline x86-64 SWAR popcount (does not require POPCNT CPUID)
+                    self.loadVregToReg(inst.args[0], 0);
                     // popcnt rax, rax — F3 48 0F B8 C0. One instruction with
                     // 3-cycle latency replaces the 21-instruction SWAR sequence
                     // below, four of whose `movabs` operands are loop-invariant
@@ -7076,12 +7347,6 @@ pub const IRCodegen = struct {
                     // instruction can never appear in a binary that might meet a
                     // CPU without it. --cpu=baseline keeps the SWAR form for a
                     // portable artifact.
-                    self.emit8(0xF3);
-                    self.emit8(0x48);
-                    self.emit8(0x0F);
-                    self.emit8(0xB8);
-                    self.emit8(0xC0); // ModRM mod=3 reg=rax rm=rax
-                } else {
                     self.movRegReg(1, 0);
                     self.emit8(0x48);
                     self.emit8(0xD1);
@@ -7129,8 +7394,8 @@ pub const IRCodegen = struct {
                     self.emit8(0xC1);
                     self.emit8(0xE8);
                     self.emit8(56); // shr rax, 56
+                    if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
                 }
-                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
             .call_clz => {
                 self.loadVregToReg(inst.args[0], 1);

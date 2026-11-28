@@ -5468,6 +5468,304 @@ test "an in-place update may not clobber an index a folded access still reads" {
     }
 }
 
+test "a folded byte access reads the byte its pointer expression named" {
+    // The byte twins of `@read_u64`/`@write_u64` fold into the addressing mode
+    // too - `movzbl (%r12,%r9,8)` instead of a `lea` plus a load - and folding
+    // them exposed the same hazard the test above pins, from the other side.
+    // instReadsVregFolded and the live-range builder both used to recognise a
+    // folded access by an op list naming only the 64-bit pair, so a byte access
+    // was planned as reading its base and index at the access while every scan
+    // that has to know about that still believed it read nothing. The
+    // allocator then ran `nxt = k + 1` in place on k's register, before the
+    // load, and the load read the next element.
+    //
+    // Measured with the 64-bit-only gate restored, this program printed
+    // 192 384 576 283 190 96 326 at -O2 - the last number is the scaled-index
+    // sum, 326 instead of 198, from reading b[8], b[16], ... one slot late -
+    // and at -O1 it died on the bounds trap (SIGILL) with no output at all,
+    // because the same drift walked the address out of its chunk. Both scans
+    // now key on the fold table rather than an op list, so a width that can
+    // fold is a width they account for.
+    //
+    // The expected values are the arithmetic of the program, not of either
+    // backend: every byte of `a` is 2, so the sums over 96 elements are 192,
+    // 384 and 576; sum(q % 7) for q in 0..95 is 13 full cycles of 21 plus
+    // 0+1+2+3+4 = 283; sum(q % 5) is 19 cycles of 10 plus 0 = 190; the loop
+    // runs 96 times; and b holds 3*k at byte 8*k, so the scaled reads sum to
+    // 3 * sum(0..11) = 198.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(96)
+        \\    if a == 0 as *u8 { return 1 }
+        \\    let b = @malloc(96)
+        \\    if b == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 96 {
+        \\        @write_u8(@ptr_add(a, i), 2)
+        \\        i += 1
+        \\    }
+        \\    var j: i64 = 0
+        \\    while j < 12 {
+        \\        @write_u8(@ptr_add(b, j * 8), (j * 3) as u8)
+        \\        j += 1
+        \\    }
+        \\    var s0: i64 = 0
+        \\    var s1: i64 = 0
+        \\    var s2: i64 = 0
+        \\    var s3: i64 = 0
+        \\    var s4: i64 = 0
+        \\    var s5: i64 = 0
+        \\    var q: i64 = 0
+        \\    while q < 96 {
+        \\        let p = @ptr_add(a, q)
+        \\        let nxt = q + 1
+        \\        let v = @read_u8(p) as i64
+        \\        s0 += v
+        \\        s1 += v * 2
+        \\        s2 += v * 3
+        \\        s3 += q % 7
+        \\        s4 += q % 5
+        \\        s5 += 1
+        \\        q = nxt
+        \\    }
+        \\    var t: i64 = 0
+        \\    var k: i64 = 0
+        \\    while k < 12 {
+        \\        let pb = @ptr_add(b, k * 8)
+        \\        let kn = k + 1
+        \\        t += @read_u8(pb) as i64
+        \\        k = kn
+        \\    }
+        \\    printInt(s0)
+        \\    printInt(s1)
+        \\    printInt(s2)
+        \\    printInt(s3)
+        \\    printInt(s4)
+        \\    printInt(s5)
+        \\    printInt(t)
+        \\    @free(a)
+        \\    @free(b)
+        \\    return 0
+        \\}
+    ;
+    const expected = "192\n384\n576\n283\n190\n96\n198\n";
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "bytefold_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings(expected, res.stdout);
+    }
+}
+
+test "a folded access whose index was spilled keeps its index" {
+    // A folded access reads its base and its index where the access sits, and
+    // when either operand has no register of its own - because the function is
+    // big enough that the allocator spilled it - the emitter reloads it into a
+    // scratch. pickScratchReg offers rax first, and rax is register *0*, which
+    // is also how the emitter spelled "this access has no index at all". So a
+    // spilled index arrived as 0, the no-index branch was taken, and
+    // `buf[(off + j) * 8]` was emitted as a plain `mov (%base)`: every
+    // iteration read element 0.
+    //
+    // Nothing traps, because element 0 is inside the chunk, and the checked
+    // path was immune - it branches on the offset *vreg*, not on the register
+    // the offset ended up in. Only accesses whose bounds check the span hoist
+    // already lifted out of the loop take the branch that was wrong, which is
+    // why this needs twelve live accumulators: the pressure both spills the
+    // index and gets the loop hoisted.
+    //
+    // Measured before the fix, at -O2 the 64-bit case printed 1008 and the byte
+    // case printed 100. Both are exactly the arithmetic of reading element 0 on
+    // every iteration: with v = buf[0] = 1 the twelve terms sum to 16 + j, so
+    // 32 iterations give 16*32 + 496 = 1008; with v = buf[0] = 0 they sum to 1
+    // per iteration, so 100 iterations give 100. -O0 and -O1 do not fold and
+    // were always right.
+    const cases = .{
+        .{ .tag = "u64", .expected = "19801\n", .src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(512)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var w: i64 = 0
+        \\    while w < 64 {
+        \\        @write_u64(@ptr_add(buf, w * 8), w + 1)
+        \\        w += 1
+        \\    }
+        \\    var a0: i64 = 0
+        \\    var a1: i64 = 0
+        \\    var a2: i64 = 0
+        \\    var a3: i64 = 0
+        \\    var a4: i64 = 0
+        \\    var a5: i64 = 0
+        \\    var a6: i64 = 0
+        \\    var a7: i64 = 0
+        \\    var a8: i64 = 0
+        \\    var a9: i64 = 0
+        \\    var a10: i64 = 0
+        \\    var a11: i64 = 0
+        \\    var off: i64 = 2
+        \\    var j: i64 = 0
+        \\    while j < 32 {
+        \\        let p = @ptr_add(buf, (off + j) * 8)
+        \\        let v = @read_u64(p) as i64
+        \\        a0 += v
+        \\        a1 += v + 1
+        \\        a2 += v * 2
+        \\        a3 += v * 3
+        \\        a4 += v - j
+        \\        a5 += v + j
+        \\        a6 += v % 7
+        \\        a7 += v % 5
+        \\        a8 += v * j
+        \\        a9 += v - off
+        \\        a10 += v + off
+        \\        a11 += v * off
+        \\        j += 1
+        \\    }
+        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+        },
+        .{ .tag = "u8", .expected = "19099\n", .src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(512)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var w: i64 = 0
+        \\    while w < 200 {
+        \\        @write_u8(@ptr_add(buf, w), (w % 7) as u8)
+        \\        w += 1
+        \\    }
+        \\    var a0: i64 = 0
+        \\    var a1: i64 = 0
+        \\    var a2: i64 = 0
+        \\    var a3: i64 = 0
+        \\    var a4: i64 = 0
+        \\    var a5: i64 = 0
+        \\    var a6: i64 = 0
+        \\    var a7: i64 = 0
+        \\    var a8: i64 = 0
+        \\    var a9: i64 = 0
+        \\    var a10: i64 = 0
+        \\    var a11: i64 = 0
+        \\    var off: i64 = 2
+        \\    var j: i64 = 0
+        \\    while j < 100 {
+        \\        let p = @ptr_add(buf, off + j)
+        \\        let v = @read_u8(p) as i64
+        \\        a0 += v
+        \\        a1 += v + 1
+        \\        a2 += v * 2
+        \\        a3 += v * 3
+        \\        a4 += v - j
+        \\        a5 += v + j
+        \\        a6 += v % 7
+        \\        a7 += v % 5
+        \\        a8 += v * j
+        \\        a9 += v - off
+        \\        a10 += v + off
+        \\        a11 += v * off
+        \\        j += 1
+        \\    }
+        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+        },
+    };
+    inline for (cases) |c| {
+        inline for (.{ .O0, .O1, .O2 }) |lvl| {
+            const elf = try compileSourceWithOpt(c.src, lvl);
+            defer std.testing.allocator.free(elf);
+            const res = try runElfCapture(std.testing.allocator, elf, "spillidx_" ++ c.tag ++ "_" ++ @tagName(lvl));
+            defer std.testing.allocator.free(res.stdout);
+            try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+            try std.testing.expectEqualStrings(c.expected, res.stdout);
+        }
+    }
+}
+
+test "a folded byte access encodes every base and index register it can get" {
+    // The folded byte encodings are new machine code: `movzbl`/`movb` with a
+    // SIB byte, a REX prefix that has to be present even when it looks
+    // redundant, and the mod=01 form that rbp and r13 force because a base
+    // field of 101 with mod=00 means "no base at all". A wrong REX bit picks a
+    // different register rather than faulting, so the failure is a plausible
+    // wrong number, not a crash.
+    //
+    // Four buffers kept live across one loop body is enough pressure for the
+    // allocator to place the bases in rbx, r12, r13 and r14 at -O2, which
+    // covers REX.B, the r13 displacement workaround (it emits
+    // `movzbq 0x0(%r13,%r9,1)`) and a shared index register. The stores run
+    // with the same spread, including a constant value folded into the
+    // instruction as an immediate.
+    //
+    // Expected values are the sums of the residues over q in 0..63, each split
+    // into whole cycles plus a tail: q % 5 is twelve cycles of 10 plus 0..3 =
+    // 126; q % 3 is twenty-one cycles of 3 = 63; the constant store is 7 * 64
+    // = 448; q % 11 is five cycles of 55 plus 0..8 = 275 + 36 = 311; q % 13 is
+    // four cycles of 78 plus 0..11 = 312 + 66 = 378.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64)
+        \\    let b = @malloc(64)
+        \\    let c = @malloc(64)
+        \\    let d = @malloc(64)
+        \\    if a == 0 as *u8 { return 1 }
+        \\    if b == 0 as *u8 { return 1 }
+        \\    if c == 0 as *u8 { return 1 }
+        \\    if d == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 64 {
+        \\        @write_u8(@ptr_add(a, i), (i % 5) as u8)
+        \\        @write_u8(@ptr_add(b, i), (i % 3) as u8)
+        \\        @write_u8(@ptr_add(c, i), 7)
+        \\        @write_u8(@ptr_add(d, i * 1), (i % 11) as u8)
+        \\        i += 1
+        \\    }
+        \\    var s0: i64 = 0
+        \\    var s1: i64 = 0
+        \\    var s2: i64 = 0
+        \\    var s3: i64 = 0
+        \\    var s4: i64 = 0
+        \\    var q: i64 = 0
+        \\    while q < 64 {
+        \\        let pa = @ptr_add(a, q)
+        \\        let pb = @ptr_add(b, q)
+        \\        let pc = @ptr_add(c, q)
+        \\        let pd = @ptr_add(d, q)
+        \\        let nxt = q + 1
+        \\        s0 += @read_u8(pa) as i64
+        \\        s1 += @read_u8(pb) as i64
+        \\        s2 += @read_u8(pc) as i64
+        \\        s3 += @read_u8(pd) as i64
+        \\        s4 += q % 13
+        \\        q = nxt
+        \\    }
+        \\    printInt(s0)
+        \\    printInt(s1)
+        \\    printInt(s2)
+        \\    printInt(s3)
+        \\    printInt(s4)
+        \\    @free(a)
+        \\    @free(b)
+        \\    @free(c)
+        \\    @free(d)
+        \\    return 0
+        \\}
+    ;
+    const expected = "126\n63\n448\n311\n378\n";
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "bytefold4_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings(expected, res.stdout);
+    }
+}
+
 // ── @sha256 builtin: native code blob + cross-backend execution ──────────
 // The digest of "abc" is a fixed, independently published constant, so these
 // expected decimal byte values are an oracle that does not share code with the
