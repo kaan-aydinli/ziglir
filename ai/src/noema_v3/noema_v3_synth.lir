@@ -680,7 +680,11 @@ fn nv3_syn_step_select(
 
     var t_lo: i64 = 0 var t_hi: i64 = 0 var sum_tri: i64 = 0
     if prev2 >= 0 and ntri > 0 {
-        let tkey = (prev2 << 20) | prev1
+        // The shift is the graph's own, not a constant here: a v1 checkpoint
+        // packs its trigram keys at 20 bits and a v2 one at 31, and searching
+        // with the wrong one finds nothing at all rather than finding less.
+        let ish = gh[28]
+        let tkey = (prev2 << ish) | prev1
         t_lo = nv3_syn_lower_bound(tri_key, ntri, tkey)
         t_hi = t_lo
         while t_hi < ntri and tri_key[t_hi] == tkey {
