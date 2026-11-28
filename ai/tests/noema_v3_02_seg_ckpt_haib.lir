@@ -233,6 +233,84 @@ fn test_two_level_segment_checkpointing() -> i64 {
     return 0
 }
 
+// 4) The forward-only path must produce bit-identical reads to the combined one.
+//
+// nv3_ek_hnb_level_run skips the checkpointed backward entirely for a level that is
+// not asked for gradients - three of the six level runs in a training step, and
+// every level run in an evaluation pass, are exactly that case, and they used to pay
+// for two recomputation sweeps plus a reverse pass just to fill throwaway buffers.
+// Skipping is only sound if the reads are the same *bits*, so the gate below is
+// exactly 0.0 rather than a drift bound: both paths run nv3_haib_seq_fwd_snap, the
+// same loop, including the per-step f32 state quantization that is part of the
+// forward numerics and not a checkpointing detail. Checked in both checkpoint modes,
+// with a document reset in the middle of the sequence.
+fn test_fwd_only_reads_bit_identical() -> i64 {
+    let t_len: i64 = 19
+    let d_v: i64 = 3
+    let d_k: i64 = 4
+    let mn = d_v * d_k
+    let m0 = @malloc(mn * 8) as *f64
+    let k_seq = @malloc(t_len * d_k * 8) as *f64
+    let v_seq = @malloc(t_len * d_v * 8) as *f64
+    let q_seq = @malloc(t_len * d_k * 8) as *f64
+    let gamma_seq = @malloc(t_len * 8) as *f64
+    let eta_seq = @malloc(t_len * 8) as *f64
+    let reset_seq = @malloc(t_len * 8) as *i64
+    let dr_seq = @malloc(t_len * d_v * 8) as *f64
+    fill_deterministic_seq(t_len, m0, k_seq, v_seq, q_seq, gamma_seq, eta_seq)
+    var t: i64 = 0
+    while t < t_len { reset_seq[t] = 0 t = t + 1 }
+    reset_seq[11] = 1
+    var i: i64 = 0
+    while i < t_len * d_v {
+        dr_seq[i] = (((i * 7 + 1) % 13) as f64 - 6.0) * 0.07
+        i = i + 1
+    }
+
+    let r_two = @malloc(t_len * d_v * 8) as *f64
+    let r_only = @malloc(t_len * d_v * 8) as *f64
+    let dm0_g = @malloc(mn * 8) as *f64
+    let dk_g = @malloc(t_len * d_k * 8) as *f64
+    let dv_g = @malloc(t_len * d_v * 8) as *f64
+    let dq_g = @malloc(t_len * d_k * 8) as *f64
+    let dg_g = @malloc(t_len * 8) as *f64
+    let de_g = @malloc(t_len * 8) as *f64
+
+    let seq_two = Nv3HaibSeq {
+        t_len: t_len, d_v: d_v, d_k: d_k, m0: m0,
+        k_seq: k_seq, v_seq: v_seq, q_seq: q_seq,
+        gamma_seq: gamma_seq, eta_seq: eta_seq, reset_seq: reset_seq, r_out: r_two
+    }
+    let seq_only = Nv3HaibSeq {
+        t_len: t_len, d_v: d_v, d_k: d_k, m0: m0,
+        k_seq: k_seq, v_seq: v_seq, q_seq: q_seq,
+        gamma_seq: gamma_seq, eta_seq: eta_seq, reset_seq: reset_seq, r_out: r_only
+    }
+    let g = Nv3HaibSeqGrad {
+        dm0: dm0_g, dk_seq: dk_g, dv_seq: dv_g, dq_seq: dq_g, dgamma_seq: dg_g, deta_seq: de_g
+    }
+
+    // fp32 checkpoint mode - what production trains with
+    nv3_haib_seq_two_level_fwd_bwd(seq_two, dr_seq, g, 6, 2, 1)
+    nv3_haib_seq_fwd_only(seq_only, 6, 1)
+    let diff_f32 = max_abs_diff(r_two, r_only, t_len * d_v)
+    let ok_f32 = check_gate("fwd_only_reads_bit_identical_fp32", if diff_f32 == 0.0 { 1 } else { 0 })
+
+    // f64 checkpoint mode
+    nv3_haib_seq_two_level_fwd_bwd(seq_two, dr_seq, g, 6, 2, 0)
+    nv3_haib_seq_fwd_only(seq_only, 6, 0)
+    let diff_f64 = max_abs_diff(r_two, r_only, t_len * d_v)
+    let ok_f64 = check_gate("fwd_only_reads_bit_identical_f64", if diff_f64 == 0.0 { 1 } else { 0 })
+
+    @free(m0 as *u8) @free(k_seq as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+    @free(gamma_seq as *u8) @free(eta_seq as *u8) @free(reset_seq as *u8) @free(dr_seq as *u8)
+    @free(r_two as *u8) @free(r_only as *u8) @free(dm0_g as *u8) @free(dk_g as *u8)
+    @free(dv_g as *u8) @free(dq_g as *u8) @free(dg_g as *u8) @free(de_g as *u8)
+
+    if ok_f32 == 1 and ok_f64 == 1 { return 1 }
+    return 0
+}
+
 // 3) Negative tests for future leakage & cross-document reset boundary leakage.
 fn test_causality_and_reset_isolation() -> i64 {
     let t_len: i64 = 16
@@ -349,7 +427,8 @@ fn main() -> i64 {
     let ok1 = test_haib_orthogonal_overwrite_f32()
     let ok2 = test_two_level_segment_checkpointing()
     let ok3 = test_causality_and_reset_isolation()
-    if ok1 == 1 and ok2 == 1 and ok3 == 1 {
+    let ok4 = test_fwd_only_reads_bit_identical()
+    if ok1 == 1 and ok2 == 1 and ok3 == 1 and ok4 == 1 {
         println("ALL_PASS")
         return 0
     }

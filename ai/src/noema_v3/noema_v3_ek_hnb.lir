@@ -439,35 +439,42 @@ fn nv3_ek_hnb_level_run(m: Nv3EkHnbModel, x_seq: *f64, t_len: i64, sp_in: Nv3Lev
     }
     nv3_proj_kvq_forward(x_seq, pj, t_len, d, dk)
 
-    let dm0 = @malloc(mn * 8) as *f64
-    let dk_s = @malloc(t_len * dk * 8) as *f64
-    let dv_s = @malloc(t_len * d * 8) as *f64
-    let dq_s = @malloc(t_len * dk * 8) as *f64
-    let dr_use = @malloc(t_len * d * 8) as *f64
-    if do_bwd != 0 {
-        nv3_copy(dr_use, gs.dr_seq, t_len * d)
-    } else {
-        nv3_zero(dr_use, t_len * d)
-    }
-    let hg = Nv3HaibSeqGrad {
-        dm0: dm0, dk_seq: dk_s, dv_seq: dv_s, dq_seq: dq_s,
-        dgamma_seq: gs.dgam_out, deta_seq: gs.deta_out
-    }
     let seq = Nv3HaibSeq {
         t_len: t_len, d_v: d, d_k: dk, m0: m0,
         k_seq: k_hat, v_seq: v_seq, q_seq: q_seq,
         gamma_seq: sp.gam_seq, eta_seq: sp.eta_seq, reset_seq: sp.reset_seq, r_out: sp.r_out
     }
+
+    // A level that is not asked for gradients only needs its reads. Running the
+    // checkpointed backward for it recomputed the sequence twice more and walked it
+    // in reverse, all to fill buffers the caller throws away (three of the six level
+    // runs in a training step, and every level run in an evaluation pass, are exactly
+    // this case). The forward-only path runs the identical forward loop, so r_out is
+    // bit-identical; the backward buffers are not allocated at all.
+    if do_bwd == 0 {
+        nv3_haib_seq_fwd_only(seq, m.cfg.coarse_ckpt, m.cfg.use_fp32_ckpt)
+        @free(m0 as *u8) @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
+        return
+    }
+
+    let dm0 = @malloc(mn * 8) as *f64
+    let dk_s = @malloc(t_len * dk * 8) as *f64
+    let dv_s = @malloc(t_len * d * 8) as *f64
+    let dq_s = @malloc(t_len * dk * 8) as *f64
+    let dr_use = @malloc(t_len * d * 8) as *f64
+    nv3_copy(dr_use, gs.dr_seq, t_len * d)
+    let hg = Nv3HaibSeqGrad {
+        dm0: dm0, dk_seq: dk_s, dv_seq: dv_s, dq_seq: dq_s,
+        dgamma_seq: gs.dgam_out, deta_seq: gs.deta_out
+    }
     nv3_haib_seq_two_level_fwd_bwd(seq, dr_use, hg, m.cfg.coarse_ckpt, m.cfg.fine_ckpt, m.cfg.use_fp32_ckpt)
 
-    if do_bwd != 0 {
-        let pg = Nv3ProjKvqGrad {
-            dx_seq: gs.dx_acc,
-            dwk: nv3_sl_g(m, sp.sl_wk), dwv: nv3_sl_g(m, sp.sl_wv), dwq: nv3_sl_g(m, sp.sl_wq),
-            dk_norm: dk_s, dv_seq: dv_s, dq_seq: dq_s
-        }
-        nv3_proj_kvq_backward(x_seq, pj, pg, t_len, d, dk)
+    let pg = Nv3ProjKvqGrad {
+        dx_seq: gs.dx_acc,
+        dwk: nv3_sl_g(m, sp.sl_wk), dwv: nv3_sl_g(m, sp.sl_wv), dwq: nv3_sl_g(m, sp.sl_wq),
+        dk_norm: dk_s, dv_seq: dv_s, dq_seq: dq_s
     }
+    nv3_proj_kvq_backward(x_seq, pj, pg, t_len, d, dk)
 
     @free(m0 as *u8) @free(k_raw as *u8) @free(k_hat as *u8) @free(v_seq as *u8) @free(q_seq as *u8)
     @free(dm0 as *u8) @free(dk_s as *u8) @free(dv_s as *u8) @free(dq_s as *u8) @free(dr_use as *u8)

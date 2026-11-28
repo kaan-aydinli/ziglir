@@ -193,6 +193,94 @@ Checkpoint'ler (`user_v3_v900.npg3/.nv3g`) ve `/tmp/noema_e2e/*` çalışma dosy
 - E2E test, framework'te **2 gerçek kusuru** (manifest sha256 kırpma + VM bütçe regresyonu) ortaya çıkardı; ikisi de PoC-first doğrulanıp "sessiz fallback/kırpma yok" ilkesine uygun biçimde düzeltildi.
 
 ### Kalan riskler / notlar
-- **Trainer topic cap (1024):** 4160 topic verilse de eğitime 1024'ü giriyor (iç sınırlama); shard 4160'ı tam alıyor. Daha büyük eğitim için cap'in yapılandırılabilir olması gerekebilir.
+- **Trainer topic cap (1024):** ~~4160 topic verilse de eğitime 1024'ü giriyor~~ → **2026-11-28'de kaldırıldı** (bkz. bölüm 9): `NV3_SYN_MAX_TOPICS` ve kardeşleri sabit kapak olmaktan çıktı, trainer corpus'un tamamını okuyor. Aynı corpus artık 4160'ın tamamını eğitime alıyor; 28.000 doc'lık bir corpus'ta ölçülen `topics=28006`.
 - **Anlamsal tutarlılık:** model küçük ve denetimli; cross-domain kelime karışması görülüyor. Bu bir hata değil, tasarım sınırı (kaynak kodda da belirtilmiş).
 - **`istatistik` prompt varyantı:** 4 varyantın 3'ü üretti, 1'i (`güven aralığı ve veri sızıntısı ... nasıl yönetilir?`) `npg_v3_or_khg_grounding_failed` ile fail-closed reddetti (3× yeniden-üretilebilir). Bu, KHG grounding kapısının belirli token dizilimini reddetmesi — beklenen fail-closed davranış, bug değil.
+
+---
+
+## 9. Güncelleme (2026-11-28): kapasite kaldırıldı, eğitim hızlandırıldı
+
+Bölüm 3'teki tablo **tarihsel bir ölçümdür** ve iki değişiklikten önceyi anlatır. Olduğu gibi
+bırakıldı; yeniden ölçülemeyen sayıların yerine yenisi uydurulmadı.
+
+**a) `topics=1024` bir corpus özelliği değil, kapaktı.** `NV3_SYN_MAX_ATOMS/ARENA/TOKS/TOPICS`
+dört sabitti ve üçü sessizce kırpmayla başarısız oluyordu; trainer ayrıca corpus'un yalnız ilk
+4 MiB'ını okuyordu. İkisi de kaldırıldı (commit `d83c6e2`, `94d7487`). Ölçülen: 12.000 doc'lık
+corpus `topics=1024` → `topics=12000`, `atoms=10256` → `120016`; 28.000 doc / 6,04 MB corpus
+trainer'da `topics=19564` → `28006`, `atoms=156636` → `224171`, `ingest_loss=0`.
+
+**b) Bölüm 3'ün 3,95 MB corpus'u commit'li değil.** O koşu için üretilmişti; repoda yalnız
+19.620 B'lık `ai/noema_v3/corpus_prod_foundation.tr.txt` temeli var. Bu yüzden bölüm 3 tablosu
+birebir yeniden ölçülemez ve olduğu gibi bırakıldı. Aşağıdaki yeni ölçümler **commit'li** locked
+corpus üzerinde (`ai/noema_v3_train_cli.lir`, `corpus_locked/{train,dev,test}_soa`, t_len=645),
+yani herkes tarafından yeniden üretilebilir.
+
+### 9.1 Eğitim adımının profili (native, t_len=645, d_model=12, 8828 parametre)
+
+`@time_ns` ile `nv3_ek_hnb_fwd_bwd` içinden ölçüldü (bir eğitim adımı, 238 ms):
+
+| bölüm | ms | pay |
+|---|---|---|
+| embed conv + causal surprise | 0,64 | %0,3 |
+| 3 yalnız-ileri level + router gate döngüleri | 11,82 | %5 |
+| top (RMSNorm + SwiGLU + 256-yollu head + softmax/CE, fwd+bwd) | 94,58 | %40 |
+| backward level (L2) | 38,75 | %16 |
+| `hier_bwd` (L1 + L0 backward + kendi döngüleri) | 92,39 | %39 |
+
+Kernel düzeyinde (aynı t_len): head `linear_forward` 12,60 ms · head `linear_backward` 29,27 ms ·
+`softmax_ce_forward` 8,24 ms · `softmax_ce_backward` 10,12 ms · `proj_kvq_forward` 1,82 ms ·
+`proj_kvq_backward` 6,00 ms · iki-seviye checkpoint'li level 14,96 ms (f64 modu 15,01; checkpoint'siz
+`full` 13,67 — yani bu boyutta checkpoint'lemenin maliyeti ~1,3 ms) · **yalnız-ileri level 1,63 ms** ·
+`nv3_exp` çağrı başına ~94 ns · 1,3 MB `nv3_zero` 0,20 ms.
+
+### 9.2 Yapılan: yalnız-ileri level'lar boşa backward koşuyordu
+
+`nv3_ek_hnb_level_run`, gradyan istenmeyen level'larda da iki-seviye checkpoint'li backward'ı
+koşuyordu: iki yeniden-hesaplama süpürmesi + ters geçiş, sonuçlar atılan buffer'lara yazılıyordu.
+Bir eğitim adımındaki **6 level koşusunun 3'ü** tam olarak bu durumda; bir **değerlendirme**
+geçişinde ise **hepsi**. Yalnız-ileri yol artık `nv3_haib_seq_fwd_only` → aynı ileri döngü
+(`nv3_haib_seq_fwd_snap`), backward hiç koşulmuyor, backward buffer'ları hiç tahsis edilmiyor.
+
+| ölçüm (locked train shard) | önce | sonra | kazanç |
+|---|---|---|---|
+| değerlendirme geçişi `fwd_bwd(do_backward=0)` | 94,84 ms | **43,07 ms** | **2,20×** |
+| eğitim adımı `fwd_bwd(do_backward=1)` | 285,78 ms | 256,36 ms | 1,11× |
+| `train_cli` tam koşu (pre=20, sp=8), duvar | 9287 ms | **7556 ms** | 1,23× |
+
+**Sayısal sonuç bit-bit aynı.** 3 dönüşümlü (paired) koşuda eski ve yeni binary'nin tüm çıktısı
+aynı; fark yalnız `q6_compute_cost_ms` ve checkpoint dosya adı. `train_bpb_final=5.959565`,
+`dev=6.11168`, `test=6.083383`, `ece_final=0.168306`, `trained_steps=36` her ikisinde.
+
+Bu değişmezin kalıcı koruması iki testte: `noema_v3_02_seg_ckpt_haib` (`fwd_only` okumaları
+iki-seviye yolunkiyle **tam 0,0** farkla eşleşmeli, hem fp32 hem f64 checkpoint modunda) ve
+`noema_v3_04_ek_hnb_causality` (`level_run(do_bwd=0)` ile `level_run(do_bwd=1)` aynı okumaları
+vermeli). İkisi de sabotajla KIRMIZI'ya döndürülerek doğrulandı: `fwd_only` okumalarına 1e-12
+sapma eklendiğinde test 02 `pass=0`/`SOME_FAIL`, test 04 `0` ve exit=1 verdi.
+
+### 9.3 Hızlanmanın satın aldığı kalite (aynı süre bütçesi)
+
+Held-out test split'i, `q5_heldout_bpb` ve `q4_calibration_ece_final` (düşük = iyi):
+
+| binary | pre/sp | adım | duvar | test bpb | ECE |
+|---|---|---|---|---|---|
+| eski | 20/8 (varsayılan) | 36 | 9287 ms | 6,0834 | 0,1683 |
+| yeni | 20/8 (varsayılan) | 36 | **7679 ms** | 6,0834 | 0,1683 |
+| yeni | 26/8 | 42 | 9442 ms | **5,7235** | **0,0988** |
+| yeni | 32/8 | 48 | 11092 ms | 5,4806 | 0,0867 |
+| yeni | 20/14 | 48 | 9810 ms | 5,4438 | 0,1009 |
+
+Yani **eski varsayılanın süre bütçesinde (~9,3 s)** yeni binary 42 adımla `test bpb 6,0834 →
+5,7235` (%5,9 iyi) ve `ECE 0,1683 → 0,0988` (%41 iyi) veriyor. Varsayılan zamanlama
+**değiştirilmedi**: değiştirilirse commit'li `noema_v3_locked.npg3` ve `reports/phase5_*`
+yeniden üretilmesi gerekir — o karar ayrı bir iş.
+
+### 9.4 Kalan maliyet nerede (dürüst durum)
+
+Adımın %79'u `top` (94,58 ms) + backward level'lar (38,75 ms ve `hier_bwd` içindeki iki level).
+Çekirdekler zaten 4× unroll'lu ve bağımsız biriktiricili; kalan yavaşlık skaler f64 ve
+**vektörleştirme yokluğu** (head backward 4M MAC'i 29,27 ms'te = ~19 cycle/MAC). Bundan sonrası
+için üç yol var ve hiçbiri bu turun işi değil: (1) derleyicide SSE2 vektörizasyonu — roadmap'te,
+sayısal sonucu değiştirmez; (2) `softmax_ce` forward+backward füzyonu — backward, forward'ın
+hesapladığı 165k `exp`'i yeniden hesaplıyor, ~8 ms/adım (%3), toplama sırası korunursa bit-bit
+aynı; (3) f32 ağırlık/state kvantizasyonu — sayısal sonucu değiştirir, ayrı bir karar.
