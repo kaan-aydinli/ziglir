@@ -405,6 +405,16 @@ pub const IRInst = struct {
     // accesses it proved lie inside the [start, start+len) range that a
     // `bounds_hoist_guard` on the loop's entry edge verifies at runtime.
     unchecked_access: bool = false,
+    // Only meaningful on `call_malloc`. Set by IRGen when the allocation backs
+    // a struct literal (`S { ... }`), whose block the language never frees:
+    // struct values are immutable aggregates with no destructor and no
+    // user-visible `@free`. freeProvenLocalStructs in ir_opt.zig looks for this
+    // marker and releases the block right after its last provably non-escaping
+    // use, so a struct literal executed inside a loop stops growing RSS. Every
+    // other `call_malloc` (user `@malloc`, arrays, tuples, closures) keeps the
+    // default false and is left alone: those blocks have an owner the user or
+    // another lowering is responsible for.
+    struct_alloc: bool = false,
 };
 
 pub const MAX_INSTS_PER_BLOCK: u32 = 384;

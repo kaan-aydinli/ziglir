@@ -87,6 +87,20 @@ Fields are newline separated, not comma separated. Field declarations may not na
 
 **Avoid:** struct A { b: B }  (field of struct type); store *B instead
 
+**Lifetime:** a struct literal allocates a block of 8-byte slots for its fields and the
+language has no destructor for it, so at the language level that block lives until the
+process exits. Since `freeProvenLocalStructs` (`src/bootstrap/ir_opt.zig`, `-O1`/`-O2`) the
+compiler releases it right after its last use, but only where it can prove the value does
+not escape: every use of the value and of its `copy`/`phi`/`@ptr_add` aliases sits in the
+block that built it, nothing returns it or stores it into another object or slot, and every
+function it is passed to is proven not to retain arguments. A literal whose value *does*
+escape (returned, stored into another aggregate, used in a later block) is still held for
+the life of the process, and at `-O0` nothing is released — so build such a value once,
+outside the loop, instead of per iteration. Measured effect of the release: a 17-field
+literal in a 200k-iteration loop went from 204 B/iteration retained to 0.6 B/iteration, and
+the NoemaV3 training step from 597 KB/step to flat
+(`ai/SCALABILITY_REPORT.md` §8, probes in `ai/noema_v3/perf/`).
+
 ```lir
 struct Point {
     x: i64

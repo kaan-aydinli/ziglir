@@ -57,6 +57,12 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // hoisting already proved is `unchecked_access` and establishes no anchor.
     // See the REDUNDANT ACCESS CHECKS section below.
     if (level == .O2) _ = dedupAccessChecks(module);
+
+    // A struct literal allocates a block that nothing in the language frees, so
+    // one executed per loop iteration grows RSS without bound. Runs last, on the
+    // final CFG, and only where the block provably cannot be reachable after
+    // its last use. See PROVABLY-LOCAL STRUCT BLOCKS below.
+    if (level != .O0) _ = freeProvenLocalStructs(module);
 }
 
 fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
@@ -7147,4 +7153,377 @@ pub fn hoistBoundsChecks(module: *IRModule, stats: ?*BoundsHoistStats) bool {
         s.* = local;
     }
     return changed;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// PROVABLY-LOCAL STRUCT BLOCKS
+// ════════════════════════════════════════════════════════════════════════════
+// `S { ... }` lowers to `call_malloc(sd.total_size)` plus one `field_store` per
+// field, and nothing in the language ever frees that block: a struct value is
+// an immutable aggregate with no destructor and no user-visible handle to
+// release. So each *execution* of a struct literal costs one block that stays
+// allocated for the life of the process.
+//
+// Measured with ai/noema_v3/perf/mem_bisect.lir and a standalone probe
+// (200k iterations, peak RSS of a single child process):
+//
+//    3-field struct literal in the loop    11.5 B/iteration
+//    7-field struct literal in the loop    75.8 B/iteration
+//   17-field struct literal in the loop   204.3 B/iteration
+//   control, no struct literal              0.07 B/iteration
+//   same struct built once outside it       0.42 B/iteration
+//
+// In the NoemaV3 training path this is the whole of the observed growth: the
+// backward pass builds Nv3LinearGrad/Nv3SwiGluBuf/Nv3SwiGluGrad per corpus row
+// and Nv3LevelSpec/Nv3HierBwdCtx/Nv3HaibSeq per level, which retained
+// 0.26 MB per `nv3_ek_hnb_top_fwd_bwd` call and 0.62 MB per full step, while
+// the allocation-only probes (76 slots, 11 sizes, 400 rounds) stayed flat.
+//
+// The uses of a struct value are exactly: reading its fields, writing them
+// during construction, naming it again (`copy`/`phi`), deriving a pointer from
+// it (`@ptr_add`), and passing it by value — the callee receives the block
+// address. This pass releases the block right after its last use, but only
+// where the block provably cannot be reachable afterwards:
+//
+//   * every use of the value and of every alias of it sits in the block that
+//     allocated it, so the free executes exactly once per allocation (this is
+//     what makes it safe inside a loop body);
+//   * no use returns it, stores it into memory or into another aggregate, takes
+//     a pointer to it, or hands it to an indirect/unknown call;
+//   * every function it is passed to is proven not to retain any argument —
+//     `fnRetainsArgs` below, a fixed point over the call graph seeded from the
+//     parameter slots and grown through copy/phi/ptr_add aliases.
+//
+// Releasing a dead block cannot change any computed value, so results stay
+// bit-identical; a mistaken proof would instead be caught immediately by the
+// runtime's freed-chunk cookie (use-after-free trap), which the test suite
+// exercises on all four backends.
+//
+// Only `call_malloc` carrying IRGen's `struct_alloc` marker is considered.
+// User `@malloc`, array/tuple literals and closures keep their existing
+// ownership rules and are never touched here.
+
+const STRUCT_ALIAS_MAX_VREGS = 16384;
+const AliasWords = STRUCT_ALIAS_MAX_VREGS / 64;
+const AliasBits = [AliasWords]u64;
+
+fn aliasHas(a: *const AliasBits, v: u16) bool {
+    if (v == 0 or v >= STRUCT_ALIAS_MAX_VREGS) return false;
+    return (a[v >> 6] & (@as(u64, 1) << @intCast(v & 63))) != 0;
+}
+
+fn aliasPut(a: *AliasBits, v: u16) void {
+    if (v == 0 or v >= STRUCT_ALIAS_MAX_VREGS) return;
+    a[v >> 6] |= (@as(u64, 1) << @intCast(v & 63));
+}
+
+fn aliasEmpty(a: *const AliasBits) bool {
+    for (a) |w| if (w != 0) return false;
+    return true;
+}
+
+fn instTouchesAlias(inst: *const IRInst, a: *const AliasBits) bool {
+    if (aliasHas(a, inst.dest)) return true;
+    if (aliasHas(a, inst.src1)) return true;
+    if (aliasHas(a, inst.src2)) return true;
+    var k: u8 = 0;
+    while (k < inst.arg_count) : (k += 1) {
+        if (aliasHas(a, inst.args[k])) return true;
+    }
+    return false;
+}
+
+fn anyArgAlias(inst: *const IRInst, a: *const AliasBits) bool {
+    var k: u8 = 0;
+    while (k < inst.arg_count) : (k += 1) {
+        if (aliasHas(a, inst.args[k])) return true;
+    }
+    return false;
+}
+
+/// Grow `a` through the operations that produce another name for the same
+/// block rather than a new value: `copy`, `phi` and `@ptr_add`.
+fn growAliases(f: *const IRFn, a: *AliasBits) void {
+    var iter: u32 = 0;
+    while (iter < 32) : (iter += 1) {
+        var changed = false;
+        var bi: u32 = 0;
+        while (bi < f.block_count) : (bi += 1) {
+            const b = &f.blocks[bi];
+            var i: usize = 0;
+            while (i < b.inst_count) : (i += 1) {
+                const inst = &b.insts[i];
+                var from: u16 = 0;
+                switch (inst.op) {
+                    .copy => if (aliasHas(a, inst.src1)) {
+                        from = inst.dest;
+                    },
+                    .call_ptr_add => if (inst.arg_count >= 1 and aliasHas(a, inst.args[0])) {
+                        from = inst.dest;
+                    },
+                    .phi => {
+                        var k: u8 = 0;
+                        while (k < inst.arg_count) : (k += 1) {
+                            if (aliasHas(a, inst.args[k])) {
+                                from = inst.dest;
+                                break;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                if (from != 0 and !aliasHas(a, from)) {
+                    aliasPut(a, from);
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) return;
+    }
+}
+
+/// Ops that consume a value without ever making its address reachable
+/// elsewhere: constants, scalar arithmetic and comparison, width/float
+/// conversions, control flow, naming a value again, and reading *through* a
+/// pointer. The IR is untyped, so a parameter alias set also contains plain
+/// i64/f64 parameters, and those are consumed by exactly these ops in almost
+/// every function (`while i < n`, `n as f64`). Treating such a use as
+/// publication would mark nearly every callee as retaining and disable the
+/// release for the structs passed to it, which is what an earlier version of
+/// this pass did: the standalone struct probe went flat while the training path
+/// kept its 0.26 MB per backward call.
+///
+/// Anything not listed here — every store, `ret`, and every `call_*` builtin —
+/// still counts as publication, because a builtin could stash the address.
+fn isScalarUseOp(op: IROp) bool {
+    return switch (op) {
+        .const_int,
+        .const_str,
+        .copy,
+        .phi,
+        .load_local,
+        .alloca,
+        .add,
+        .sub,
+        .mul,
+        .div,
+        .udiv,
+        .@"mod",
+        .umod,
+        .shl,
+        .shr,
+        .ushr,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fcmp_eq,
+        .fcmp_ne,
+        .fcmp_lt,
+        .fcmp_le,
+        .fcmp_gt,
+        .fcmp_ge,
+        .itof,
+        .uitof,
+        .ftoi,
+        .ftou,
+        .f32_to_f64,
+        .f64_to_f32,
+        .sext8,
+        .sext16,
+        .sext32,
+        .zext8,
+        .zext16,
+        .zext32,
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_gt,
+        .cmp_ge,
+        .ucmp_lt,
+        .ucmp_le,
+        .ucmp_gt,
+        .ucmp_ge,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .bit_not,
+        .neg,
+        .logic_not,
+        .logic_and,
+        .logic_or,
+        .ternary,
+        .select,
+        .jump,
+        .cond_jump,
+        .unreachable_trap,
+        .call_ptr_add,
+        .field_access,
+        .load_mem,
+        => true,
+        else => false,
+    };
+}
+
+/// True when a value derived from one of `f`'s parameters can outlive the call:
+/// it is returned, written into memory or into another aggregate, parked in a
+/// local slot, or handed to a call that itself retains arguments.
+fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]bool) bool {
+    const f = &module.fns[fi];
+    if (f.param_count == 0 or f.block_count == 0) return false;
+    if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return true; // too big to prove
+    var a: AliasBits = [_]u64{0} ** AliasWords;
+    // Parameters arrive in local slots and enter SSA through load_local in the
+    // entry block. param_slots[0] is the environment/argument slot of the
+    // closure conventions; treating it as a parameter is the conservative side.
+    const b0 = &f.blocks[0];
+    var ie: usize = 0;
+    while (ie < b0.inst_count) : (ie += 1) {
+        const inst = &b0.insts[ie];
+        if (inst.op != .load_local or inst.slot == 0) continue;
+        var pi: u32 = 0;
+        const lim = @min(f.param_count + 1, 8);
+        while (pi < lim) : (pi += 1) {
+            if (f.param_slots[pi] == inst.slot) {
+                aliasPut(&a, inst.dest);
+                break;
+            }
+        }
+    }
+    if (aliasEmpty(&a)) return false;
+    growAliases(f, &a);
+
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const inst = &b.insts[i];
+            switch (inst.op) {
+                .ret => if (aliasHas(&a, inst.src1)) return true,
+                .store_mem => if (aliasHas(&a, inst.src2)) return true,
+                .field_store => if (aliasHas(&a, inst.src2)) return true,
+                .store_local => if (aliasHas(&a, inst.src1)) return true,
+                .call => {
+                    if (!anyArgAlias(inst, &a)) continue;
+                    const c = inst.callee_fn_idx;
+                    if (c < 0 or c >= ir.MAX_FNS) return true;
+                    if (retains[@intCast(c)]) return true;
+                },
+                else => {
+                    if (!isScalarUseOp(inst.op) and instTouchesAlias(inst, &a)) return true;
+                },
+            }
+        }
+    }
+    return false;
+}
+
+/// Index of the last use of the struct block inside `def_block`, or null when
+/// the block may still be reachable after that point. `def_pos` is the floor:
+/// a block whose fields are never read is still released, right where it was
+/// built.
+fn scanLocalStructUses(
+    f: *const IRFn,
+    def_block: u32,
+    def_pos: usize,
+    def_v: u16,
+    a: *const AliasBits,
+    retains: *const [ir.MAX_FNS]bool,
+) ?i32 {
+    var last: i32 = @intCast(def_pos);
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const inst = &b.insts[i];
+            if (!instTouchesAlias(inst, a)) continue;
+            // The allocation defines the value; it is not a use of it.
+            if (inst.op == .call_malloc and inst.dest == def_v) continue;
+            // A use in any other block makes the value live-out, and then there
+            // is no single point that runs exactly once after the last use.
+            if (bi != def_block) return null;
+            switch (inst.op) {
+                .copy, .phi, .call_ptr_add => {},
+                .field_access, .load_mem => if (!aliasHas(a, inst.src1)) return null,
+                .field_store => {
+                    // Writing the pointer into another object publishes it.
+                    if (aliasHas(a, inst.src2)) return null;
+                    if (!aliasHas(a, inst.src1)) return null;
+                },
+                .call => {
+                    if (!anyArgAlias(inst, a)) return null;
+                    const c = inst.callee_fn_idx;
+                    if (c < 0 or c >= ir.MAX_FNS) return null;
+                    if (retains[@intCast(c)]) return null;
+                },
+                else => return null,
+            }
+            const idx: i32 = @intCast(i);
+            if (idx > last) last = idx;
+        }
+    }
+    return last;
+}
+
+fn freeLocalStructsInFn(f: *IRFn, retains: *const [ir.MAX_FNS]bool) bool {
+    if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
+    var changed = false;
+    // Blocks and candidates are walked backwards: an insertion shifts only the
+    // instructions after it, which have already been examined.
+    var bi_i: i32 = @intCast(f.block_count);
+    while (bi_i > 0) {
+        bi_i -= 1;
+        const bi: u32 = @intCast(bi_i);
+        var ii: i32 = @intCast(f.blocks[bi].inst_count);
+        while (ii > 0) {
+            ii -= 1;
+            const pos: usize = @intCast(ii);
+            const inst = f.blocks[bi].insts[pos];
+            if (inst.op != .call_malloc or !inst.struct_alloc) continue;
+            if (inst.dest == 0 or inst.arg_count != 1) continue; // not IRGen's shape
+            var a: AliasBits = [_]u64{0} ** AliasWords;
+            aliasPut(&a, inst.dest);
+            growAliases(f, &a);
+            const last = scanLocalStructUses(f, bi, pos, inst.dest, &a, retains) orelse continue;
+            const ins: usize = @intCast(last + 1);
+            const b = &f.blocks[bi];
+            if (ins >= b.inst_count) continue; // would land after the terminator
+            if (@as(u32, b.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
+            var k: u16 = b.inst_count;
+            while (k > ins) : (k -= 1) b.insts[k] = b.insts[k - 1];
+            var args: [8]u16 = .{0} ** 8;
+            args[0] = inst.dest;
+            b.insts[ins] = .{ .op = .call_free, .args = args, .arg_count = 1 };
+            b.inst_count += 1;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+pub fn freeProvenLocalStructs(module: *IRModule) bool {
+    var retains = [_]bool{false} ** ir.MAX_FNS;
+    var iter: u32 = 0;
+    while (iter < 8) : (iter += 1) {
+        var changed = false;
+        var fi: u32 = 0;
+        while (fi < module.fn_count) : (fi += 1) {
+            if (retains[fi]) continue;
+            if (fnRetainsArgs(module, fi, &retains)) {
+                retains[fi] = true;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    var any = false;
+    var fj: u32 = 0;
+    while (fj < module.fn_count) : (fj += 1) {
+        if (freeLocalStructsInFn(&module.fns[fj], &retains)) any = true;
+    }
+    return any;
 }

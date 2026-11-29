@@ -5817,3 +5817,203 @@ test "@sha256 vm backend produces the correct digest end to end" {
     try std.testing.expect(!vm_res.trapped);
     try std.testing.expectEqualStrings(sha256_abc_decimal, vm_res.stdout);
 }
+
+// ── freeProvenLocalStructs ─────────────────────────────────────────────────
+// A struct literal lowers to a `call_malloc` carrying IRGen's `struct_alloc`
+// marker plus one `field_store` per field, and the language never frees that
+// block, so a literal executed per loop iteration grows RSS without bound
+// (measured: 204 B/iteration for a 17-field struct; 0.26 MB per backward call
+// of the NoemaV3 training step). The pass releases the block after its last
+// use, but only where it can prove the block is unreachable afterwards. These
+// tests pin both halves: the release, and every escape that must block it.
+
+fn slConst(dest: u16, v: i64) ir_mod.IRInst {
+    return .{ .op = .const_int, .dest = dest, .imm = v };
+}
+fn slMalloc(dest: u16, size_v: u16, is_struct: bool) ir_mod.IRInst {
+    return .{ .op = .call_malloc, .dest = dest, .args = .{ size_v, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1, .struct_alloc = is_struct };
+}
+fn slFStore(base: u16, val: u16, off: u16) ir_mod.IRInst {
+    return .{ .op = .field_store, .src1 = base, .src2 = val, .field_offset = off };
+}
+fn slFAccess(dest: u16, base: u16, off: u16) ir_mod.IRInst {
+    return .{ .op = .field_access, .dest = dest, .src1 = base, .field_offset = off };
+}
+fn slLoadLocal(dest: u16, slot: u16) ir_mod.IRInst {
+    return .{ .op = .load_local, .dest = dest, .slot = slot };
+}
+fn slLoadMem(dest: u16, addr: u16) ir_mod.IRInst {
+    return .{ .op = .load_mem, .dest = dest, .src1 = addr };
+}
+fn slCall2(dest: u16, callee: i32, a0: u16, a1: u16) ir_mod.IRInst {
+    return .{ .op = .call, .dest = dest, .callee_fn_idx = callee, .args = .{ a0, a1, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+}
+fn slRet(v: u16) ir_mod.IRInst {
+    return .{ .op = .ret, .src1 = v };
+}
+fn slJump(target: u16) ir_mod.IRInst {
+    return .{ .op = .jump, .target_block = target };
+}
+
+fn slCountOp(f: *const ir_mod.IRFn, bi: u16, op: ir_mod.IROp) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < f.blocks[bi].inst_count) : (i += 1) {
+        if (f.blocks[bi].insts[i].op == op) n += 1;
+    }
+    return n;
+}
+
+fn slFill(f: *ir_mod.IRFn, bi: u16, insts: []const ir_mod.IRInst) void {
+    f.blocks[bi].label = bi;
+    f.blocks[bi].inst_count = @intCast(insts.len);
+    for (insts, 0..) |ins, i| f.blocks[bi].insts[i] = ins;
+}
+
+/// fn0 is the callee under test (one parameter, the struct block, in slot 1);
+/// fn1 is the caller that builds a struct literal and passes it in.
+fn buildSlModule(module: *ir_mod.IRModule, callee: []const ir_mod.IRInst, caller_b0: []const ir_mod.IRInst, caller_b1: ?[]const ir_mod.IRInst) void {
+    module.init();
+    {
+        const f = &module.fns[0];
+        ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+        f.param_count = 1;
+        f.param_slots[1] = 1;
+        f.block_count = 1;
+        f.vreg_count = 64;
+        slFill(f, 0, callee);
+    }
+    {
+        const f = &module.fns[1];
+        ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+        f.block_count = if (caller_b1 == null) 1 else 2;
+        f.vreg_count = 64;
+        slFill(f, 0, caller_b0);
+        if (caller_b1) |b1| slFill(f, 1, b1);
+    }
+    module.fn_count = 2;
+}
+
+/// A callee that only reads through the struct: it takes the block address,
+/// dereferences a field and returns a scalar. Nothing it does can make the
+/// block reachable after the call returns.
+const slCalleeReads = [_]ir_mod.IRInst{
+    slLoadLocal(10, 1),
+    slFAccess(11, 10, 0),
+    slLoadMem(12, 11),
+    slRet(12),
+};
+
+/// The caller shape the training path is full of: build the literal, fill its
+/// fields, hand it to a kernel, keep the result.
+const slCaller = [_]ir_mod.IRInst{
+    slConst(20, 24),
+    slMalloc(21, 20, true),
+    slFStore(21, 20, 0),
+    slFStore(21, 20, 8),
+    slCall2(22, 0, 21, 20),
+    slRet(22),
+};
+
+test "freeProvenLocalStructs releases a struct literal after its last use" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    buildSlModule(module, &slCalleeReads, &slCaller, null);
+
+    try std.testing.expect(ir_opt.freeProvenLocalStructs(module));
+
+    const b = &module.fns[1].blocks[0];
+    try std.testing.expectEqual(@as(u16, 7), b.inst_count);
+    // Inserted directly after the call (the last use), before the `ret`.
+    try std.testing.expectEqual(ir_mod.IROp.call_free, b.insts[5].op);
+    try std.testing.expectEqual(@as(u16, 21), b.insts[5].args[0]);
+    try std.testing.expectEqual(@as(u8, 1), b.insts[5].arg_count);
+    try std.testing.expectEqual(ir_mod.IROp.ret, b.insts[6].op);
+}
+
+test "freeProvenLocalStructs keeps a block a callee can hand back" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // The callee returns the very pointer it was given, so the block is still
+    // reachable through the caller's `v22` after the call.
+    const callee_returns_param = [_]ir_mod.IRInst{ slLoadLocal(10, 1), slRet(10) };
+    buildSlModule(module, &callee_returns_param, &slCaller, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(u16, 6), module.fns[1].blocks[0].inst_count);
+}
+
+test "freeProvenLocalStructs keeps a block published into another object" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // Same callee, but the caller also stores the struct pointer into a second
+    // heap block, which outlives the literal's own scope.
+    const caller_publishes = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, true),
+        slMalloc(23, 20, true),
+        slFStore(21, 20, 0),
+        slFStore(23, 21, 0),
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_publishes, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    // v21 is published, so it must survive; v23 has no use at all beyond its
+    // own construction and is released where it was built.
+    const b = &module.fns[1].blocks[0];
+    try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 0, .call_free));
+    var freed_v21 = false;
+    var i: usize = 0;
+    while (i < b.inst_count) : (i += 1) {
+        if (b.insts[i].op == .call_free and b.insts[i].args[0] == 21) freed_v21 = true;
+    }
+    try std.testing.expectEqual(false, freed_v21);
+}
+
+test "freeProvenLocalStructs keeps a block used outside its own block" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // The literal is built in B0 and consumed in B1, so no point in B0 runs
+    // exactly once after the last use.
+    const caller_b0 = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, true),
+        slFStore(21, 20, 0),
+        slJump(1),
+    };
+    const caller_b1 = [_]ir_mod.IRInst{
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_b0, &caller_b1);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 1, .call_free));
+}
+
+test "freeProvenLocalStructs leaves a plain @malloc alone" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // Identical shape, but the allocation is a user `@malloc`: its owner is the
+    // user, and only the user's `@free` may release it.
+    const caller_user_malloc = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, false),
+        slFStore(21, 20, 0),
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_user_malloc, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(u16, 5), module.fns[1].blocks[0].inst_count);
+}

@@ -2464,7 +2464,7 @@ pub const IRGen = struct {
                 var margs: [8]u16 = .{0} ** 8;
                 margs[0] = size_v;
                 const ptr_v = self.allocVreg();
-                self.emit(.{ .op = .call_malloc, .dest = ptr_v, .args = margs, .arg_count = 1 });
+                self.emit(.{ .op = .call_malloc, .dest = ptr_v, .args = margs, .arg_count = 1, .struct_alloc = true });
 
                 var fi = node.child2;
                 while (fi != 0) : (fi = self.ast.nodes[fi].child1) {

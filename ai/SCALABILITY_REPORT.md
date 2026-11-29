@@ -516,7 +516,7 @@ gösteriyor: 2005 MiB logits **+** satır başına ~1,08 KB çağrı-başı bell
 (1 MiB shard için ~1,1 GB) ≈ 3,1 GB → ölçülen 3773,3 MB tepe. Yani duvarın yarısı
 logits değildi ve dilimleme ikisini birden küçülttüğü için işe yaradı (bkz. 7.4).
 
-### 7.4 Yeni bulgu: çağrı başına ~1,08 KB/satır kalıcı bellek (mevcut yolda, düzeltilmedi)
+### 7.4 Yeni bulgu: çağrı başına ~1,08 KB/satır kalıcı bellek (kök neden bulundu ve düzeltildi: bkz. Bölüm 8)
 
 Dilimli koşunun tepesi 64 KiB'lık dilime rağmen 1346,8 MB oldu. Sebep dilimleme değil:
 tutulma `nv3_ek_hnb_fwd_bwd` **çağrı sayısı** ile lineer büyüyor ve legacy yolda da var.
@@ -535,14 +535,21 @@ Tutulma dilim boyutuyla da ölçekleniyor: aynı 16384 satırlık bütçede `chu
 315 KB/dilim, `chunk=2048` → 3200 KB/dilim. Yani maliyet ≈ satır × ~1,08-1,56 KB,
 çağrı başına.
 
-**Kök neden bulunamadı (doğrulanmadı).** `nv3_ek_hnb_fwd_bwd_acc` gövdesi ad düzeyinde
-dengeli: 33 `@malloc`, 33 `@free`, malloc edilip free edilmemiş tek isim yok. İki aday
-kalıyor ve ikisi de bu oturumda test edilmedi: (a) callee'lerden birinde koşullu atlanan
-bir `@free`, (b) freestanding native slab allocator'ın (`__lir_malloc`/`__lir_free`,
-`region_dir`, `FREED_MMAP`, `free_ring_cursor`) serbest blokları yeniden kullanmaması.
-Sonuç ne olursa olsun pratik etki aynı: **uzun eğitim koşuları dilimlemeyle bile RSS'i
-sınırsız büyütür** — 32084 dilim 1,3 GB, 100 bin dilim ~4 GB olur ve bu makinede
-(3939 MB RAM, swap 0) OOM-kill'e gider. Bir sonraki düzeltme sırası bu.
+**Kök neden bulundu ve düzeltildi (Bölüm 8).** Yukarıdaki iki adayın ikisi de ölçümle
+**aklandı**: (a) eğitim yolundaki her fonksiyonda `@malloc`/`@free` sayıları ve serbest
+bırakılan *isim kümeleri* dengeli, koşullu bloklardaki `@free`'ler de gerçekten
+çalışıyor; (b) allocator değil — 76 slot / 11 farklı boyut / ~2,2 MB turluk bir karışımı
+400 tur ayırıp serbest bırakan prob 10,16 → 10,09 MB ile düz kaldı ve C backend (gerçek
+libc `malloc`/`free`) aynı iş yükünde native'den **daha çok** büyüdü.
+
+Tutulma dil düzeyindeydi: `S { ... }` struct literal'i `@malloc` + alan yazımlarına
+iniyor ve **dilde o bloğu serbest bırakan hiçbir şey yok**. Geri-yayılım yolu satır
+başına `Nv3LinearGrad`/`Nv3SwiGluBuf`/`Nv3SwiGluGrad`, seviye başına
+`Nv3LevelSpec`/`Nv3HierBwdCtx`/`Nv3HaibSeq` kurduğu için ~1,08 KB/satır tam olarak
+buna karşılık geliyor. Düzeltme derleyicide (`freeProvenLocalStructs`), ölçümler ve
+kalite kapıları Bölüm 8'de. Bu tablodaki sayılar düzeltmeden **önce** ölçüldü ve
+olduğu gibi bırakıldı: 32084 dilim 1,3 GB, 100 bin dilim ~4 GB olur ve bu makinede
+(3939 MB RAM, swap 0) OOM-kill'e giderdi.
 
 ### 7.5 8 MB kanıt koşusu (istenen küçük kanıt)
 
@@ -644,4 +651,221 @@ printf '%s\n' /tmp/corpus8mb.txt ai/noema_v3/prod_bridge_scaffold.tr.txt \
 /tmp/sds ai/noema_v3/corpus_locked/train_soa 1
 /tmp/sds ai/noema_v3/corpus_locked/train_soa 50
 /tmp/sds ai/noema_v3/corpus_locked/train_soa 64               # harness 64 adımda sınırlı
+```
+
+## 8. Eğitim belleğinin kök nedeni: struct literal'i bedava değil (2026-11-29)
+
+§7.4'te ölçülen "çağrı başına ~1,08 KB/satır kalıcı bellek"in nedeni bulundu, derleyicide
+düzeltildi ve eğitim kalitesi bit-özdeş kaldı. Bu bölüm kanıt zincirini, düzeltmeyi ve
+önce/sonra ölçümlerini içeriyor.
+
+### 8.1 Bulgu: struct literal'i bir heap bloğu ve onu kimse bırakmıyor
+
+`ir_gen.zig`'de `.struct_init` şu IR'ı üretiyor (`-O2`, `--emit-ir`, 3 alanlı bir struct
+için döngü gövdesi):
+
+```
+B4:
+  [0] v39 = call_malloc (args=1)     ; <- struct literal'in bloğu (const 24 bayt)
+  [1] *(v39 + 0) = v2                ; alan yazımları
+  [2] *(v39 + 8) = v2
+  [3] *(v39 + 16) = v2
+  [4] v46 = call use_it(2 args)      ; struct değeri = bloğun adresi
+```
+
+Aynı `main`'de 4 `call_malloc` ve yalnızca 2 `call_free` vardı: ikisi kullanıcının yazdığı
+`@free(buf)`/`@free(ob)`. **Struct literal'leri için tek bir `@free` yok** — dilde struct
+değerinin yıkıcısı (destructor) ya da bırakma sözdizimi yok, dolayısıyla her
+*çalıştırma* bir bloğu sürecin sonuna kadar tutuyor. Döngü içinde kurulan struct sayısı
+kadar blok birikiyor.
+
+Eğitim yolunda bu, satır başına 3-4 struct demek: `nv3_ek_hnb_top_fwd_bwd`'nin satır
+döngüsü `Nv3LinearGrad` (3 alan) + `Nv3SwiGluBuf` (3) + `Nv3SwiGluGrad` (7) kuruyor,
+`nv3_swiglu_backward` çağrı başına `Nv3LinearGrad`×3, `hier_bwd`/`level_run` ise
+`Nv3LevelSpec`/`Nv3LevelGradSpec`/`Nv3HierBwdCtx`/`Nv3HaibSeq`/`Nv3HaibSeqGrad` kuruyor.
+
+### 8.2 Kanıt zinciri: ne elendi, ne kaldı
+
+Ölçüm yöntemi hep aynı: ayrı süreçte tek çocuk, `getrusage(RUSAGE_CHILDREN).ru_maxrss`
+(birikimli ölçüm yapan `rss.py`/`bisect.py` kullanılmadı).
+
+| # | Şüpheli | Prob | Sonuç |
+|---|---|---|---|
+| 1 | native slab allocator'ı serbest bloğu yeniden kullanmıyor | 76 slot / 11 boyut / ~2,2 MB tur ×400 | **aklandı**: 10,16 → 10,09 MB düz |
+| 2 | struct'ı değerle geçirme tahsis ediyor | 6 ve 17 alanlı struct ×200.000 çağrı | **aklandı**: 10,08 / 10,09 MB düz |
+| 3 | iç içe yaşam ömrü (dış 1,8 MB tutarken iç 645×672 B) | `nest_probe.lir` gerçek boyutlarla ×400 | **aklandı**: 10,18 → 10,20 MB düz |
+| 4 | koşullu bloktaki `@free` codegen'de düşüyor | `cond_free.lir` (gerçek yapı birebir) ×400 | **aklandı**: üç mod da düz |
+| 5 | kuyruk `@free` (inline edilmeyen fonksiyonun son deyimi) üretilmiyor | `tail_free.lir` 36 blok, 2/5 tampon, 96-672 B ×200.000 | **aklandı**: 4 mod da düz |
+| 6 | çekirdeklerden biri sızdırıyor | `mem_bisect.lir` mod 11-15, **1.000 çağrı** | yanıltıcı: hepsi düz göründü |
+| 7 | aynı çekirdekler, **200.000 çağrı** | mod 11 / 14 / 12 | **sızıntı göründü**: 111,37 / 50,09 / 13,35 MB |
+| 8 | `nv3_linear_backward` ve `nv3_swiglu_forward` kaynaklarında **hiç `@malloc` yok** ama büyüyorlar | — | ortak payda: probun döngüsündeki `let s = Struct{...}` |
+| 9 | döngü içi struct kurulumu, kontrollü | `struct_leak.lir` 3 / 7 / 17 alan + 2 kontrol | **kök neden**: 11,5 / 75,8 / 204,3 B/tur; kontroller 0,07 ve 0,42 B/tur |
+
+İki ders: (i) kaynak düzeyinde `@malloc`/`@free` saymak bu sınıfı **hiç** yakalamıyor,
+çünkü tahsis dilin kendisinden geliyor; (ii) 1.000 çağrılık izolasyon testi 0,5 MB'lık
+bir sızıntıyı 10 MB'lık tabanın içinde gizliyor — izolasyon ölçümleri en az 50.000-200.000
+çağrıyla koşulmalı.
+
+Yan bulgu: `nv3_haib_read_f32_state` / `nv3_haib_write_f32_state`
+(`noema_v3_haib.lir:170-211`) dengeli ama **hiçbir yerden çağrılmıyor**; `use_fp32_ckpt`
+yolu bunları kullanmıyor (ölü kod, temizlenmedi).
+
+### 8.3 Düzeltme: `freeProvenLocalStructs` (derleyici)
+
+Üç dosya:
+
+* `ir.zig` — `IRInst`'e `struct_alloc: bool = false`: yalnızca struct literal'inin
+  `call_malloc`'ında işaretli. Kullanıcı `@malloc`'ı, `array_lit`/`tuple_lit` ve closure
+  tahsisleri işaretsiz kalıyor ve bu geçiş onlara **dokunmuyor** (sahiplikleri başka).
+* `ir_gen.zig` — `.struct_init` indirmesi işaretleyi koyuyor.
+* `ir_opt.zig` — `freeProvenLocalStructs`, `optimize()`'ın en sonunda (son CFG üzerinde)
+  koşuyor. Bloğu son kullanımından hemen sonra bırakıyor, ama yalnızca şu dört koşulun
+  hepsi kanıtlanırsa:
+  1. değerin ve onun `copy`/`phi`/`@ptr_add` takma adlarının **tüm** kullanımları bloğu
+     ayıran basic block içinde — böylece `@free` her tahsis için tam bir kez çalışır
+     (döngü gövdesinde güvenli olmasını sağlayan bu);
+  2. hiçbir kullanım onu `ret` ile döndürmüyor, belleğe ya da başka bir aggregate'e
+     yazmıyor, yerel slota park etmiyor, dolaylı/bilinmeyen çağrıya vermiyor;
+  3. geçirildiği her fonksiyon argüman tutmuyor — `fnRetainsArgs`, çağrı grafı üzerinde
+     parametre slotlarından tohumlanan ve `copy`/`phi`/`ptr_add` ile büyütülen bir
+     sabit-nokta;
+  4. fonksiyon `STRUCT_ALIAS_MAX_VREGS` (16384) altında, yani kanıt kurulabiliyor.
+
+Ölü bir bloğu bırakmak hesaplanan hiçbir değeri değiştirmediği için sonuçlar bit-özdeş
+kalıyor; kanıt yanlış olsaydı runtime'ın freed-chunk cookie'si (use-after-free tuzağı)
+bütün backend'lerde bunu hemen yakalardı — test paketi bunu zaten koşuyor.
+
+İlk sürümün ölçülebilir hatası da kayda geçsin: parametre takma-ad kümesi skaler `i64`/`f64`
+parametreleri de içerdiği için `while i < n` gibi sıradan bir karşılaştırma "yayınlama"
+sayılıyor, neredeyse her callee "argüman tutuyor" işaretleniyor ve struct'lar
+bırakılmıyordu. Belirti ayırt ediciydi: tek başına struct probu düzeldi (204,3 → 0,01
+B/tur) ama eğitim yolu hiç değişmedi (mod 11: 111,30 MB). `isScalarUseOp` beyaz listesi
+(sabitler, skaler aritmetik/karşılaştırma, genişlik ve float dönüşümleri, kontrol akışı,
+`copy`/`phi`, işaretçiden *okuma*) ile yayınlama sayılan op'lar artık yalnızca store'lar,
+`ret` ve `call_*` builtin'leri.
+
+### 8.4 Ölçümler: önce / sonra
+
+Hepsi ayrı süreçte tek çocuk tepe RSS'i. "Önce" sayıları aynı kaynak, aynı harness ve
+geçiş kapatılarak (`zig build` + aynı `lir build`) alındı.
+
+**Üretim yolu — `soa_deep_step`, locked shard (645 satır), A/B:**
+
+| adım | geçiş KAPALI | geçiş AÇIK | adım başına |
+|---|---|---|---|
+| 1 | 10,09 MB | 10,19 MB | — |
+| 50 | **38,20 MB** | **10,12 MB** | 597 KB → ~0 |
+| 64 | **47,73 MB** | **9,99 MB** | 597 KB → ~0 |
+
+KAPALI sütunu §7.4'ün kayıtlı tablosuyla birebir aynı (38,2 / 47,7 MB), yani harness
+eski ölçümü yeniden üretiyor.
+
+**`mem_bisect.lir`, rows=645, coarse/fine ckpt 16/4, fp32 ckpt açık:**
+
+| mod | aşama | tur | önce | sonra | ACC (önce = sonra) |
+|---|---|---|---|---|---|
+| 11 | `nv3_swiglu_backward` izole | 200.000 | 111,37 | **10,09** | 0.0 = 0.0 |
+| 14 | `nv3_swiglu_forward` izole | 200.000 | 50,09 | **10,12** | 0.0 = 0.0 |
+| 12 | `nv3_linear_backward` izole | 200.000 | 13,35 | **10,08** | 0.0 = 0.0 |
+| 7 | `top_fwd_bwd` geri yolu | 100 | 35,76 | **10,04** | 357663.94516 = 357663.94516 |
+| 9 | `level_run` geri yolu | 100 | 13,46 | **10,12** | 0.0 = 0.0 |
+| 10 | `two_level_fwd_bwd` (zaten temizdi) | 100 | 10,11 | 10,06 | 0.0 = 0.0 |
+| 2 | tam ileri+geri | 100 | 71,78 | **9,87** | 801.392361 = 801.392361 |
+| 2 | tam ileri+geri | 400 | 274,46 | **10,13** | — |
+| 3 | tam eğitim adımı (apply dahil) | 100 | 72,28 | **10,09** | 399.196841 = 399.196841 |
+| 3 | tam eğitim adımı | 150 / 200 | — | 10,10 / 10,21 | 400.859936 / 401.217635 (iki tekrarda aynı) |
+| 1 | yalnız ileri | 100 | 10,13 | 10,08 | 801.392361 = 801.392361 |
+
+**Dil düzeyi prob (`struct_leak.lir`, 200.000 tur):**
+
+| mod | içerik | önce | sonra |
+|---|---|---|---|
+| 1 | 3 alanlı struct döngüde | 12,30 MB (11,5 B/tur) | **10,17 MB (0,38 B/tur)** |
+| 2 | 7 alanlı struct döngüde | 24,55 MB (75,8 B/tur) | **10,21 MB (0,60 B/tur)** |
+| 3 | 17 alanlı struct döngüde | 49,07 MB (204,3 B/tur) | **10,21 MB (0,56 B/tur)** |
+| 4 | kontrol: struct yok | 10,11 MB (0,07 B/tur) | 10,14 MB (0,23 B/tur) |
+| 5 | struct döngü **dışında** bir kez | 10,18 MB (0,42 B/tur) | 10,14 MB (0,23 B/tur) |
+
+Struct'ı bir fonksiyona geçiren şekil (`pass_struct.lir`, 200.000 tur, iki struct/ tur):
+**24,55 → 10,16 MB**, `PS_ACC=114400000.0` önce ve sonra birebir aynı.
+
+Ölçüm dürüstlüğü: mod 3 @200 için bir koşuda 1816,82 MB okundu; bu, belgelenmiş birikimli
+`RUSAGE_CHILDREN` artefaktının bilinen sabitiydi (1816,80). Aynı ölçüm iki tekrar × üç tur
+sayısında 10,10-10,21 MB verdi ve tek okuma reddedildi.
+
+### 8.5 Kalite kapıları: eğitim kalitesi düşmedi
+
+| kapı | beklenen | ölçülen |
+|---|---|---|
+| locked shard `SOA_BPB` | 7.987905 | **7.987905** (`SOA_OK=1`, `SOA_LOSS_NATS=3543.548054`) |
+| `train_cli … 20 8` train | 7.987905 → 5.959565 | **aynı** |
+| dev | 7.983638 → 6.11168 | **aynı** |
+| test / `q5_heldout_bpb` | 7.983105 → 6.083383 | **aynı** |
+| `trained_steps` / `q_gate_pass` / `all_splits_bpb_improved` | 36 / 1 / 1 | **36 / 1 / 1** |
+| `zig build test` | exit 0 | **exit 0** (5 yeni geçiş testi dahil) |
+| `ai/run_tests.py` | 222 / 0 | **222 / 0** (`-O2`, native + vm + c) |
+| downstream binary'ler | derleniyor | 6/6 derlendi (920346, 936282, 841450, 990730, 1201538, 1234426 B) |
+| WASM backend | derleniyor | derlendi (6926 B); VM 2000 turda doğru sonuç (`SL_ACC=6000.0`) |
+
+Yeni testler `src/bootstrap/tests.zig`'de: bırakma, `ret` ile geri verilen parametre,
+başka bir nesneye yazılan struct, kendi bloğu dışında kullanılan struct ve işaretsiz
+kullanıcı `@malloc`'ı (dokunulmamalı).
+
+### 8.6 Ne kaldı (dürüst kapanış)
+
+1. **Struct literal'i hâlâ heap'te.** Düzeltme sızıntıyı kaldırıyor ama tahsis/serbest
+   bırakma çiftini değil. Doğrusu bloğu fonksiyon çerçevesinde bir slota koymak
+   (`sd.total_size` derleme zamanında sabit) — bu malloc/free trafiğini tamamen siler.
+   Dört backend'de codegen değişikliği gerektirdiği için bu turda yapılmadı.
+2. **Kaçış kanıtı tek blokla sınırlı.** Kullanımları birden çok bloğa yayılan struct'lar
+   (örneğin döngü dışında kurulup döngü içinde kullanılanlar) bırakılmıyor: güvenli taraf,
+   ama hâlâ birikme potansiyeli var.
+3. **`tuple_lit` / `array_lit` / closure tahsisleri** aynı işareti taşımıyor ve bu geçiş
+   onlara bakmıyor. Döngü içinde tuple kuran kod aynı sınıftan etkilenmeye devam eder.
+4. **Ölü kod:** `nv3_haib_read_f32_state` / `nv3_haib_write_f32_state` hiç çağrılmıyor.
+5. §6.5'in kalan maddeleri değişmedi: `read_file_whole` sessiz OOM, `nv3_soa_load` 1 MiB
+   tavanı, `STREAM_CHUNK` ↔ tavan %2 payı.
+6. §7.4'ün "1 MiB shard, 32084 dilim → 1346,8 MB" satırı artık bu düzeltmeyle yeniden
+   ölçülmeli (koşu ~812 s, bu turda tekrarlanmadı).
+
+### 8.7 Tekrar üretim
+
+```bash
+export PATH=/tmp/zigbin:$PATH
+zig build
+
+# Dil probu: 3/7/17 alanlı struct döngüde + iki kontrol (200.000 tur)
+lir build -O2 ai/noema_v3/perf/struct_literal_leak.lir --backend=native -o /tmp/vw/sl
+for m in 1 2 3 4 5; do /tmp/vw/sl $m 200000; done     # ayrı süreçte tepe RSS ölç
+
+# Struct'ı fonksiyona geçiren şekil (200.000 tur): önce 24,55 MB -> sonra 10,16 MB
+lir build -O2 ai/noema_v3/perf/struct_pass_leak.lir --backend=native -o /tmp/vw/psp
+/tmp/vw/psp                                            # PS_ACC=114400000.0 (önce = sonra)
+
+# Aklanan şüphelilerin negatif kontrolleri — hepsi düz kalmalı
+for f in probe_cond_free probe_tail_free probe_nested_lifetimes probe_five_mixed_allocs; do
+    lir build -O2 ai/noema_v3/perf/$f.lir --backend=native -o /tmp/vw/$f
+done
+/tmp/vw/probe_cond_free 1 400 645          # koşullu bloktaki @free düşmüyor
+/tmp/vw/probe_tail_free 1 200000 84        # inline edilmeyen fonksiyonda kuyruk @free var
+/tmp/vw/probe_nested_lifetimes 1 400 645   # gerçek boyutlarla iç içe yaşam ömrü
+/tmp/vw/probe_five_mixed_allocs 5 200000   # swiglu_backward'ın 5 karışık tahsisi
+
+# Aşama probu: mod 11/14/12 izole çekirdekler, 7/9/10 aşamalar, 1/2/3 tam yol
+lir build -O2 ai/noema_v3/perf/mem_bisect.lir --backend=native -o /tmp/vw/mb
+/tmp/vw/mb 11 200000 645      # önce 111,37 MB -> sonra 10,09 MB
+/tmp/vw/mb 2  400    645      # önce 274,46 MB -> sonra 10,13 MB
+/tmp/vw/mb 3  100    645      # önce  72,28 MB -> sonra 10,09 MB
+
+# Üretim yolu A/B: geçişi kapat (ir_opt.zig'deki çağırı), yeniden derle, ölç
+lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/vw/sds
+/tmp/vw/sds ai/noema_v3/corpus_locked/train_soa 64   # 47,73 MB -> 9,99 MB
+
+# Kalite kapıları
+lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/vw/sds
+/tmp/vw/sds                                          # SOA_BPB=7.987905
+lir build -O2 ai/noema_v3_train_cli.lir --backend=native -o /tmp/vw/train_cli
+/tmp/vw/train_cli /tmp/vw/nv3_gate.npg3 20 8         # q_gate_pass=1
+zig build test
+python3 ai/run_tests.py                              # 222 / 0
 ```

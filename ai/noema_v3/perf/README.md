@@ -569,3 +569,30 @@ zig build test
 python3 ai/run_tests.py            # 222/222
 python3 bench/rust_compare/run_c.py --rounds 1   # 11/11, exit 0
 ```
+
+## Bellek probları (Bölüm 8: struct literal'i sızıntısı)
+
+`ai/SCALABILITY_REPORT.md` §8'in kanıt zinciri. Hepsi `-O2` ile derlenir ve **ayrı bir
+süreçte tek çocuk** olarak koşulur; tepe RSS `getrusage(RUSAGE_CHILDREN).ru_maxrss` ile
+okunur (birikimli ölçüm yapan betikler kullanılmaz).
+
+| dosya | ne ölçer | düzeltmeden önce | sonra |
+|---|---|---|---|
+| `struct_literal_leak.lir` | döngüde 3/7/17 alanlı struct literal'i + 2 kontrol | 11,5 / 75,8 / 204,3 B/tur | 0,38 / 0,60 / 0,56 B/tur |
+| `struct_pass_leak.lir` | struct'ı fonksiyona geçiren şekil, 200.000 tur | 24,55 MB | 10,16 MB (`PS_ACC` aynı) |
+| `mem_bisect.lir` | eğitim yolunun aşama aşama ikili araması (mod 1-15) | mod 2 @400: 274,46 MB | 10,13 MB |
+| `probe_cond_free.lir` | **negatif kontrol**: koşullu bloktaki `@free` codegen'de düşüyor mu | düşmüyor (düz) | düz |
+| `probe_tail_free.lir` | **negatif kontrol**: inline edilmeyen fonksiyonun kuyruk `@free`'i üretiliyor mu | üretiliyor (düz) | düz |
+| `probe_nested_lifetimes.lir` | **negatif kontrol**: gerçek boyutlarla iç içe yaşam ömrü/fragmentasyon | düz | düz |
+| `probe_five_mixed_allocs.lir` | **negatif kontrol**: `swiglu_backward`'ın 5 karışık boyutlu tahsisi | düz | düz |
+
+`mem_bisect.lir` kullanımı:
+`mb <mod> <tur> <satır> [shard_dir] [coarse_ckpt] [fine_ckpt] [use_fp32_ckpt]`.
+Modlar: 1 ileri · 2 ileri+geri · 3 tam adım · 4 yalnız `apply_grads` · 5 `soa_load`+free ·
+6 `nv3_trainer_run_soa` · 7 `top_fwd_bwd` geri · 9 `level_run` geri · 10
+`two_level_fwd_bwd` · 11 `swiglu_backward` · 12 `linear_backward` · 13
+`softmax_ce_fwd_bwd` · 14 `swiglu_forward` · 15 `linear_forward` (15'in çıkış tamponu
+`out_dim` boyunda değil, `exit=-4` trap'i beklenen davranış).
+
+İzolasyon modlarını (11-15) **en az 50.000-200.000 turla** koşun: 1.000 tur, 0,5 MB'lık
+bir sızıntıyı 10 MB'lık tabanın içinde gizliyor ve bu oturumda tam olarak bu yanılttı.
