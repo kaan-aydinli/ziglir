@@ -216,3 +216,238 @@ Bu çalışma **ingest capacity ceiling'i kaldırdı** ve **sınırlı bellekli 
 | `ai/src/noema_v3/noema_v3_nv3g.lir` | **Adım 4:** `NV3_SYN_INIT_*` + 2× büyüme (`atoms/arena/ht/toks/docs_grow`, `atom_ensure`, `ht_find`, `ingest_free`, `scan_docs`, `tokenize_all`), `gh` 30 slot (`[26]` flags, `[27]` kayıp, `[28]` shift), checkpoint sürüm 2, `@lseek` boyut doğrulamalı loader, shift 31 |
 | `ai/src/noema_v3/noema_v3_synth.lir` | **Adım 4:** trigram araması shift'i `gh[28]`'den okur |
 | `ai/tests/noema_v3_15_dynamic_ingest_capacity.lir`(+`.expected`) | **yeni (Adım 4):** dinamik kapasite + v1/v2 format regresyonu (native, c) |
+
+---
+
+## 6. 600 MB pretraining koşusu ve sınır/kırpma denetimi
+
+**Soru (kullanıcı):** *600 MB pretraining veri seti ile eğitim yap; sonrasında eğitimde bir
+sınır/kırpma var mı kontrol et.* Aşağıdaki her sayı bu host'ta gerçekten koşuldu
+(Intel Xeon @ 2.60 GHz, Ice Lake-SP, 2 core, **3939 MB RAM, swap 0**, 21 GB disk).
+
+### 6.1 Veri: 600 MB corpus nasıl üretildi (dürüst tanım)
+
+Bu ortamda gerçek web ölçekli Türkçe veriye ulaşım yok (dış erişim: github.com,
+codeload.github.com, api.github.com, registry.npmjs.org, pypi.org,
+files.pythonhosted.org). Repodaki en büyük corpus 582 KB, trainer'ın locked
+corpus'u **646 bayt / 6 doc**.
+
+`ai/noema_v3/build_pretrain_corpus_at_scale.py` (yeni) repodaki **her Türkçe
+cümleyi** toplar (prose corpuslar + corpus üreticilerin topic tabloları + tüm
+markdown + LIR kaynaklarındaki Türkçe yorum/string), tekilleştirir ve
+`<veriayrimi>` ayraçlı doc'lar hâlinde hedef boyuta kadar deterministik olarak
+yazar:
+
+| özellik | değer |
+|---|---|
+| havuz | **1989 benzersiz cümle, 177.488 B** (kaynak: 3 prose, 20 markdown, 40 lir) |
+| hedef | 600.000.000 B |
+| üretilen | **600.000.454 B, 1.015.129 doc**, tekrar eden doc **0**, 10,5 s |
+| sha256 (ilk 16) | `b6546cd376993c0c` |
+| tekrar oranı | havuzun **3381 katı** |
+
+Yani çıktı **doc düzeyinde benzersiz, cümle düzeyinde tamamen tekrarlı**: her
+cümle insan yazımı gerçek Türkçe, her doc taze bir kombinasyon. Bu ayrım
+sonuçları okurken önemli — atom/n-gram istatistikleri **havuzla** sınırlı kalır
+(`atoms=7318` her ölçekte aynı), ingest/streaming/shard/bellek davranışı ise
+**bayt miktarıyla** ölçeklenir; 600 MB'lık bu corpus ikincisini ölçmek içindir.
+
+`--parts N` seçeneği aynı deterministik akışı **doc sınırında** N dosyaya böler.
+Bölme sonradan değil üretimde yapılır, çünkü 600 MB'ı bellekte yeniden bölmek bu
+host'ta kendisi OOM-kill ile sonuçlanıyor (ölçüldü: naive `read_text().split()`
+öldürüldü).
+
+**Kendine-referans uyarısı ve sabitlenmiş havuz.** Üretici repoyu taradığı için
+havuz repo durumuna bağlıdır: bu 600 MB koşusu **1989 cümle / 177.488 B** havuzla
+üretilmişti; koşunun kendi rapor ve harness dosyaları (bu bölüm, `soa_deep_step.lir`
+yorumları) repoya eklenince havuz **2034 cümle / 180.369 B**'ye çıktı. Yani
+`b6546cd376993c0c` sha256'lı corpus yalnızca o repo durumunda tekrar
+üretilebilir. Tekrar üretilebilirlik için havuz sabitlendi:
+`ai/noema_v3/pretrain_pool_snapshot.txt` (2034 cümle) ve `--pool-file` seçeneği —
+snapshot ile iki koşu bayt-bayt aynı çıktı (2 MB probu, sha256
+`4bfe57f605ba5695`, `cmp` eşit). Ölçülen ölçek/sınır sonuçları 45 cümlelik havuz
+farkından etkilenmez: doc başına ~591 B, doc sayısı 1.015.129, hedef bayt ve
+bellek/süre davranışı aynı kalır. Script artık `--pool-file` verilmediğinde bu
+bağımlılığı stderr'da uyarı olarak basıyor.
+
+### 6.2 Tek koşu: 600 MB OOM-kill ile ölüyor (fail-closed değil)
+
+```
+/tmp/vw/upload_trainer  <  600.000.454 B corpus
+→ exit=-9 (SIGKILL, OOM-killer)  wall=84.1 s  peak VmHWM=3066 MB  shard=0
+```
+
+Kök neden tek satır: `ai/noema_v3_upload_trainer.lir:255`
+
+```
+let main_buf = nv3_ut_read_file_whole(in_txt, len_box)
+```
+
+Adım 4 Faz C'nin `read_file_cap` → `read_file_whole` değişikliği **sessiz
+kırpmayı** kaldırdı (doğru), ama corpus'un tamamını RAM'e okumaya devam ediyor.
+SoA yolu (`nv3_stream_pack_shards`, satır 321) 1 MiB pencereyle akıyor ve
+bellekten bağımsız; **grafik/NPG yolu ise `main_buf` üzerinden gidiyor** ve
+RSS corpus boyutuyla doğrusal büyüyor:
+
+| corpus | wall | peak RSS | MB RSS / MB corpus |
+|---|---|---|---|
+| 8 MB | 8,3 s | 52,8 MB | 6,6 |
+| 64 MB | 69,8 s | 417,1 MB | 6,5 |
+| 600 MB | **84,1 s → SIGKILL** | **3066 MB** | — (duvar) |
+
+Ölçülen eğilim 600 MB için ~3,9 GB öngörüyordu; toplam RAM 3939 MB, swap 0.
+**Bu bir kırpma değil, sessiz bir çökme:** ne `ok=0` zarfı ne hata kodu
+üretiliyor, süreç kernel tarafından öldürülüyor ve 0 shard yazılıyor.
+
+### 6.3 Parçalı koşu: 600 MB'ın tamamı kayıpsız işlendi
+
+Corpus 8 × ~75 MB parçaya bölündü (doc sınırında, `--parts 8`) ve her parça
+ayrı koşu olarak işlendi. **8/8 `exit=0`, `ok=1`:**
+
+| parça | wall | peak RSS | topics | soa_docs | corpus_bytes | shard | SoA MB |
+|---|---|---|---|---|---|---|---|
+| part00 | 90,0 s | 489 MB | 126.666 | 126.666 | 75.000.485 | 72 | 454 |
+| part01 | 96,0 s | 489 MB | 126.975 | 126.975 | 75.000.259 | 72 | 454 |
+| part02 | 90,0 s | 489 MB | 126.890 | 126.890 | 75.000.519 | 72 | 454 |
+| part03 | 87,0 s | 489 MB | 126.875 | 126.875 | 75.000.078 | 72 | 454 |
+| part04 | 87,0 s | 489 MB | 126.821 | 126.821 | 75.000.527 | 72 | 454 |
+| part05 | 90,0 s | 489 MB | 127.097 | 127.097 | 75.000.740 | 72 | 454 |
+| part06 | 87,0 s | 489 MB | 126.902 | 126.902 | 75.000.468 | 72 | 454 |
+| part07 | 90,0 s | 489 MB | 126.903 | 126.903 | 74.997.294 | 72 | 454 |
+| **TOPLAM** | **717 s (12 dk)** | **489 MB** | **1.015.129** | **1.015.129** | **600.000.370** | **576** | **3633** |
+
+| denetim | sonuç |
+|---|---|
+| doc kaybı | **0** (corpus 1.015.129 doc → `topics` 1.015.129 → `soa_docs` 1.015.129) |
+| bayt kaybı | **0** (`corpus_bytes` toplamı = üretilen 600.000.370 B) |
+| `ingest_loss` | **0** (8/8) · `ingest_flags=24` (8/8 aynı: büyüme bayrakları, kayıp değil) |
+| `anti_verbatim_audit_ok` | **1** (8/8) |
+| `atoms` | **7318** (8/8 aynı — havuzla sınırlı, corpus boyutuyla büyümez) |
+| `npg_steps` | **16** (8/8 aynı — bkz. 6.4: veri miktarından bağımsız sabit) |
+| SoA genişleme | **6,06×** (600 MB metin → 3633 MB SoA: stream 1×, prov 1×, weight 4× f32, reset 1/8×, docs.idx 32 B/doc) |
+
+### 6.4 Asıl sınır: derin model eğitimi 600 MB'a hiç ulaşmıyor
+
+**(a) Upload trainer'ın derin eğitimi sabit 768 bayt.**
+`ai/noema_v3_upload_trainer.lir:350-359`:
+
+```
+let win_len: i64 = 48
+let target_steps: i64 = 16
+while st < target_steps {
+    w_off = (st * 97) % (main_len - win_len - 1)
+    ... nv3_ek_hnb_fwd_bwd(m, batch, 1)          // t_len = 48
+        nv3_trainer_apply_grads(tr, 0.015, 2.0)  // lr sabit, clip 2.0
+```
+
+16 adım × 48 bayt = **768 bayt**. 8 parçada toplam **6144 bayt**, yani 600 MB'ın
+**%0,001'i** derin model eğitimine girdi. `target_steps` ve `win_len` corpus
+boyutuna, doc sayısına veya bayt sayısına bağlı değil; 8 MB'da da 64 MB'da da
+600 MB'da da `npg_steps=16` ölçüldü. Isınma için
+`checkpoints/noema_v3_promoted.npg3` yükleniyor (`let _warm = ...`, dönüş
+değeri **kullanılmıyor**).
+
+**(b) Gerçek shard hacmi üzerinde eğitim: bellek duvarı + süper-lineer maliyet.**
+`ai/noema_v3/perf/soa_deep_step.lir` (yeni) tek bir `nv3_trainer_run_soa` adımını
+(fwd+bwd+PreOpt) ölçüyor:
+
+| shard | t_len | adım süresi | **ms/bayt** | peak RSS | logits tahsisi | sonuç |
+|---|---|---|---|---|---|---|
+| locked train_soa | 645 | 193 ms | 0,2995 | küçük | 1 MB | `ok=1 bpb=7.987905` |
+| probe (400 KB corpus) | 392.001 | **347,1 s** | **0,8854** | **2421 MB** | 766 MB | `ok=1 read=670 accepted=670 rejected=0 bpb=7.987754` |
+| 600 MB koşusunun shard_0'ı | 1.027.478 | — | — | **3504 MB → SIGKILL** | **2104 MB** | **exit=-9, 56 s** |
+
+İki sonuç:
+
+1. **Maliyet süper-lineer.** Bayt başına 0,30 ms → 0,89 ms (t_len 608× büyüyünce
+   ~3×). 600 MB'lık tek pass bu katsayıyla `600e6 × 0,8854 ms ≈ 531.000 s`
+   = **~147 saat (6 gün)**, ve katsayı büyümeye devam ettiği için bu **iyimser**.
+2. **`logits = t_len × 256 × 8` materyalizasyonu 1 MiB shard'da 2,1 GB**
+   (`noema_v3_trainer.lir:192`), toplam ~3,5 GB peak → swap'sız 3,9 GB host'ta
+   OOM-kill. Yani **pack tarafının ürettiği shard'lar train tarafında
+   yüklenemiyor**: `NV3_UT_STREAM_CHUNK = 1 MiB` (upload_trainer:21) ile
+   `nv3_soa_load(dir, 1048576)` (trainer.lir:176) aynı sayıya ayarlı, ama ölçülen
+   `stream.bin = 1.027.479 B` (chunk + sınırını aşan doc'un tamamı taşınıyor) ve
+   bunun logits faturası host RAM'inin %54'ü.
+
+**(c) Derin eğitim CLI'si 600 MB'ı hiç görmüyor.**
+`ai/noema_v3_train_cli.lir:312-314` yolları sabit:
+`ai/noema_v3/corpus_locked/{train,dev,test}_soa` = **646 B / 6 doc**. 576 shard'lık
+3,6 GB SoA çıktısı hiçbir eğitim yolunda tüketilmiyor.
+
+### 6.5 Sınır ve kırpma envanteri (kod kanıtlı)
+
+| # | konum | sınır/kırpma | davranış | 600 MB'da ölçülen |
+|---|---|---|---|---|
+| 1 | `upload_trainer.lir:255` `read_file_whole` | corpus RAM'e tam okunur | **sessiz çökme (OOM-kill)** | peak 3066 MB → `exit=-9`, 0 shard |
+| 2 | `upload_trainer.lir:350-359` | `target_steps=16`, `win_len=48` | sabit, veriye köre | **768 B/parça = %0,001** |
+| 3 | `trainer.lir:176` `nv3_soa_load(dir, 1048576)` | shard başına 1 MiB | **fail-closed** (`soa.lir:86-89`: `total > max_bytes → return 0`) | 1.027.479 B shard sığdı (%98) |
+| 4 | `trainer.lir:192` `logits = t_len*256*8` | bellek = 2048 B/bayt | **OOM-kill** | 392 KB→2421 MB ✓; 1 MiB→3504 MB ✗ |
+| 5 | `preopt.lir:58-67` `nv3_preopt_clip_scale` | **global L2 gradyan kırpma** `max_norm=2.0` | `scale=max_norm/(gnorm+1e-12)`; NaN/Inf → `-1.0` | kırpma VAR (train_cli `lr, 2.0`; upload_trainer `0.015, 2.0`) |
+| 6 | `trainer.lir:108-118` `apply_grads` | non-finite gradyan | gradyanlar sıfırlanır, **adım sessizce atlanır** (sayaç yok) | telemetri boşluğu |
+| 7 | `upload_trainer.lir:181` | SHA-256 için 32 MiB cap | **fail-closed** ("never publish a digest computed over a prefix", giriş atlanır) | kök neden: artımlı `@sha256` yok |
+| 8 | `upload_trainer.lir:272` | bridge scaffold 256 KiB cap | **sessiz kırpma** (`read_file_cap` ayırt edilemez) | kullanılmadı (`-`) |
+| 9 | `stream_ingest.lir:131` | chunk'tan büyük doc | **fail-closed** `NV3_STREAM_ERR_DOC_TOO_LARGE` (doc bölünmez/kaybolmaz) | 0 olay |
+| 10 | `stream_ingest.lir:107-110` | `@mkdir` tek seviye, `_mkroot` dönüşü kontrolsüz | hata **`NV3_STREAM_ERR_PACK(4)`** olarak görünür (yanıltıcı teşhis; veri kaybı yok) | ölçüldü: iç içe `out_soa` yolunda 5/8 parça `exit=1`, `ok=0` |
+| 11 | `NV3_UT_STREAM_CHUNK=1 MiB` ↔ #3 | pack/train eşleşmesi kırılgan | doc taşması 21 KB'ı aşarsa shard **eğitilemez** | pay sadece %2 |
+| 12 | `train_cli.lir:312-314` | sabit `corpus_locked` yolları | büyük SoA çıktısı tüketilmez | 646 B / 6 doc |
+| 13 | `ek_hnb.lir:8,42` | `NV3_VOCAB_UTF8=256`, `NV3_NUM_SLICES=30`, 8828 param | model kapasitesi veriyle ölçeklenmez | 8/8 aynı |
+| 14 | grafik sözlüğü | `atoms=7318` | **havuzla** sınırlı, corpus boyutuyla değil | 8/8 aynı |
+| 15 | VM backend | 1 GiB heap penceresi (`@free` geri almaz) | 1500 doc OK / 2000 doc OOM | native kullanıldı |
+| 16 | `build_large_pretrain_corpus.py` | `MAX_TOPIC_BYTES=10_000` | doc üretiminde kırpma | yeni üreticide yok (doc ~591 B) |
+
+**Kırpma var mı? Üç ayrı cevap:**
+*Veri girişinde* hayır — 1.015.129 doc'un ve 600.000.370 baytın **tamamı** işlendi,
+`ingest_loss=0`, tavan aşımları fail-closed. *Model eğitiminde* evet, hem de sert:
+sabit 16 × 48 bayt pencere, 1 MiB shard tavanı, shard başına 2,1 GB logits ve
+600 MB için ~147 saatlik süper-lineer maliyet. *Bellek sınırında* ise kırpma değil
+**sessiz çökme** var: `read_file_whole` + swap'sız 3,9 GB → OOM-kill, zarf/exit
+kodu üretmeden.
+
+### 6.6 Ölçek merdiveni (ne kadarı gerçekten mümkün)
+
+| hedef | durum | kanıt |
+|---|---|---|
+| 600 MB → SoA shard (ingest) | **✓ yapıldı, kayıpsız** | 8/8 `ok=1`, 576 shard, 3633 MB, 12 dk, 489 MB RSS |
+| 600 MB → grafik/n-gram istatistikleri | **✓ yapıldı** | `forbidden_4grams≈1,19 M/parça`, `trigrams≈598 k/parça` |
+| 600 MB → derin NPG-v3 eğitimi | **✗ 6144 B girdi** | `target_steps=16 × win_len=48` |
+| 600 MB → shard'lar üzerinde derin eğitim | **✗ imkânsız (bu host)** | 1 MiB shard OOM-kill; tam pass ~147 saat |
+| ≤ 392 KB shard → derin eğitim | **✓ çalışıyor** | 347 s, 2421 MB, `ok=1 bpb=7.987754` |
+
+### 6.7 Sırayla öneriler (hepsi ölçülmüş sınırlara dayanıyor)
+
+1. **`target_steps`/`win_len`'i veriye bağla** (argv veya corpus boyutundan
+   türetilen) — 600 MB'ın %0,001'i yerine gerçek bir pretraining pass'ı. En
+   yüksek değer/en düşük risk: pencere ve adım sayısı zaten parametrik, sadece
+   sabitlenmiş.
+2. **logits'i chunk'la** (`trainer.lir:192`): 2 GB'lık tek tahsis yerine
+   32-64 KiB'lık dilimler hâlinde fwd/bwd. 1 MiB shard'ı eğitilebilir yapar ve
+   600 MB'ın önündeki bellek duvarını kaldırır.
+3. **`read_file_whole` yerine streaming grafik ingest** (6.2): SoA yolu zaten
+   akıyor; grafik yolu da `@pread` pencereleriyle akarsa 600 MB tek koşuda
+   çalışır (RSS ~chunk).
+4. **`_mkroot` dönüşünü kontrol et** (6.5 #10) ve gerçek hata kodunu döndür:
+   `NV3_STREAM_ERR_MKDIR`. Yanıltıcı `PACK(4)` teşhisi bu koşuda 5 parçayı
+   çöpe attı.
+5. **Gradyan kırpma/adım atlama telemetrisi** (6.5 #5-6): `clipped_steps`,
+   `skipped_nonfinite_steps` sayaçları zarfa eklensin; şu an bir adımın
+   atlandığını dışarıdan görmek imkânsız.
+6. **Artımlı `@sha256`** (6.5 #7): 32 MiB cap'in kök nedeni, Bölüm 4'te de açık iş.
+
+### 6.8 Tekrar üretim
+
+```
+# 1. corpus (deterministik; --parts N doc sınırında böler)
+python3 ai/noema_v3/build_pretrain_corpus_at_scale.py \
+    --pool-file ai/noema_v3/pretrain_pool_snapshot.txt \
+    --out /tmp/parts/corpus.tr.txt --target-bytes 600000000 --parts 8
+
+# 2. pretraining (parça başına; stdin: in_txt bridge out_npg3 out_nv3g progress out_soa)
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ut
+printf '%s\n' /tmp/parts/corpus.tr.part00.txt - /tmp/p0.npg3 /tmp/p0.nv3g - /tmp/soa0 \
+  | /tmp/ut        # out_soa'nın ÜST dizini önceden var olmalı (bkz. 6.5 #10)
+
+# 3. derin adım maliyeti (shard başına fwd+bwd+PreOpt)
+./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 --backend=native -o /tmp/sds
+/tmp/sds /tmp/soa0/shard_0 1     # SOA_BYTE_STEPS * 2048 = istenen logits baytı
+```

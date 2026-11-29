@@ -283,6 +283,44 @@ function measured inside a larger module regressed to 1.337x, with its IR and
 its native instruction stream byte-identical in both builds. **Judge codegen
 layout changes on `q6_compute_cost_ms`, not on an isolated kernel.**
 
+## `soa_deep_step.lir`
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 --backend=native -o /tmp/sds
+/tmp/sds <shard_dir> [steps]        # steps defaults to 1, capped at 64
+```
+
+Times **one** real deep training step — `nv3_trainer_run_soa(dir, 1, 0.015, 2.0)`,
+i.e. forward + backward + PreOpt apply with global L2 gradient clipping at
+`max_grad_norm = 2.0` — over a packed SoA shard, at the base shape
+(`d_model=12 d_k=8 d_h=20 conv_k=3`, 8828 params). Keys: `SOA_STEP_MS` (one line
+per step), `SOA_TOTAL_MS`, `SOA_BYTE_STEPS` (= `t_len` actually trained),
+`SOA_READ_DOCS` / `SOA_ACCEPTED_DOCS` / `SOA_REJECTED_DOCS`, `SOA_LOSS_NATS`,
+`SOA_BPB`, `SOA_OK` / `SOA_ERR`, `SOA_RESULT` (exit 1 on FAIL).
+
+`SOA_BYTE_STEPS * 2048` is the number of bytes this step asked the allocator for
+in `logits` alone (`t_len * NV3_VOCAB_UTF8 * 8`, `NV3_VOCAB_UTF8 = 256`). That
+single allocation is the wall that decides how large a shard can be trained:
+
+| shard | `SOA_BYTE_STEPS` | step | ms/byte | peak RSS | logits | result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `corpus_locked/train_soa` | 645 | 193 ms | 0.2995 | small | 1 MB | `ok=1 bpb=7.987905` |
+| 400 KB probe corpus | 392,001 | **347.1 s** | **0.8854** | **2421 MB** | 766 MB | `ok=1 read=670 accepted=670 rejected=0 bpb=7.987754` |
+| shard_0 of the 600 MB run | 1,027,478 | — | — | **3504 MB → SIGKILL** | **2104 MB** | `exit=-9` after 56 s |
+
+Cost per byte roughly triples between `t_len` 645 and 392k, so extrapolating a
+full pass over 600 MB gives `600e6 * 0.8854 ms ≈ 147 hours` on this host, and
+that is optimistic because the trend is upward. Measured for
+`ai/SCALABILITY_REPORT.md` section 6, which also records why the 600 MB corpus
+reaches ingest and the SoA store intact (`ingest_loss=0`, 1,015,129 documents in
+and out) but never reaches the deep model: `noema_v3_upload_trainer.lir` trains
+16 windows of 48 bytes regardless of corpus size, and `noema_v3_train_cli.lir`
+points at the 646-byte locked corpus.
+
+`bpb=7.987905` on the locked shard is the reference value used for bit-identity
+checks elsewhere in this repository; if this file ever prints something
+different for that shard, a codegen or trainer change moved results.
+
 ## `haib_parts.lir`
 
 ```

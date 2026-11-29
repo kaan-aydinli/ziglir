@@ -1,0 +1,125 @@
+// Cost probe for ONE deep training step (forward + backward + PreOpt apply) over
+// a packed SoA shard directory, at the base model shape.
+//
+// Why this file exists: `ai/noema_v3_upload_trainer.lir` ingests an arbitrarily
+// large corpus (streaming, document-boundary safe, ingest_loss=0) but its deep
+// NPG-v3 training loop is hard-wired to `target_steps = 16` windows of
+// `win_len = 48` bytes, so 768 bytes of a 600 MB corpus reach the model. The
+// path that does train on real shard volume is `nv3_trainer_run_soa`, and its
+// cost per byte decides whether training on a large corpus is feasible at all.
+// This file measures exactly that, per shard, instead of guessing.
+//
+// It also exposes the memory wall: `nv3_trainer_run_soa` materialises
+// `logits = t_len * NV3_VOCAB_UTF8 * 8` bytes (NV3_VOCAB_UTF8 = 256), so a full
+// 1 MiB shard asks for ~2.1 GB of RAM for logits alone. SOA_BYTE_STEPS is t_len,
+// so the allocation this step requested is SOA_BYTE_STEPS * 2048 bytes.
+//
+// Usage:
+//   ./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 \
+//       --backend=native -o /tmp/soa_deep_step
+//   /tmp/soa_deep_step <shard_dir> [steps]
+//
+// Keys printed (one SOA_STEP_MS line per step):
+//   SOA_STEP_MS        wall time of that step, forward+backward+apply
+//   SOA_STEPS / SOA_TOTAL_MS
+//   SOA_OK / SOA_ERR   metrics.ok / metrics.error_code of the last step
+//   SOA_READ_DOCS / SOA_ACCEPTED_DOCS / SOA_REJECTED_DOCS
+//   SOA_BYTE_STEPS     t_len actually trained, i.e. shard stream bytes - 1
+//   SOA_LOSS_NATS / SOA_BPB
+//   SOA_TOTAL_PARAMS   base shape d_model=12 d_k=8 d_h=20 conv_k=3
+//   SOA_RESULT         OK / FAIL (exit code 1 on FAIL)
+
+import "../../src/noema_v3/noema_v3_trainer.lir"
+
+fn parse_pos_int_or(s: string, fallback: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fallback }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fallback }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return if v > 0 { v } else { fallback }
+}
+
+fn main() -> i64 {
+    let argc = @argc()
+    let dir = if argc >= 2 { @argv(1) } else { "ai/noema_v3/corpus_locked/train_soa" }
+    var nsteps: i64 = 1
+    if argc >= 3 { nsteps = parse_pos_int_or(@argv(2), 1) }
+    if nsteps > 64 { nsteps = 64 }
+
+    let tcfg = Nv3TrainerCfg {
+        d_model: 12, d_k: 8, d_h: 20, conv_k: 3,
+        coarse_ckpt: 16, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 20261125
+    }
+    let tr = nv3_trainer_create(tcfg)
+
+    var last_ok: i64 = 0
+    var last_err: i64 = 0
+    var last_read: i64 = 0
+    var last_acc: i64 = 0
+    var last_rej: i64 = 0
+    var last_byte_steps: i64 = 0
+    var last_loss: f64 = 0.0
+    var last_bpb: f64 = 0.0
+    var total_ms: f64 = 0.0
+    var st: i64 = 0
+    while st < nsteps {
+        let t0 = @time_ns()
+        let m = nv3_trainer_run_soa(tr, dir, 1, 0.015, 2.0)
+        let ms = ((@time_ns() - t0) as f64) / 1000000.0
+        total_ms = total_ms + ms
+        print("SOA_STEP_MS=")
+        printFloat(ms)
+        println("")
+        last_ok = m.ok
+        last_err = m.error_code
+        last_read = m.read_docs
+        last_acc = m.accepted_docs
+        last_rej = m.rejected_docs
+        last_byte_steps = m.byte_steps
+        last_loss = m.loss_nats
+        last_bpb = m.bpb
+        if m.ok != 1 { st = nsteps }
+        st = st + 1
+    }
+
+    println("SOA_DEEP_STEP_V1")
+    print("SOA_STEPS=")
+    printInt(nsteps)
+    print("SOA_TOTAL_MS=")
+    printFloat(total_ms)
+    println("")
+    print("SOA_OK=")
+    printInt(last_ok)
+    print("SOA_ERR=")
+    printInt(last_err)
+    print("SOA_READ_DOCS=")
+    printInt(last_read)
+    print("SOA_ACCEPTED_DOCS=")
+    printInt(last_acc)
+    print("SOA_REJECTED_DOCS=")
+    printInt(last_rej)
+    print("SOA_BYTE_STEPS=")
+    printInt(last_byte_steps)
+    print("SOA_LOSS_NATS=")
+    printFloat(last_loss)
+    println("")
+    print("SOA_BPB=")
+    printFloat(last_bpb)
+    println("")
+    print("SOA_TOTAL_PARAMS=")
+    printInt(tr.total_params)
+    print("SOA_RESULT=")
+    if last_ok == 1 {
+        println("OK")
+    } else {
+        println("FAIL")
+    }
+    nv3_trainer_free(tr)
+    return if last_ok == 1 { 0 } else { 1 }
+}
