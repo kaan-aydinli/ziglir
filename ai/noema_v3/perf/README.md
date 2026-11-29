@@ -596,3 +596,134 @@ Modlar: 1 ileri · 2 ileri+geri · 3 tam adım · 4 yalnız `apply_grads` · 5 `
 
 İzolasyon modlarını (11-15) **en az 50.000-200.000 turla** koşun: 1.000 tur, 0,5 MB'lık
 bir sızıntıyı 10 MB'lık tabanın içinde gizliyor ve bu oturumda tam olarak bu yanılttı.
+
+## f64 codegen probes: `fp_backend_bench.lir` and `fp_xmm_cache.lir`
+
+Both files pin the f64 SSE register cache in `src/bootstrap/ir_codegen.zig`
+(`fp_xmm`, `xmm4..xmm15`), which replaced the emitter's original scheme of
+holding every f64 as a bit pattern in a GPR vreg and moving it into `xmm0`/`xmm1`
+for each arithmetic instruction — three `movq` per add.
+
+They answer two different questions and neither substitutes for the other:
+
+| file | question it answers | pass condition |
+|---|---|---|
+| `fp_backend_bench.lir` | how fast is native f64 codegen against gcc -O2? | `FPB_CHK=1524786305`, `FPB_RESULT=OK`; `FPB_MS` is the measured number |
+| `fp_xmm_cache.lir` | is the cache *correct* on the paths where it is allowed to skip the GPR home? | `FPX_MISMATCH=0`, `FPX_RESULT=OK`, and the native/c/vm outputs byte-identical |
+
+```
+./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
+./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
+/tmp/fpb_native ; /tmp/fpb_c          # compare FPB_MS, medians of paired rounds
+
+for b in native c vm; do
+  ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=$b > /tmp/fpx_$b.txt
+done
+diff /tmp/fpx_native.txt /tmp/fpx_c.txt && diff /tmp/fpx_native.txt /tmp/fpx_vm.txt
+```
+
+Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
+
+| build | `FPB_MS` | vs C backend |
+|---|---|---|
+| native, f64 in GPR vregs (`LIR_NO_FP_XMM=1`) | 11.54 | 2.53x slower |
+| native, f64 SSE register cache | **8.67** | 1.90x slower |
+| C backend, gcc -O2 | 4.56 | 1.00x |
+
+Speedup from the cache: **1.33x**. `FPB_ACC` is `1524786305.042896` on all four
+backends, before and after: the cache changed instruction selection, not
+arithmetic. The two native rows come from one compiler and one source, differing
+only in the `LIR_NO_FP_XMM` environment variable, so the pair is a clean A/B; with
+the variable set the emitted binary is byte-identical to the pre-cache compiler's
+output.
+
+### What `fp_xmm_cache.lir` covers, and why each scenario is there
+
+Every scenario computes the same arithmetic twice — once as a straight chain of
+f64 ops, which is what the cache serves, and once with each intermediate pushed
+through a call or a heap slot, which makes it escape and keeps its GPR home
+current. The two have to agree bit for bit, and the in-program `!=` comparison is
+exact even though `printFloat` only shows ~6 decimals.
+
+| scenario | boundary it sits on |
+|---|---|
+| S1 | private intermediates in a chain: the value the cache is allowed to keep out of its GPR home |
+| S2 | sixteen live f64 values against twelve SSE registers: eviction has to write a private value back before dropping it |
+| S3 | all six comparisons plus `x == x` / `x < x`, i.e. the operand swap that makes `<` and `<=` false on NaN |
+| S4 | loop-carried accumulators, redefined on every iteration and therefore escaped |
+| S5 | results read by ops the cache does not implement: integer cast, `@fabs`, `@sqrt`, unary minus |
+| S6 | a value live across a call, where every xmm register is clobbered |
+| S7 | values stored into a heap array and read back |
+| S8 | one variable written on both paths of a branch and read after the join, i.e. a multi-definition vreg behind a phi copy |
+| S9 | sixteen live values over twelve registers with two products reading homes a victim overwrote |
+
+### Two soundness bugs this probe caught during development
+
+Both were invisible in `FPB_ACC`, which stayed bit-identical throughout, and both
+showed up as S3 disagreeing with the C and VM backends by a few parts in 44.
+
+1. **Writing a constant back on eviction.** `fpCacheWriteBack` restored any
+   evicted value to its GPR home. A wide constant's home is materialised by its
+   own definition or parked in the prologue and is correct on every path, but the
+   SSE copy of it may have been loaded inside a conditional block. Evicting it
+   then overwrote a home that was right with a register that was only right on
+   one path, and the corruption outlived the loop: later reads of that literal
+   picked up another literal's bits. Write-back is now restricted to the one kind
+   of value that can have a stale home, an FP result the analysis proved private.
+2. **Treating a cached value as resident in the next block.** The cache model
+   walked the instruction stream in emission order, so a literal loaded inside
+   `if x > y { ... }` looked resident to every block emitted afterwards. At
+   runtime the branch is usually not taken and the register holds something else.
+   The cache is now emptied at every block boundary, which costs nothing on the
+   loops that matter (the chains and the repeated literals are all inside one
+   block) and makes emission order equal execution order, the only setting in
+   which the model is trustworthy.
+
+The lesson for the next pass: `FPB_ACC` alone cannot validate this cache. Any
+change to it has to run `fp_xmm_cache.lir` on all three backends, because a wrong
+value that stays inside a rarely-taken branch leaves the benchmark accumulator
+untouched.
+
+### The third bug, which this probe did *not* catch
+
+With both fixes above in place the probe agreed across native/c/vm and
+`zig build test` was green, but `ai/run_tests.py` still reported 214 passing and
+8 failing — and every failure was native-only, with the VM and C backends passing
+the same sources. The symptom was a numeric gate flipping from 1 to 0
+(`NV3_P6_KHG_GROUNDING_OK: 0`, `P9_HELDOUT_BPB_ECE=0`), not a crash.
+
+**Cause: a cached value outliving its vreg.** `fpCacheAcquire` evicts
+round-robin and eviction writes the victim back to its home slot, but the
+allocator hands a dead vreg's home to a live one as soon as the owner dies (the
+in-place aliases in the `abs` and `select` paths do exactly that). A value still
+sitting in the cache after its last use could therefore be written back onto a
+home that now belonged to somebody else. Long chains in the training kernels hit
+it; the probe's chains did not, because their release order happens not to
+collide.
+
+**Fix:** drop an operand from the cache at its last use
+(`vreg_last_use[v] == cur_inst_pos`) in both `fpEmitArith` and `fpEmitCompare`.
+Freeing the register is the cheap half of this; the load-bearing half is that no
+cached value outlives the vreg it belongs to. Removing those two drops reproduces
+all three of the failures above byte for byte, which is how the fix was pinned.
+
+**A guard added alongside and kept:** only a vreg with exactly one definition is
+cacheable. A multi-definition vreg — what phi lowering and a loop-carried
+variable leave behind — can be written by a copy, and the `.copy`/`.select`/phi/
+prologue paths write the GPR home with a plain register move that the cache never
+sees. Measured cost on `fp_backend_bench.lir`: **0.9996x**, with an identical
+binary size, so the guard is free here and stays even though all 78 native tests
+also pass without it.
+
+**How it was isolated in minutes:** `LIR_NO_FP_XMM=1` compiles the same source
+with the cache switched off, no rebuild needed. The two spellings of that
+variable are the A/B. If they disagree, the cache is wrong; if they agree, the
+probe or the test is wrong.
+
+S8 and S9 were added afterwards to pin the two shapes involved. To be explicit
+about what they are worth: **neither catches this bug** — the unfixed compiler
+passes both, and `FPX_MISMATCH` stayed 0 even for bug 1 above, because the cached
+and forced spellings were wrong in the same way. The detector was
+`ai/run_tests.py`'s exact comparison against `.expected`. S8/S9 are regression
+pins for the shapes, and the probe's real power is the cross-backend diff, not
+the in-program comparison.

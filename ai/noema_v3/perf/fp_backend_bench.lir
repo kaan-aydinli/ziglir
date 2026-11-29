@@ -1,0 +1,102 @@
+// Permanent microbench for f64 code generation quality, used to A/B the native
+// backend against the C backend (which is gcc -O2 underneath).
+//
+// Why this file exists: the native emitter used to hold every f64 value as a bit
+// pattern in a GPR vreg and move it into xmm0/xmm1 for each arithmetic
+// instruction, so one add cost three movq. On this loop that put native at 2.5x
+// the C backend for the same arithmetic. The f64 SSE register cache in
+// src/bootstrap/ir_codegen.zig (fp_xmm / xmm4..xmm15) is what closes part of
+// that gap, and this file is the measurement that says by how much.
+//
+// The shape is deliberate: pure floating point, no I/O inside the timed region,
+// two loop-carried f64 accumulators, four distinct literal factors, and one
+// conditional rescale so the loop has a branch. That is the same mix the noema_v3
+// training kernels are made of, without their memory traffic, so it isolates
+// arithmetic codegen from allocator and bounds-check behaviour.
+//
+// Timing is taken inside the program with @time_ns, so process startup noise is
+// not part of the number. The host has 2 cores and no turbo headroom to speak
+// of; wall-clock spread between rounds is still a few percent, so compare
+// medians of paired rounds (alternate the binaries within a round), never two
+// single runs.
+//
+// Build and run, both backends, same source:
+//   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 -o /tmp/fpb_native
+//   ./zig-out/bin/lir build ai/noema_v3/perf/fp_backend_bench.lir -O2 --backend=c -o /tmp/fpb_c
+//   /tmp/fpb_native ; /tmp/fpb_c
+//
+// Keys printed:
+//   FPB_ACC     the accumulator, full printed precision. Must be
+//               1524786305.042896 on every backend: the four backends share IR
+//               and IEEE-754 semantics, so any difference here is a codegen bug,
+//               not a rounding choice.
+//   FPB_CHK     trunc(FPB_ACC), the self-check value. FPB_RESULT is FAIL and the
+//               process exits 1 if it is not 1524786305.
+//   FPB_MS      milliseconds for work(30000): 30000 outer iterations x 64 inner.
+//   FPB_RESULT  OK / FAIL.
+//
+// Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
+//
+//   | build                              | FPB_MS | vs C backend |
+//   | ---------------------------------- | ------ | ------------ |
+//   | build                              | FPB_MS | vs C backend |
+//   | native, f64 in GPR vregs (before)  |  11.54 | 2.53x slower |
+//   | native, f64 SSE register cache     |   8.67 | 1.90x slower |
+//   | C backend, gcc -O2                 |   4.56 | 1.00x        |
+//
+// The two native rows are one compiler and one source apart only by the
+// environment: LIR_NO_FP_XMM=1 turns the cache off without a rebuild and
+// reproduces the pre-cache binary byte for byte, so the pair is a clean A/B and
+// the cache is worth 1.33x here.
+//
+// The remaining gap is visible in the disassembly of the inner loop: gcc hoists
+// all four literal factors into xmm3..xmm6 outside the loop and keeps both
+// accumulators in xmm across the back edge, reaching 11 instructions per
+// iteration; native reloads its literals each iteration, shuttles the two
+// loop-carried accumulators between a GPR home and xmm, and materialises the
+// comparison result as a bool (seta/movzbq/test/jcc) instead of branching
+// straight off the ucomisd flags. Those three are the next passes, in that order
+// of payoff. See README.md.
+//
+// Note on the second one: the accumulators are shuttled partly by design now.
+// Only a vreg with exactly one definition is cacheable, and a loop-carried
+// accumulator is redefined on every iteration, so it stays in its GPR home.
+// That guard costs 0.9996x on this file (identical binary size) but it is what
+// keeps a phi copy - which writes the home with a plain register move the cache
+// never sees - from being shadowed by a stale xmm. Lifting it means teaching the
+// copy/select/phi/prologue paths to invalidate the cache, not deleting the
+// check.
+
+fn work(n: i64) -> f64 {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        var x: f64 = (i as f64) * 0.5
+        var j: i64 = 0
+        while j < 64 {
+            x = x * 1.0000001 + 0.25
+            if x > 1000.0 { x = x * 0.5 }
+            s = s + x
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i64 {
+    let t0 = @time_ns()
+    let acc = work(30000)
+    let t1 = @time_ns()
+    let dt = (t1 - t0) as i64
+    let chk = acc as i64
+    print("FPB_ACC=") printFloat(acc) println("")
+    print("FPB_CHK=") printInt(chk) println("")
+    print("FPB_MS=") printFloat((dt as f64) / 1000000.0) println("")
+    if chk != 1524786305 {
+        print("FPB_RESULT=FAIL") println("")
+        return 1
+    }
+    print("FPB_RESULT=OK") println("")
+    return 0
+}

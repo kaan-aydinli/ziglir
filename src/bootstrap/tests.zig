@@ -6017,3 +6017,117 @@ test "freeProvenLocalStructs leaves a plain @malloc alone" {
     try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
     try std.testing.expectEqual(@as(u16, 5), module.fns[1].blocks[0].inst_count);
 }
+
+// Sixteen heap loads chained through arithmetic inside a single basic block.
+// The f64 SSE register cache keeps the intermediates in vector registers and
+// has to hand a victim back to its home slot once it runs out, and sixteen
+// live values do not fit into twelve registers - so this is the eviction path.
+// The two products at the end multiply values whose homes a victim overwrote.
+const fp_cache_eviction_lir_source =
+    \\fn chainA(p: *f64) -> f64 {
+    \\    let a1 = p[0] * 1.1 + 0.5
+    \\    let a2 = p[1] * 1.2 + 0.5
+    \\    let a3 = p[2] * 1.3 + 0.5
+    \\    let a4 = p[3] * 1.4 + 0.5
+    \\    let a5 = p[4] * 1.5 + 0.5
+    \\    let a6 = p[5] * 1.6 + 0.5
+    \\    let a7 = p[6] * 1.7 + 0.5
+    \\    let a8 = p[7] * 1.8 + 0.5
+    \\    let a9 = p[8] * 1.9 + 0.5
+    \\    let a10 = p[9] * 2.0 + 0.5
+    \\    let a11 = p[10] * 2.1 + 0.5
+    \\    let a12 = p[11] * 2.2 + 0.5
+    \\    let a13 = p[12] * 2.3 + 0.5
+    \\    let a14 = p[13] * 2.4 + 0.5
+    \\    let a15 = p[14] * 2.5 + 0.5
+    \\    let a16 = p[15] * 2.6 + 0.5
+    \\    let s1 = a1 + a2 + a3 + a4
+    \\    let s2 = a5 + a6 + a7 + a8
+    \\    let s3 = a9 + a10 + a11 + a12
+    \\    let s4 = a13 + a14 + a15 + a16
+    \\    let m1 = a1 * a16 - a2 * a15
+    \\    let m2 = a3 * a14 - a4 * a13
+    \\    let m3 = a5 * a12 / 3.0 - a6 * a11
+    \\    return s1 + s2 + s3 + s4 + m1 + m2 + m3
+    \\}
+    \\fn main() -> i64 {
+    \\    let p = @malloc(16 * 8) as *f64
+    \\    var i: i64 = 0
+    \\    while i < 16 { p[i] = ((i * 37) % 23) as f64 * 0.375 - 2.5 i = i + 1 }
+    \\    let r = chainA(p)
+    \\    print("A_SCALED=") printInt((r * 1000000.0) as i64) println("")
+    \\    print("A_RAW=") printFloat(r) println("")
+    \\    @free(p as *u8)
+    \\    return 0
+    \\}
+;
+
+// A loop-carried variable written by a register copy, plus a comparison against
+// a float literal that is only loaded on the branch that is not always taken.
+// Both spellings below must agree: a cached literal that survives a conditional
+// load, or a value written back over a register the allocator has already
+// handed to a dead vreg, shows up as a drifting accumulator instead of a crash.
+const fp_cache_conditional_literal_lir_source =
+    \\fn condLit(n: i64) -> f64 {
+    \\    var acc: f64 = 0.0
+    \\    var x: f64 = 1.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.0000001 + 0.25
+    \\        if x > 3.0 { acc = acc + x * 0.125 }
+    \\        acc = acc + (x + 1.0) * 0.125
+    \\        if x > 1000.0 { x = x * 0.5 }
+    \\        if x <= 0.5 { acc = acc - 0.0625 }
+    \\        i = i + 1
+    \\    }
+    \\    return acc + x
+    \\}
+    \\fn main() -> i64 {
+    \\    let r = condLit(5000)
+    \\    print("B_SCALED=") printInt((r * 1000000.0) as i64) println("")
+    \\    print("B_RAW=") printFloat(r) println("")
+    \\    return 0
+    \\}
+;
+
+test "fp cache eviction stays bit-exact against the uncached spelling" {
+    // `printInt` ends its own line, so the blank line below is the program
+    // text, not slack in the comparison.
+    const expected = "A_SCALED=22560104\n\nA_RAW=22.560104\n";
+    const source = fp_cache_eviction_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_cache_evict");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_cache_evict>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+test "fp cache across a conditional float literal stays bit-exact" {
+    const expected = "B_SCALED=658629795104\n\nB_RAW=658629.795105\n";
+    const source = fp_cache_conditional_literal_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_cache_cond_lit");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_cache_cond_lit>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}

@@ -74,6 +74,18 @@ const CALLEE_SAVED_POOL = [_]u8{ 3, 12, 13, 14, 15 }; // rbx, r12, r13, r14, r15
 const ALL_ALLOC_REGS = [_]u8{ 8, 9, 10, 6, 7, 3, 12, 13, 14, 15 };
 const NO_REG: u8 = 0xFF;
 
+/// No SSE register currently holds this vreg's f64 value.
+const NO_XMM: u8 = 0xFF;
+/// SSE registers owned by the f64 register cache. xmm0..xmm3 are the emitter's
+/// own scratch: every SSE sequence it already emits (the f64 arithmetic below,
+/// the sqrt/round/floor builtins) works in those four, and so do the runtime
+/// routines at the end of this file. xmm4..xmm15 are untouched by all of that,
+/// which is also what lets a bounds-check trap call run without disturbing a
+/// cached value: the trap routines stay inside xmm0..xmm3.
+const FP_XMM_FIRST: u8 = 4;
+const FP_XMM_LAST: u8 = 15;
+const FP_XMM_COUNT: usize = FP_XMM_LAST - FP_XMM_FIRST + 1;
+
 const MAX_CODE_BYTES = 2097152;
 const MAX_RODATA_BYTES = 262144;
 const MAX_VREGS = 8192;
@@ -342,6 +354,49 @@ pub const IRCodegen = struct {
     pending_keep_const_vregs: [MAX_VREGS]u16 = undefined,
     pending_keep_const_count: usize = 0,
     cur_keep_const_count: usize = 0,
+    /// ── f64 SSE register cache ────────────────────────────────────────
+    /// The floating-point ops below hold f64 values as bit patterns in GPR
+    /// vregs, so each add/mul costs two `movq` to get its operands into xmm and
+    /// one more to put the result back: three moves per arithmetic instruction.
+    /// A numeric loop spends most of its body on them.
+    ///
+    /// This cache keeps f64 values in xmm4..xmm15 instead. Three rules make it
+    /// sound, and the invariant they maintain is: *a cached vreg's GPR home
+    /// holds its current value whenever the cache does not.*
+    ///
+    ///   * Only a vreg whose every definition is an op this cache implements is
+    ///     ever given an SSE register, plus wide f64 constants, which are
+    ///     immutable and have no home to go stale.
+    ///   * A cached vreg that anything outside the cache can read or write is
+    ///     "escaped": every store also writes the GPR home through, so whoever
+    ///     reads it finds the right value. Only a provably private value is
+    ///     left in xmm alone.
+    ///   * Every xmm register is caller-saved, so the cache is emptied before
+    ///     any op that can clobber it. A vreg live across such an op is escaped
+    ///     by the allocator's own `vreg_crosses_call` analysis, so its home is
+    ///     current and emptying the cache costs no code at all.
+    ///
+    /// An evicted value with no current home is written back first, which is
+    /// what keeps the invariant true across evictions.
+    fp_xmm: [MAX_VREGS]u8 = undefined,
+    /// vreg currently held in each SSE register, 0 when the register is free.
+    fp_xmm_owner: [16]u16 = undefined,
+    /// Round-robin hand for choosing an eviction victim, so a loop cycling
+    /// through more values than there are registers does not always punish the
+    /// same one.
+    fp_xmm_clock: u8 = FP_XMM_FIRST,
+    /// vreg holds an f64 value produced by an op the cache implements.
+    fp_vreg: [MAX_VREGS]bool = undefined,
+    /// vreg's f64 value can be touched outside the cache: write the GPR home
+    /// through at every store.
+    fp_escaped: [MAX_VREGS]bool = undefined,
+    /// Block that defines each cached vreg.
+    fp_def_block: [MAX_VREGS]u16 = undefined,
+    /// Kill switch, kept so the cache can be measured against the GPR path.
+    fp_xmm_cache_on: bool = true,
+    /// Linearised position of the instruction being emitted, on the same
+    /// numbering the allocator uses for `vreg_last_use`.
+    cur_inst_pos: u32 = 0,
     cur_rcx_const: ?i64 = null,
     cur_r11_const: ?i64 = null,
     /// True when the host decodes POPCNT and the module actually uses it, so
@@ -377,6 +432,22 @@ pub const IRCodegen = struct {
         self.rodata_len = 0;
         self.string_count = 0;
         @memset(&self.string_hash_slots, 0);
+        // The f64 register cache is cleared here for the same reason: the start
+        // stub emits a call before any function has been analysed, and the drop
+        // that call triggers has to find an empty cache rather than poison.
+        @memset(&self.fp_xmm, NO_XMM);
+        @memset(&self.fp_xmm_owner, 0);
+        @memset(&self.fp_vreg, false);
+        @memset(&self.fp_escaped, false);
+        @memset(&self.fp_def_block, 0xFFFF);
+        self.fp_xmm_clock = FP_XMM_FIRST;
+        self.cur_inst_pos = 0;
+        // A bool read out of uninitialised heap memory is not `true`, so the
+        // switch has to be set here like everything else above. `LIR_NO_FP_XMM`
+        // turns the cache off without a rebuild, which is how the two spellings
+        // of a numeric program get compared: same source, same compiler, one
+        // environment variable apart.
+        self.fp_xmm_cache_on = std.posix.getenv("LIR_NO_FP_XMM") == null;
         self.src = source;
         self.ir = module;
         self.fn_count = 0;
@@ -694,6 +765,11 @@ pub const IRCodegen = struct {
     }
 
     fn emitCallReloc(self: *IRCodegen, target_kind: TargetKind, target_id: u32) void {
+        // Safety net for the helper calls emitted inside an arm that is not
+        // itself call-clobbering. By the time control gets here the arm's own
+        // drop has usually already run, so this is normally a no-op; the runtime
+        // routines it targets stay inside xmm0..xmm3 in any case.
+        self.fpCacheDropAll();
         const op_pos = self.code_len;
         self.emit8(0xE8);
         self.emit32(0);
@@ -2965,11 +3041,473 @@ pub const IRCodegen = struct {
 
     fn storeRegToVreg(self: *IRCodegen, hw_reg: u8, vreg: u16) void {
         if (vreg == 0 or vreg >= MAX_VREGS) return;
+        // Writing the GPR home behind the cache's back: whatever the cache held
+        // for this vreg is no longer the value the home now has, so let it go.
+        // Dropping is enough to keep the invariant - the caller is putting the
+        // current value into the home right now.
+        self.fpCacheDropVreg(vreg);
         if (self.vregPhys(vreg)) |phys| {
             self.movRegReg(phys, hw_reg);
         } else {
             const slot = self.vreg_spill_slot[vreg];
             if (slot > 0) self.storeRegToSlot(hw_reg, slot);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // f64 SSE register cache
+    // ═══════════════════════════════════════════════════════════
+
+    /// Does this op produce an f64 value the cache is allowed to hold?
+    fn isFpArithOp(op: IROp) bool {
+        return switch (op) {
+            .fadd, .fsub, .fmul, .fdiv => true,
+            else => false,
+        };
+    }
+
+    /// Does this op read its f64 operands through the cache? Anything else reads
+    /// the GPR home, so a vreg it reads has to keep that home current.
+    fn isFpCachedReadOp(op: IROp) bool {
+        return switch (op) {
+            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => true,
+            else => false,
+        };
+    }
+
+    /// REX for an SSE operand pair. `w` is set only for the 66-prefixed movq
+    /// forms, where the operand size is what selects the 64-bit GPR; the
+    /// F2/F3-prefixed moves and arithmetic ignore it and are emitted without it,
+    /// as the surrounding sequences already do.
+    fn emitRexSse(self: *IRCodegen, w: bool, reg: u8, rm: u8) void {
+        var rex: u8 = if (w) @as(u8, 0x48) else @as(u8, 0x40);
+        if (reg >= 8) rex |= 0x04;
+        if (rm >= 8) rex |= 0x01;
+        if (rex != 0x40) self.emit8(rex);
+    }
+
+    /// movq xmm<dst>, r64<src> — 66 REX.W 0F 6E /r
+    fn movqGprToXmm(self: *IRCodegen, xmm_dst: u8, gpr_src: u8) void {
+        self.emit8(0x66);
+        self.emitRexSse(true, xmm_dst, gpr_src);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emitModRM(3, xmm_dst, gpr_src);
+    }
+
+    /// movq r64<dst>, xmm<src> — 66 REX.W 0F 7E /r
+    fn movqXmmToGpr(self: *IRCodegen, gpr_dst: u8, xmm_src: u8) void {
+        self.emit8(0x66);
+        self.emitRexSse(true, xmm_src, gpr_dst);
+        self.emit8(0x0F);
+        self.emit8(0x7E);
+        self.emitModRM(3, xmm_src, gpr_dst);
+    }
+
+    /// movsd xmm<dst>, xmm<src> — F2 0F 10 /r. The prefix is what separates
+    /// this from movss (F3), which moves 32 bits and zeroes the rest of the
+    /// register: on an f64 bit pattern that silently halves the value.
+    fn movsdXmmXmm(self: *IRCodegen, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// addsd / subsd / mulsd / divsd xmm<dst>, xmm<src> — F2 0F <op> /r
+    fn sse2ArithXmm(self: *IRCodegen, op: IROp, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(switch (op) {
+            .fadd => @as(u8, 0x58),
+            .fsub => @as(u8, 0x5C),
+            .fmul => @as(u8, 0x59),
+            .fdiv => @as(u8, 0x5E),
+            else => @as(u8, 0x58),
+        });
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// ucomisd, with the same operand order the GPR sequence uses: for the two
+    /// "less than" flavours the operands are swapped so that the seta/setae the
+    /// caller emits yields false on NaN.
+    fn ucomisdXmm(self: *IRCodegen, op: IROp, s1_xmm: u8, s2_xmm: u8) void {
+        const swap = (op == .fcmp_lt or op == .fcmp_le);
+        const a: u8 = if (swap) s2_xmm else s1_xmm;
+        const b: u8 = if (swap) s1_xmm else s2_xmm;
+        self.emit8(0x66);
+        self.emitRexSse(false, a, b);
+        self.emit8(0x0F);
+        self.emit8(0x2E);
+        self.emitModRM(3, a, b);
+    }
+
+    /// Frame displacement of a spill slot, shared with loadSlotToReg so the two
+    /// encodings cannot drift apart.
+    fn slotDisp(self: *const IRCodegen, slot: u32) i32 {
+        const eff_slot: u32 = slot + @as(u32, if (self.cur_canary_active) 1 else 0);
+        return -@as(i32, @intCast(eff_slot)) * 8;
+    }
+
+    /// movsd xmm<reg>, [rbp + disp] — F2 0F 10 /r
+    fn movsdXmmFromSlot(self: *IRCodegen, xmm: u8, slot: u32) void {
+        const disp = self.slotDisp(slot);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm, 5);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        if (disp >= -128 and disp <= 127) {
+            self.emit8(0x45 | ((xmm & 7) << 3));
+            self.emit8(@intCast(disp & 0xFF));
+        } else {
+            self.emit8(0x85 | ((xmm & 7) << 3));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// movsd [rbp + disp], xmm<reg> — F2 0F 11 /r
+    fn movsdSlotFromXmm(self: *IRCodegen, slot: u32, xmm: u8) void {
+        const disp = self.slotDisp(slot);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm, 5);
+        self.emit8(0x0F);
+        self.emit8(0x11);
+        if (disp >= -128 and disp <= 127) {
+            self.emit8(0x45 | ((xmm & 7) << 3));
+            self.emit8(@intCast(disp & 0xFF));
+        } else {
+            self.emit8(0x85 | ((xmm & 7) << 3));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    fn fpCacheReset(self: *IRCodegen, n_vregs: usize) void {
+        @memset(self.fp_xmm[0..n_vregs], NO_XMM);
+        @memset(self.fp_xmm_owner[0..16], 0);
+        self.fp_xmm_clock = FP_XMM_FIRST;
+    }
+
+    /// Release the SSE register holding `vreg` without writing anything back.
+    fn fpCacheDropVreg(self: *IRCodegen, vreg: u16) void {
+        if (vreg == 0 or vreg >= MAX_VREGS) return;
+        const x = self.fp_xmm[vreg];
+        if (x == NO_XMM) return;
+        self.fp_xmm[vreg] = NO_XMM;
+        if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
+    }
+
+    /// Write a cached value back to its GPR home, then release the register.
+    ///
+    /// Only one kind of value can have a stale home: an FP result that the
+    /// analysis proved private, whose store deliberately skipped the GPR. Every
+    /// other cached value is a wide constant, and a constant's home is
+    /// materialised by its own definition or parked by the prologue - writing
+    /// the SSE register back over it would replace a value that is correct on
+    /// every path with one that was loaded on this path only. So constants are
+    /// simply dropped, and an escaped result is dropped too because its home was
+    /// written through at the store.
+    fn fpCacheWriteBack(self: *IRCodegen, vreg: u16) void {
+        const x = self.fp_xmm[vreg];
+        if (x == NO_XMM) return;
+        if (self.fp_vreg[vreg] and !self.fp_escaped[vreg]) {
+            if (self.vregPhys(vreg)) |phys| {
+                self.movqXmmToGpr(phys, x);
+            } else {
+                const slot = self.vreg_spill_slot[vreg];
+                if (slot > 0) self.movsdSlotFromXmm(slot, x);
+            }
+        }
+        self.fpCacheDropVreg(vreg);
+    }
+
+    /// Forget every cached value, emitting nothing. Safe at any op that can
+    /// clobber the SSE registers: a vreg live across such an op is escaped, so
+    /// its home is already current, and one that is not live across it is never
+    /// read again.
+    fn fpCacheDropAll(self: *IRCodegen) void {
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            const v = self.fp_xmm_owner[x];
+            if (v == 0) continue;
+            self.fp_xmm[v] = NO_XMM;
+            self.fp_xmm_owner[x] = 0;
+        }
+    }
+
+    fn fpCacheAssign(self: *IRCodegen, vreg: u16, x: u8) u8 {
+        self.fp_xmm[vreg] = x;
+        self.fp_xmm_owner[x] = vreg;
+        return x;
+    }
+
+    /// Reserve an SSE register for `vreg`. `protect` is a bitmask of registers
+    /// that must not be evicted, because the instruction being emitted already
+    /// loaded an operand into them. Returns null when nothing can be reserved
+    /// and the caller has to fall back to its GPR sequence.
+    fn fpCacheAcquire(self: *IRCodegen, vreg: u16, protect: u16) ?u8 {
+        if (vreg == 0 or vreg >= MAX_VREGS) return null;
+        if (self.fp_xmm[vreg] != NO_XMM) return self.fp_xmm[vreg];
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            if (self.fp_xmm_owner[x] != 0) continue;
+            return self.fpCacheAssign(vreg, @intCast(x));
+        }
+        var tried: usize = 0;
+        while (tried < FP_XMM_COUNT) : (tried += 1) {
+            const x = self.fp_xmm_clock;
+            self.fp_xmm_clock = if (x >= FP_XMM_LAST) FP_XMM_FIRST else x + 1;
+            if ((protect & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            const victim = self.fp_xmm_owner[x];
+            if (victim == 0 or victim == vreg) continue;
+            self.fpCacheWriteBack(victim);
+            return self.fpCacheAssign(vreg, x);
+        }
+        return null;
+    }
+
+    /// Read a vreg's f64 value out of wherever the allocator put it.
+    fn fpLoadHomeToXmm(self: *IRCodegen, vreg: u16, xmm_dst: u8) bool {
+        if (self.vregPhys(vreg)) |phys| {
+            self.movqGprToXmm(xmm_dst, phys);
+            return true;
+        }
+        if (self.vreg_elided_const[vreg]) {
+            self.mov64imm(0, @bitCast(self.vreg_const_imm[vreg]));
+            self.movqGprToXmm(xmm_dst, 0);
+            return true;
+        }
+        const slot = self.vreg_spill_slot[vreg];
+        if (slot > 0) {
+            self.movsdXmmFromSlot(xmm_dst, slot);
+            return true;
+        }
+        return false;
+    }
+
+    /// Resolve an f64 operand to an SSE register, in order of preference: the
+    /// register the value already occupies, which costs no instruction at all; a
+    /// register of its own when the value is an immutable constant, which costs
+    /// one load now and nothing for the rest of the loop; and finally `scratch`,
+    /// which costs one load here. Returns null when the value cannot be brought
+    /// into an SSE register at all, and the caller falls back to its GPR path.
+    ///
+    /// `protect` is a bitmask of registers that must survive, because the
+    /// instruction being emitted already holds something in them.
+    fn fpOperandXmm(self: *IRCodegen, vreg: u16, scratch: u8, protect: u16) ?u8 {
+        if (vreg == 0 or vreg >= MAX_VREGS) return null;
+        const held = self.fp_xmm[vreg];
+        if (held != NO_XMM) return held;
+        // The language has no float literal opcode: an f64 constant is a
+        // `.const_int` whose immediate is the bit pattern, so `vreg_const_known`
+        // is what marks a value as immutable here. Such a vreg deserves an SSE
+        // register of its own even when the allocator parked it in a GPR or
+        // spilled it to a slot, because a loop reads the same literal factors
+        // over and over.
+        if (self.vreg_const_known[vreg]) {
+            if (self.fpCacheAcquire(vreg, protect)) |xc| {
+                if (xc != scratch and self.fpLoadHomeToXmm(vreg, xc)) return xc;
+                self.fpCacheDropVreg(vreg);
+            }
+        }
+        if (!self.fpLoadHomeToXmm(vreg, scratch)) return null;
+        return scratch;
+    }
+
+    /// Bring `vreg`'s f64 value into `xmm_dst` itself, which is what the first
+    /// operand of a binary SSE op needs: the instruction writes its destination,
+    /// so the value has to be there rather than merely reachable.
+    fn fpLoadToXmm(self: *IRCodegen, vreg: u16, xmm_dst: u8, protect: u16) bool {
+        if (vreg == 0 or vreg >= MAX_VREGS) return false;
+        const held = self.fp_xmm[vreg];
+        if (held == xmm_dst) return true;
+        if (held != NO_XMM) {
+            self.movsdXmmXmm(xmm_dst, held);
+            return true;
+        }
+        if (self.vreg_const_known[vreg]) {
+            if (self.fpCacheAcquire(vreg, protect)) |xc| {
+                if (xc != xmm_dst and self.fpLoadHomeToXmm(vreg, xc)) {
+                    self.movsdXmmXmm(xmm_dst, xc);
+                    return true;
+                }
+                self.fpCacheDropVreg(vreg);
+            }
+        }
+        return self.fpLoadHomeToXmm(vreg, xmm_dst);
+    }
+
+    /// Publish an FP result: `xmm_src` holds `vreg`'s new value and belongs to
+    /// it. An escaped vreg also gets the write-through to its GPR home, because
+    /// something outside the cache reads it from there.
+    fn fpPublish(self: *IRCodegen, vreg: u16, xmm_src: u8) void {
+        if (!self.fp_escaped[vreg]) return;
+        if (self.vregPhys(vreg)) |phys| {
+            self.movqXmmToGpr(phys, xmm_src);
+            return;
+        }
+        const slot = self.vreg_spill_slot[vreg];
+        if (slot > 0) self.movsdSlotFromXmm(slot, xmm_src);
+    }
+
+    /// Emit an f64 add/sub/mul/div entirely in SSE registers. Returns false when
+    /// the cache cannot serve it, and the caller then emits its GPR sequence.
+    fn fpEmitArith(self: *IRCodegen, inst: IRInst) bool {
+        if (!self.fp_xmm_cache_on) return false;
+        const d = inst.dest;
+        if (d == 0 or d >= MAX_VREGS) return false;
+        // An in-place update would overwrite one of its own operands. The
+        // allocator keeps dest distinct, but this does not rely on that.
+        if (d == inst.src1 or d == inst.src2) return false;
+        if (!self.fp_vreg[d]) return false;
+        if (self.vreg_fold_away[d]) return false;
+        // A vreg with no home cannot be written back when it is evicted, so
+        // there would be nothing to reload from later.
+        if (self.vregPhys(d) == null and self.vreg_spill_slot[d] == 0) return false;
+        const s1 = inst.src1;
+        const s2 = inst.src2;
+
+        // A first operand that is already in SSE and dies right here hands its
+        // register over to the result. That is what turns a chain like x*c+d into
+        // two arithmetic instructions with no move in between, instead of
+        // copying every intermediate into a fresh register.
+        const h1: u8 = if (s1 != 0 and s1 < MAX_VREGS) self.fp_xmm[s1] else NO_XMM;
+        var xr: u8 = NO_XMM;
+        if (h1 != NO_XMM and s1 != s2 and !self.vreg_const_known[s1] and
+            self.vreg_last_use[s1] == self.cur_inst_pos)
+        {
+            xr = h1;
+            self.fp_xmm[s1] = NO_XMM;
+            self.fp_xmm[d] = xr;
+            self.fp_xmm_owner[xr] = d;
+        } else {
+            xr = self.fpCacheAcquire(d, 0) orelse return false;
+            if (!self.fpLoadToXmm(s1, xr, @as(u16, 1) << @intCast(xr))) {
+                self.fpCacheDropVreg(d);
+                return false;
+            }
+        }
+        const s2r = self.fpOperandXmm(s2, 0, @as(u16, 1) << @intCast(xr)) orelse {
+            self.fpCacheDropVreg(d);
+            return false;
+        };
+        const s1_taken = (h1 != NO_XMM and xr == h1);
+        self.sse2ArithXmm(inst.op, xr, s2r);
+        self.fpPublish(d, xr);
+        // Release an operand that dies here. Freeing the register is the cheap
+        // half of this; the load-bearing half is that a cached value never
+        // outlives the vreg it belongs to. An in-place alias reuses a register
+        // the moment its owner is dead, so a value left in the cache past its
+        // last use could be written back over a home the allocator has already
+        // handed to something else.
+        if (!s1_taken and s1 != 0 and s1 < MAX_VREGS and !self.vreg_const_known[s1] and
+            self.vreg_last_use[s1] == self.cur_inst_pos) self.fpCacheDropVreg(s1);
+        if (s2 != 0 and s2 < MAX_VREGS and !self.vreg_const_known[s2] and
+            self.vreg_last_use[s2] == self.cur_inst_pos) self.fpCacheDropVreg(s2);
+        return true;
+    }
+
+    /// Put an f64 comparison's two operands in SSE registers and run ucomisd,
+    /// leaving the flags for the caller's setcc sequence. Returns false when the
+    /// cache cannot serve it. A comparison consumes its operands and defines no
+    /// f64, so nothing is claimed for a result and nothing is evicted for one.
+    fn fpEmitCompare(self: *IRCodegen, inst: IRInst) bool {
+        if (!self.fp_xmm_cache_on) return false;
+        if (inst.src1 == 0 or inst.src1 >= MAX_VREGS) return false;
+        if (inst.src2 == 0 or inst.src2 >= MAX_VREGS) return false;
+        // Both operands are compared where they already sit; xmm0 and xmm1 are
+        // scratch for the ones that are not in a register yet.
+        const a = self.fpOperandXmm(inst.src1, 0, 0) orelse return false;
+        const b = self.fpOperandXmm(inst.src2, 1, @as(u16, 1) << @intCast(a)) orelse return false;
+        self.ucomisdXmm(inst.op, a, b);
+        // Same last-use release as in fpEmitArith.
+        for ([2]u16{ inst.src1, inst.src2 }) |v| {
+            if (v == 0 or v >= MAX_VREGS) continue;
+            if (self.vreg_const_known[v]) continue;
+            if (self.vreg_last_use[v] == self.cur_inst_pos) self.fpCacheDropVreg(v);
+        }
+        return true;
+    }
+
+    /// Decide, once per function and after every other vreg analysis has run,
+    /// which f64 values the cache may hold and which of them have to keep their
+    /// GPR home current.
+    fn analyzeFpCache(self: *IRCodegen, ir_fn: *const IRFn) void {
+        const n_vregs: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
+        @memset(self.fp_vreg[0..n_vregs], false);
+        @memset(self.fp_escaped[0..n_vregs], false);
+        @memset(self.fp_def_block[0..n_vregs], 0xFFFF);
+        self.fpCacheReset(n_vregs);
+        if (!self.fp_xmm_cache_on) return;
+
+        // Pass 1: the f64 producers, and how often each one is defined.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                if (!isFpArithOp(inst.op)) continue;
+                const d = inst.dest;
+                if (d == 0 or d >= n_vregs) continue;
+                // Exactly one definition, counted over *every* op and not just
+                // the floating-point ones. A vreg also written by a `copy` -
+                // which is what phi lowering and a loop-carried variable leave
+                // behind - reaches its GPR home through a plain register move
+                // that the cache never sees, so its cached value would outlive
+                // the write that invalidated it.
+                if (self.vreg_def_cnt[d] != 1) continue;
+                if (self.fp_vreg[d]) {
+                    self.fp_escaped[d] = true;
+                    continue;
+                }
+                self.fp_vreg[d] = true;
+                self.fp_def_block[d] = @intCast(bi);
+            }
+        }
+
+        // Pass 2: every read. A read the cache does not implement escapes the
+        // vreg, and so does an implemented read from another block, because
+        // carrying the value there would mean trusting a path this analysis does
+        // not model; the GPR home is what makes that safe.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                const cached_read = isFpCachedReadOp(inst.op);
+                const n_reads: usize = 2 + @as(usize, @min(inst.arg_count, inst.args.len));
+                for (0..n_reads) |k| {
+                    const v: u16 = switch (k) {
+                        0 => inst.src1,
+                        1 => inst.src2,
+                        else => inst.args[k - 2],
+                    };
+                    if (v == 0 or v >= n_vregs) continue;
+                    if (!self.fp_vreg[v]) continue;
+                    if (!cached_read or self.fp_def_block[v] != @as(u16, @intCast(bi))) {
+                        self.fp_escaped[v] = true;
+                    }
+                }
+            }
+        }
+
+        // Pass 3: whatever touches a vreg behind the cache's back.
+        for (0..n_vregs) |v| {
+            if (!self.fp_vreg[v]) continue;
+            const vu: u16 = @intCast(v);
+            // Live across a call: the cache is emptied there without writing
+            // anything back, so the home has to carry the value.
+            if (self.vreg_crosses_call[vu]) self.fp_escaped[vu] = true;
+            // Folded into an addressing mode: no definition is emitted at all.
+            if (self.vreg_fold_away[vu]) self.fp_escaped[vu] = true;
+            // An abs fusion reads its operand through the GPR path.
+            if (self.vreg_abs_alias[vu] != 0) self.fp_escaped[vu] = true;
+        }
+        for (0..n_vregs) |i| {
+            const src = self.vreg_abs_alias[i];
+            if (src != 0 and src < n_vregs and self.fp_vreg[src]) self.fp_escaped[src] = true;
+        }
+        // Parameters reach their home from the prologue, not from the cache.
+        for (0..@min(@as(usize, ir_fn.param_count), self.param_target_vreg.len)) |pi| {
+            const pv = self.param_target_vreg[pi];
+            if (pv != 0 and pv < n_vregs) self.fp_escaped[pv] = true;
         }
     }
 
@@ -3499,6 +4037,10 @@ pub const IRCodegen = struct {
         self.cur_total_locals = ir_fn.total_locals;
         self.deferred_div64_count = 0;
         self.allocRegsForFn(ir_fn);
+        // Runs after allocRegsForFn because it reads the tables that pass fills
+        // in: which constants were elided, which vregs live across a call, which
+        // accesses were folded into an addressing mode.
+        self.analyzeFpCache(ir_fn);
         const has_calls = self.detectEntryRegOnlyParams(ir_fn);
         var has_stack_addr_taken = false;
         for (ir_fn.local_addr_taken[0..@min(ir_fn.total_locals, 256)]) |at| {
@@ -3908,6 +4450,17 @@ pub const IRCodegen = struct {
             else
                 0xFFFF;
             self.block_offsets[fi][bi] = self.code_len;
+            // The cache models what is in the SSE registers at one point in the
+            // instruction stream, and the stream is only guaranteed to run in
+            // emission order *within* a block. Across blocks the CFG can reach a
+            // block by a path that skipped whatever loaded a value, so every
+            // block starts from an empty cache: a value that outlives its block
+            // is escaped by the analysis and is reloaded from its GPR home,
+            // which the write-through keeps current. Costs nothing here - the
+            // chains and the repeated literal factors that pay off are all
+            // inside one block - and it is what makes a constant loaded in a
+            // conditional block unreadable as though it were loaded everywhere.
+            self.fpCacheDropAll();
             const blk = &ir_fn.blocks[bi];
             var ii: u16 = 0;
             while (ii < blk.inst_count) {
@@ -4415,6 +4968,7 @@ pub const IRCodegen = struct {
                     }
                 }
 
+                self.cur_inst_pos = cur_pos;
                 self.compileIRInst(inst, @intCast(bi), fi);
                 if (self.overflowed) return;
                 ii += 1;
@@ -4422,6 +4976,8 @@ pub const IRCodegen = struct {
         }
 
         // Emit out-of-line 64-bit division fallbacks so fast 32-bit division has zero taken jumps
+        // Out-of-line region, same as the cold trap bodies: no inherited state.
+        self.fpCacheDropAll();
         for (self.deferred_div64[0..self.deferred_div64_count]) |dd| {
             self.relocs[dd.j_div64].target_id = self.code_len;
             if (!(dd.known_c and dd.known_imm != -1)) {
@@ -4702,6 +5258,12 @@ pub const IRCodegen = struct {
     // ═══════════════════════════════════════════════════════════
 
     fn compileIRInst(self: *IRCodegen, inst: IRInst, cur_bi: u16, fi: u32) void {
+        // Every xmm register is caller-saved, so nothing cached may survive an
+        // op that can clobber the SSE file. This is the same op set the
+        // allocator uses for `vreg_crosses_call`, which is what makes emptying
+        // the cache here cost no code: a vreg live across this op is escaped, so
+        // its GPR home is already current and the next read simply reloads.
+        if (isCallClobberingOp(inst.op)) self.fpCacheDropAll();
         switch (inst.op) {
             .const_int => {
                 if (inst.dest > 0 and inst.dest < MAX_VREGS) {
@@ -5160,6 +5722,10 @@ pub const IRCodegen = struct {
 
             // ── IEEE-754 Floating-Point (SSE2, f64 bits in 64-bit GPR vregs) ──
             .fadd, .fsub, .fmul, .fdiv => {
+                // Preferred path: the whole op stays in SSE registers, so the
+                // three movq the GPR sequence needs around one arithmetic
+                // instruction disappear.
+                if (self.fpEmitArith(inst)) return;
                 const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
@@ -5210,37 +5776,41 @@ pub const IRCodegen = struct {
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
             },
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => {
-                const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
-                    self.loadVregToReg(inst.src1, 0);
-                    break :blk 0;
-                };
-                const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    self.loadVregToReg(inst.src2, 1);
-                    break :blk 1;
-                };
-                // movq xmm0, s1_reg; movq xmm1, s2_reg
-                self.emit8(0x66);
-                self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC0 | (s1_reg & 7));
-                self.emit8(0x66);
-                self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC8 | (s2_reg & 7));
-                if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
-                    // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
+                // Preferred path: read both operands straight out of the
+                // SSE registers when they are already there, and run ucomisd.
+                if (!self.fpEmitCompare(inst)) {
+                    const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+                        self.loadVregToReg(inst.src1, 0);
+                        break :blk 0;
+                    };
+                    const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
+                        self.loadVregToReg(inst.src2, 1);
+                        break :blk 1;
+                    };
+                    // movq xmm0, s1_reg; movq xmm1, s2_reg
                     self.emit8(0x66);
+                    self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
                     self.emit8(0x0F);
-                    self.emit8(0x2E);
-                    self.emit8(0xC8);
-                } else {
-                    // ucomisd xmm0, xmm1
+                    self.emit8(0x6E);
+                    self.emit8(0xC0 | (s1_reg & 7));
                     self.emit8(0x66);
+                    self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
                     self.emit8(0x0F);
-                    self.emit8(0x2E);
-                    self.emit8(0xC1);
+                    self.emit8(0x6E);
+                    self.emit8(0xC8 | (s2_reg & 7));
+                    if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
+                        // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x2E);
+                        self.emit8(0xC8);
+                    } else {
+                        // ucomisd xmm0, xmm1
+                        self.emit8(0x66);
+                        self.emit8(0x0F);
+                        self.emit8(0x2E);
+                        self.emit8(0xC1);
+                    }
                 }
                 switch (inst.op) {
                     .fcmp_eq => {
@@ -8321,6 +8891,9 @@ pub const IRCodegen = struct {
     /// a function's (or helper routine's) epilogue so they land past every block
     /// that could otherwise fall through into them.
     fn emitDeferredPtrCold(self: *IRCodegen) void {
+        // Out-of-line region: reached by a jump from somewhere inside a block,
+        // so it inherits no SSE register state from the code emitted before it.
+        self.fpCacheDropAll();
         for (self.deferred_ptr_cold[0..self.deferred_ptr_cold_count]) |dc| {
             const body = self.code_len;
             self.relocs[dc.j_cold1].target_id = body;
