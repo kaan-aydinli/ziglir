@@ -368,3 +368,62 @@ o zaman `grad.dw[idx]` kendiliğinden katlanır ve kernel yazarlarının bunu bi
 Yeri `src/bootstrap/ir_codegen.zig`, `vreg_fold_base`'in yanı. Harness hazır: böyle bir
 değişiklikten sonra `SHAPE_RATIO` 1,0'a **struct biçimi hızlandığı için** yaklaşmalı,
 hoisted biçim yavaşladığı için değil.
+
+### 10.1 Derleyici tarafı denendi, ölçüldü ve gemiye alınmadı (2026-11-29)
+
+Yukarıdaki "derleyiciye kalan iş" aynı gün uygulandı: `localConstantFoldAndLVN`
+hiçbir yüklemeyi numaralamıyordu, oysa IR'de `g.dw[i] = g.dw[i] + dy[i]` aynı
+bloğa **aynı adresten iki `field_access`** koyuyor (aralarında yazma yok) ve
+adres aritmetiği de onlarla birlikte ikileniyor:
+
+```
+B1:  v7 = *(v56 + 8)      ; dw alani
+     v10 = *(v56 + 8)     ; AYNI alan, tekrar
+B2:  v18 = add v10, v17   ; okuma adresi
+B4:  v37 = add v7, v17    ; yazma adresi - yeniden hesap
+```
+
+Load CSE eklendi (anahtar: op + base vreg + `field_offset` + `unchecked_access`;
+tablo blok başına sıfır, `hasSideEffects()` olan her op'ta düşürülüyor —
+`store_local` dahil, çünkü `field_access` `addr_of` üzerinden bir frame
+slotunu okuyabiliyor; SSA dışında koşulduğu için base/değer vreg'i yeniden
+tanımlanınca giriş geçersiz). Dönüşüm **çalışıyor ve sağlam**: IR tek
+`*(v56+8)`'e iniyor, B4 aynı `v18` üzerinden yazıyor, mikro-bench'te struct
+biçimi 8,0 → 6,9 ms (6 paired örnek, `0,858×`), sıcak döngü 496 → 446 talimat,
+heap karşılaştırması 48 → 40, eğitim binary'si 4 KB küçük. Tüm kapılar
+değişiklikle birlikte geçti: `zig build test` exit 0 · `run_tests.py` 222/222 ·
+`run_c.py` 11/11 expected.txt · eğitim çıktısı dört derleyici/kaynak
+kombinasyonunun hepsinde birebir.
+
+**Yine de alınmadı**, çünkü işe yarayan iş yükünde kaybettiriyor (binary'nin
+kendi `q6_compute_cost_ms` sayacı, 6 paired tur):
+
+| yapılandırma | q6 medyan | oran |
+|---|---|---|
+| **A: mevcut derleyici + hoist'li kernel'ler (`368d0cc`)** | **5304,5** | **1,000** |
+| B: load-CSE derleyici + hoist'li kernel'ler | 5847,0 | 1,102 |
+| C: load-CSE derleyici + sade (hoist'siz) kernel'ler | 5651,0 | 1,065 |
+
+Yani değişiklik kaynak hoist'lerin **yerine de geçemiyor**. `bench/rust_compare`
+iki derleyici binary'siyle arka arkaya koşuldu (13 dönüşümlü tur): 11 iş
+yükünün **9'u yavaşladı**, LIR ms geomean'ı `1,021`. (`LIR/gcc` 0,867 → 0,854
+"iyileşmesi" referans C binary'lerinin iki koşu arasında kaymasından — kayıtlı
+oranların neden çevresel sayıldığının birebir örneği; güvenilen sayı iş yükü
+başına LIR ms oranı.)
+
+İki olası açıklama da test edildi, ikisi de tutmadı: **(a) tablo kovması** —
+yüklemeler 128 girişlik `expr_table`'ı doldurup aritmetik anahtarları kovuyor
+olabilirdi; ayrı 64 girişlik tablo hiçbir şeyi değiştirmedi (`1,142`, aynı
+boyut). **(b) fixpoint tur sayısı** — `changed = true` bildirimi 8+4 turlu
+döngüleri uzatıp diğer pass'lerin kararlarını bozuyor olabilirdi; rewrite'ı
+`changed` bildirmeden yapmak da değiştirmedi (`1,101`, aynı boyut).
+
+Geriye kalan mekanizma: kod **küçülüyor ama yavaşlıyor** — yani register
+tahsisi. Tek değer artık bounds-check bloklarını kapsıyor, iki kısa ömürlü değer
+yerine; bu, roadmap'teki "spill-kurbanı aralık uzunluğu" maddesiyle aynı
+mekanizma. O maddeyle birlikte ele alınmalı, tek başına değil, ve duvar saatiyle
+değil q6 ile ölçülmeli. Ayrıntı + yeniden üretim tarifi:
+`ai/noema_v3/perf/README.md` ("Measured and rejected: field-load CSE").
+Kaynak düzeyindeki hoist yerinde kaldı; worktree bu denemeden **bayt-özdeş**
+geri döndü (`lir` md5 `3a45e2ff84d2`, `train_cli` md5 `2a1eceb8524c` = commit
+`368d0cc`'te doğrulanan binary).

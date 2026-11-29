@@ -27,8 +27,13 @@ pointers bound once per call (`let dwp = grad.dw`) — and prints:
 
 | backend | `SHAPE_RATIO` | `SHAPE_MISMATCH` |
 | --- | --- | --- |
-| native | 1.406 / 1.382 / 1.387 (three runs) | 0 |
+| native | 1.34 – 1.41 (1.406 / 1.382 / 1.387 in the first session, 1.338 in a later one) | 0 |
 | c | 2.707 | 0 |
+
+The spread across sessions is wider than within one, so treat anything under
+~5% as noise and only act on a gap that survives several paired rounds — the
+rejected optimizer change below was judged on 6-round paired medians of the
+training binary's own counter for exactly that reason.
 
 Absolute numbers move with machine load; the ratio and the zero mismatch are
 the parts that are meant to be stable. Timings are wall-clock and single-run
@@ -93,3 +98,106 @@ and kernel authors do not have to know that it matters. That belongs in
 `src/bootstrap/ir_codegen.zig` next to `vreg_fold_base`, and this file is the
 regression harness for it: after such a change `SHAPE_RATIO` should approach 1.0
 *because the struct form got faster*, not because the hoisted form regressed.
+
+## Measured and rejected: field-load CSE in the optimizer (2026-11-29)
+
+The follow-up above asks for a compiler-side fix so that `grad.dw[idx]` folds
+without the source-level hoist. It was implemented, measured, and **not
+shipped**. Recorded here because the result is not what either the diagnosis or
+the microbenchmark predicted, and because the two hypotheses for it were both
+tested and ruled out.
+
+### What the IR actually contains
+
+`lir ir` on a minimal `g.dw[i] = g.dw[i] + dy[i]` loop (struct field, not a
+hoisted pointer):
+
+```
+B1:  v7  = *(v56 + 8)      ; load the dw field
+     v10 = *(v56 + 8)      ; load the SAME field again, no store in between
+B2:  v17 = shl v58, v16
+     v18 = add v10, v17    ; read address
+     v19 = *v18
+B4:  v37 = add v7, v17     ; write address - recomputed from the second copy
+     *v37 = v30
+```
+
+Two loads of one address in one basic block with nothing that can write between
+them, and the address arithmetic duplicated with them. `localConstantFoldAndLVN`
+numbered every arithmetic op but no load at all, so nothing caught it.
+
+### What was implemented
+
+Load CSE inside `localConstantFoldAndLVN`: key `(op, base vreg, field_offset,
+unchecked_access)`, table cleared at every block, dropped entirely by any op
+where `hasSideEffects()` is true except the loads themselves (that set includes
+`store_local`, which matters because a `field_access` can read a frame slot
+reached through `addr_of`), and entries invalidated when the base or the loaded
+vreg is redefined, since later runs of the pass are out of SSA.
+
+It works, and it is sound. With it the IR becomes `v7 = *(v56+8)` once, B2
+computes `v18 = add v7, v17`, and B4 stores through the *same* `v18`. On the
+microbench above the struct shape went 8.0 -> 6.9 ms (`0.858x` over 6 paired
+samples), its hot loop 496 -> 446 instructions with heap compares 48 -> 40, and
+the training binary got 4 KB smaller. Every gate passed with the change in
+place: `zig build test` exit 0, `ai/run_tests.py` 222/222, `run_c.py` 11/11
+against `expected.txt`, and the training CLI byte-identical output in all four
+compiler/source combinations.
+
+### Why it was still rejected
+
+Measured on the workload that matters, with the binary's own `q6_compute_cost_ms`
+counter (wall clock on this host varies ~10%; q6 tracks it to within a few ms)
+over 6 paired rounds:
+
+| configuration | q6 median | ratio |
+| --- | --- | --- |
+| **A: shipped compiler + hoisted kernels (= `368d0cc`)** | **5304.5** | **1.000** |
+| B: load-CSE compiler + hoisted kernels | 5847.0 | 1.102 |
+| C: load-CSE compiler + plain (unhoisted) kernels | 5651.0 | 1.065 |
+
+No combination containing the change beats the shipped state, so it cannot even
+replace the source hoists. `bench/rust_compare` was re-run back-to-back with the
+two compiler binaries (13 interleaved rounds each): 9 of 11 workloads got slower
+and the geomean of LIR ms is `1.021`. The `LIR/gcc` geomean appeared to improve
+(0.867 -> 0.854) only because the reference C binaries drifted between the two
+invocations - the same environmental effect that makes recorded ratios
+unreliable, so the per-workload LIR ms ratio is the number to trust.
+
+Both available explanations were tested and neither holds:
+
+* **Table eviction.** Loads sharing the 128-entry `expr_table` could crowd out
+  arithmetic keys. Giving loads their own 64-entry table changed nothing: the
+  training regression stayed at `1.142` on wall clock, and the produced binary
+  was the same size.
+* **Fixpoint iterations.** Reporting `changed = true` could push the 8-round SSA
+  loop and the 4-round post loop into extra iterations where other passes make
+  worse decisions. Emitting the rewrite without reporting `changed` also changed
+  nothing (`1.101`, identical binary size).
+
+So the transformation is locally correct and globally negative on a large
+program: the code gets *smaller* and runs *slower*. That points at register
+allocation - one value whose live range now spans the bounds-check blocks
+instead of two short-lived values - which is the same mechanism as the open
+roadmap item on spill-victim interval length. It should be revisited together
+with that item, not on its own, and judged with the q6 harness rather than wall
+clock. The source-level hoist stays.
+
+### Reproduction
+
+```
+struct G { dx: *f64  dw: *f64 }        // one field per line in real files
+
+fn acc(dy: *f64, g_in: G, n: i64) {
+    var g = g_in
+    var i: i64 = 0
+    while i < n {
+        g.dw[i] = g.dw[i] + dy[i]
+        i = i + 1
+    }
+    g.dx[0] = g.dw[0]
+}
+```
+
+`./zig-out/bin/lir ir <that file>` shows the duplicate `*(v56 + 8)` pair in the
+loop head; that is the shape any future attempt should start from.
