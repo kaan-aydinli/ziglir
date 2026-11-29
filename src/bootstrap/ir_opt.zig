@@ -142,6 +142,12 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
             if (ifConversion(f)) changed = true;
             if (localConstantFoldAndLVN(f)) changed = true;
         if (globalValueNumbering(f)) changed = true;
+        // Numbering merges duplicate bounds checks into one shared boolean, which
+        // leaves a second branch reading a vreg defined in another block and
+        // costs codegen the cmp+jcc fusion. Fold the branches whose condition the
+        // incoming edges already proved, before the copy passes and the CFG
+        // cleanup in this same iteration collect what the fold makes dead.
+        if (foldProvenCondJumps(f)) changed = true;
         if (globalCopyPropagate(f)) changed = true;
         if (simplifyCFG(f)) changed = true;
         if (loopInvariantCodeMotion(f)) changed = true;
@@ -1077,6 +1083,115 @@ fn isCmpOp(op: IROp) bool {
         .ucmp_lt, .ucmp_le, .ucmp_gt, .ucmp_ge => true,
         else => false,
     };
+}
+
+/// Fold a conditional branch whose condition every incoming edge already proved.
+///
+/// Value numbering makes this shape common at -O2. Two array reads indexed by
+/// the same variable each get their own bounds check, and both checks compute
+/// the same boolean:
+///
+///   B1: v11 = add i, HEAP_BASE          B1: v11 = add i, HEAP_BASE
+///       v12 = ucmp_lt v11, LIMIT            v12 = ucmp_lt v11, LIMIT
+///       cond_jump v12 ? B2 : B5             cond_jump v12 ? B2 : B5
+///   B2: v16 = *(m + i*8)                B2: v16 = *(m + i*8)
+///       v21 = add i, HEAP_BASE       ->     jump B3
+///       v22 = ucmp_lt v21, LIMIT        B4: unreachable
+///       cond_jump v22 ? B3 : B4
+///   B3: v26 = *(k + i*8)                B3: v26 = *(k + i*8)
+///
+/// GVN sees that v22 is v12 and DCE drops the second compare, but the second
+/// branch survives and now reads a vreg defined in another block. That is worse
+/// than the -O1 shape it came from: codegen fuses `cmp` + `cond_jump` into one
+/// jcc only when the branch is the compare's *last* use (ir_codegen.zig checks
+/// `vreg_last_use[dest] == cur_pos + 1`), so a shared boolean cannot fuse. It is
+/// materialised instead - setb + movzbq + mov - and then tested once per
+/// consumer. Measured on the `s = s + m[i] * k[i]` inner loop of the NOEMA v3
+/// HAIB kernels: 9 instructions for the check pair where 3 suffice, out of 36
+/// instructions per multiply-accumulate.
+///
+/// B2 is only ever entered on the edge where v12 is true, and it does not
+/// redefine v12, so its own branch can never take B4. Turning that branch into
+/// `jump B3` preserves behaviour exactly - the first check still runs and still
+/// traps on the same condition - and it leaves v12 with a single use, which lets
+/// the existing fusion fire and the unreachable block be collected by the
+/// simplifyCFG later in the same iteration.
+///
+/// Runs inside the SSA loop: a vreg has exactly one definition there, so "the
+/// predecessor branched on v" and "this block reads v" are the same value. After
+/// destructSSA that identity no longer holds and the fold would be unsound.
+fn foldProvenCondJumps(f: *IRFn) bool {
+    var changed = false;
+    var bi: u16 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        if (b.inst_count == 0) continue;
+        const term = b.insts[b.inst_count - 1];
+        if (term.op != .cond_jump or term.arg_count != 0) continue;
+        const v = term.src1;
+        if (v == 0) continue;
+        if (term.target_block >= f.block_count or term.alt_block >= f.block_count) continue;
+        if (term.target_block == term.alt_block) continue;
+
+        // The condition has to survive the whole block unchanged: a redefinition
+        // (including a phi at the top) means the branch reads a different value
+        // than the one the incoming edges proved.
+        var redefined = false;
+        var ii: u16 = 0;
+        while (ii + 1 < b.inst_count) : (ii += 1) {
+            if (b.insts[ii].dest == v) {
+                redefined = true;
+                break;
+            }
+        }
+        if (redefined) continue;
+
+        // Every edge into this block must be a branch on `v` that lands here with
+        // the same truth value. A plain jump proves nothing, and an edge that
+        // branches here on some other condition proves nothing either, so one
+        // such predecessor vetoes the fold.
+        var polarity: i8 = 0; // 1 = v is true on entry, -1 = v is false on entry
+        var saw_pred = false;
+        var vetoed = false;
+        var pi: u16 = 0;
+        while (pi < f.block_count) : (pi += 1) {
+            const p = &f.blocks[pi];
+            if (p.inst_count == 0) continue;
+            const pt = p.insts[p.inst_count - 1];
+            const as_true = pt.op == .cond_jump and pt.target_block == bi;
+            const as_false = pt.op == .cond_jump and pt.alt_block == bi;
+            const as_jump = pt.op == .jump and pt.target_block == bi;
+            if (!as_true and !as_false and !as_jump) continue; // not a predecessor
+            saw_pred = true;
+            if (as_jump or (as_true and as_false) or pt.src1 != v) {
+                vetoed = true;
+                break;
+            }
+            const cur: i8 = if (as_true) 1 else -1;
+            if (polarity == 0) {
+                polarity = cur;
+            } else if (polarity != cur) {
+                vetoed = true;
+                break;
+            }
+        }
+        if (vetoed or !saw_pred or polarity == 0) continue;
+
+        const kept: u16 = if (polarity == 1) term.target_block else term.alt_block;
+        const dropped: u16 = if (polarity == 1) term.alt_block else term.target_block;
+        // Abandoning the edge must not strand a phi in the dropped block that
+        // still lists this block among its incoming edges.
+        if (blockHasPhis(&f.blocks[dropped])) continue;
+
+        var nt = term;
+        nt.op = .jump;
+        nt.src1 = 0;
+        nt.target_block = kept;
+        nt.alt_block = 0;
+        b.insts[b.inst_count - 1] = nt;
+        changed = true;
+    }
+    return changed;
 }
 
 /// Move a compare down to sit immediately before its only consumer.

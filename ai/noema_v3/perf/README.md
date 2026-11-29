@@ -244,3 +244,254 @@ End to end, over 12 paired rounds of the training CLI timed with its own
 `q6_compute_cost_ms` counter: median 5455.5 -> 5052.5 ms, `0.926x`. Individual
 6-round batches measured `0.927` and `0.963`, so quote the combined figure and
 treat anything under ~4% here as noise.
+
+## `loop_alignment.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/loop_alignment.lir --backend=native
+```
+
+Runs `nv3_haib_seq_two_level_fwd_bwd` — 42.0% of a training step per section
+10.3 of `ai/E2E_TEST_REPORT.md` — at the training shape and prints:
+
+| key | meaning |
+| --- | --- |
+| `ALIGN_MS_TWO_LEVEL` | best of 5 rounds of 5 calls |
+| `ALIGN_CHK_DK` / `ALIGN_CHK_RO` | checksums of `dk_seq` / `r_out`. Recorded on this host: `0.025594` / `-0.089248`. Any codegen change that moves these broke bit-identity. |
+| `ALIGN_MISMATCH` | 1 if a second identical call sequence gives different checksums. Must be `0`. |
+| `ALIGN_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
+
+Alignment is a compiler property, so **one run of this file yields no ratio**:
+build the file with two compiler binaries and compare `ALIGN_MS_TWO_LEVEL`
+across paired rounds.
+
+### Recorded on this host, and why the number is a diagnostic not a verdict
+
+Three paired rounds, base compiler versus the shipped one, `ALIGN_MS_TWO_LEVEL`:
+
+| round | base | final | final/base |
+| --- | --- | --- | --- |
+| 1 | 45.940 | 48.571 | 1.057 |
+| 2 | 46.592 | 48.498 | 1.041 |
+| 3 | 48.244 | 46.588 | 0.966 |
+
+The isolated kernel says "slower, then faster", i.e. nothing. Over the same
+window the training CLI's own counter said faster in 7 of 7 paired rounds. This
+file reproduced that disagreement on purpose — during the investigation below,
+the isolated measurement of `nv3_f32_to_f64_buf` improved 0.883x while the same
+function measured inside a larger module regressed to 1.337x, with its IR and
+its native instruction stream byte-identical in both builds. **Judge codegen
+layout changes on `q6_compute_cost_ms`, not on an isolated kernel.**
+
+## `haib_parts.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/haib_parts.lir --backend=native
+```
+
+Times five pieces of one HAIB training step — `nv3_haib_write_raw`,
+`nv3_haib_seq_step_fwd`, `nv3_haib_seq_step_bwd`, `nv3_f32_to_f64_buf`,
+`nv3_f64_to_f32_buf` — best of 5 rounds each, **all inside one module**. Keys
+are `PARTS_MS_*`, plus self-checks `PARTS_CHK_*`, `PARTS_RT_BAD` (f32
+round-trip within 1e-6 on all 96 elements, must be `0`), `PARTS_MISMATCH`
+(must be `0`) and `PARTS_RESULT` (`OK`/`FAIL`, exit code 1 on FAIL). Recorded
+checksums: `WRITE_RAW=-0.195912`, `STEP=-0.173707`, `BWD=-0.000129`,
+`F32=-0.2`.
+
+### Recorded on this host, and the trap this file pins
+
+Three paired rounds, base compiler versus the shipped one:
+
+| part (one module) | base ms | final ms | ratio |
+| --- | --- | --- | --- |
+| `WRITE_RAW` | 25.25 | 25.88 | 1.025 |
+| `STEP_FWD` | 36.92 | 37.68 | 1.021 |
+| `STEP_BWD` | 42.64 | 43.01 | 1.009 |
+| `F32_TO_F64` | 9.38 | 12.20 | **1.300** |
+| `F64_TO_F32` | 9.28 | 10.76 | **1.160** |
+
+Every part reads slower here. Over the same builds the training CLI's
+`q6_compute_cost_ms` read **0.9528, faster in 7 of 7 paired rounds**, and
+`nv3_f32_to_f64_buf` measured alone in its own binary read **0.855**. Three
+measurements of the same function in the same two binaries, three different
+answers, one of them 30% the wrong way.
+
+That is not a contradiction to resolve, it is the finding: **at this level of
+codegen quality, per-function timing inside a module measures layout, not
+code.** The IR of `nv3_f32_to_f64_buf` is identical in both builds (verified by
+`lir ir -O2` diff over all 40 functions of the module — the function does not
+appear in the changed set), and its native instruction stream is identical up
+to a one-instruction shift. What changed is where its loop headers sit relative
+to the alignment regions of the code around them.
+
+Use this file to see *which* parts a layout change moves, never to decide
+whether the change is good. The decision metric is `q6_compute_cost_ms` on
+`ai/noema_v3_train_cli.lir`, corroborated by `bench/rust_compare`.
+
+## Why `loop_alignment.lir` exists: the change it pins
+
+`foldProvenCondJumps` (in `src/bootstrap/ir_opt.zig`, run after GVN inside the
+8-round SSA loop) removes work that GVN provably made redundant. At `-O1` every
+bounds-checked array access emits its own `ucmp_lt` + `cond_jump`. At `-O2` GVN
+recognises the second comparison as equal to the first and DCE deletes the
+`cmp`, but the second `cond_jump` now branches on a *shared* vreg, so
+`vreg_last_use[dest] == cur_pos + 1` no longer holds at
+`src/bootstrap/ir_codegen.zig:4113` and the cmp+branch fusion refuses to fire.
+The condition gets materialised (`setb` / `movzbq` / `mov`) and tested twice.
+The f64 multiply-accumulate body of the training kernels cost 36 instructions
+for 2 real FP ops (6%).
+
+The fold is correct and it does remove work: `nv3_haib_seq_two_level_fwd_bwd`
+goes from 112 to 98 basic blocks, the training binary from 899866 to 895770
+bytes, and training output stays bit-identical (`test_bpb_final=6.083383`,
+`q4_calibration_ece_final=0.168306`, `trained_steps=36`).
+
+It also made the kernel it was written for **8.3% slower**, in 14 of 14 paired
+rounds with non-overlapping distributions (base min 44.83 ms, fold min 48.44
+ms). Every isolated piece of the same step got faster in the same builds:
+
+| measurement | base | fold | ratio |
+| --- | --- | --- | --- |
+| `nv3_haib_write_raw` isolated | 25.96 | 24.05 | 0.926 |
+| `nv3_haib_seq_step_fwd` isolated | 37.96 | 36.74 | 0.968 |
+| `nv3_haib_seq_step_bwd` isolated | 43.74 | 43.18 | 0.987 |
+| `nv3_f32_to_f64_buf` isolated | 12.06 | 10.31 | 0.855 |
+| `nv3_f64_to_f32_buf` isolated | 11.38 | 10.49 | 0.922 |
+| `nv3_haib_seq_two_level_fwd_bwd` in the full module | 46.43 | 50.30 | **1.083** |
+
+Disassembly of the slow function showed the same instruction stream shifted by
+one instruction, and two hypotheses were tested and ruled out before layout was
+accepted as the cause:
+
+* **Shrink-wrapping.** Forcing `can_shrink = false` produced a byte-identical
+  binary (`md5sum` equal for both the training-shape and the parts-shape build),
+  so the flag never fires on these workloads. Ruled out.
+* **Broken loop padding.** The 16-byte loop-header padding accounting was
+  verified against raw bytes, not against a disassembler: for the f32 kernel,
+  `code_len=43557`, `rem=5`, `pad=11`, next block 16-aligned; the function's
+  real prologue `55 48 89 e5 48 81 ec 70 02 00 00` sits at file offset `0x10e4`
+  with `text_user_start=228`. Padding was correct. Ruled out.
+
+What was left is that the padding *modulus* was the problem, not the padding.
+Loop headers were aligned to 16 bytes, which guarantees an instruction boundary
+but leaves the head straddling the 32-byte regions the front end groups
+instructions into. Raising `ALIGN_LOOP_MOD` from 16 to 32 in
+`src/bootstrap/ir_codegen.zig` turned the regression into a win.
+
+### Alignment modulus scan, end to end
+
+`q6_compute_cost_ms`, 5 paired rounds, all variants bit-identical:
+
+| variant | loop align | fn-entry align | q6 median | ratio |
+| --- | --- | --- | --- | --- |
+| base | 16 | no | 4558 | 1.0000 |
+| `foldProvenCondJumps` only | 16 | no | 4549 | 0.9980 |
+| + fn entries to 16 | 16 | yes | 5000 | **1.0970** |
+| **shipped: + loops to 32** | **32** | **no** | **4331** | **0.9502** |
+| + fn entries 16, loops 32 | 32 | yes | 4350 | 0.9544 |
+| loops 64, entries 16 | 64 | yes | 4475 | 0.9818 |
+| loops 64 | 64 | no | 4484 | 0.9838 |
+
+Confirming run of the shipped configuration, 12 paired rounds with two warm-up
+rounds discarded and the order alternated (order bias is real: the first round
+of an un-warmed batch read 4843 / 4986 / 5192 ms across three binaries):
+
+```
+base : median=4305.0  min=4227 max=4500
+l32  : median=4178.5  min=4108 max=4265
+ratio 0.9706, l32 faster in 12/12 rounds, 126 ms per step (-2.94%)
+```
+
+and 7 paired rounds against four other candidates, order rotated:
+
+| variant | q6 median | ratio | faster in |
+| --- | --- | --- | --- |
+| base | 4427 | 1.0000 | — |
+| **loops to 32 (shipped)** | **4218** | **0.9528** | **7/7** |
+| loops 32 if the header has >= 6 insts, else 16 | 4252 | 0.9605 | 6/7 |
+| loops 32 if >= 28 insts, else 16 | 4343 | 0.9810 | 5/7 |
+| loops 32 if >= 12 insts, else 16 | 4957 | **1.1197** | 0/7 |
+| fold only (loops 16) | 4549–4670 | 0.998–1.036 | — |
+
+Two things to take from that table. Aligning *every* loop header to 32 beats
+every size-conditional policy, and the size-conditional policies are not
+monotonic — threshold 12 costs 12% while threshold 6 and 28 cost 4% and 2%.
+Layout sensitivity of that magnitude means a conditional rule is a lottery
+ticket, not a tuning knob; the shipped rule is the unconditional one.
+
+### Cost: `bench/rust_compare`
+
+`run_c.py` passes 11/11 against `expected.txt` with exit code 0. Its geomean
+cannot be compared across invocations — the reference C binaries are recompiled
+and drift, which is why the same shipped binary read `1.066` in one invocation
+and `1.076` in the next, and the base compiler read `1.084` and `1.061`. The
+number to trust is LIR ms per workload, measured interleaved in one process:
+
+| workload | fold only | loops 32 | fold + loops 32 (shipped) |
+| --- | --- | --- | --- |
+| 01_matrix_mul | 1.0094 | 1.0141 | 1.0267 |
+| 02_nbody | 0.9989 | 1.0149 | 1.0210 |
+| 03_sieve | 1.0133 | 0.9943 | 1.0287 |
+| 04_mandelbrot | 1.0093 | 0.9934 | 0.9806 |
+| 05_collatz | 1.0177 | 1.0315 | 1.0291 |
+| 06_fib_mod | 1.0009 | 0.9967 | 0.9894 |
+| 07_prime_count | 1.0059 | 1.0142 | 1.0055 |
+| 08_bitmix | 1.0025 | 1.0066 | 0.9972 |
+| 09_tak | 0.9947 | 1.0105 | 1.0060 |
+| 10_isqrt | 1.0022 | 1.0018 | 1.0063 |
+| 11_kmeans | 0.9966 | 1.0728 | 1.0792 |
+| **geomean** | **1.0046** | **1.0141** | **1.0151** |
+
+So the shipped configuration costs about 1.5% on these eleven integer/FP
+puzzles, most of it in `11_kmeans`, and buys 3–6.5% on the training step. A
+second interleaved batch of the same comparison put the shipped build at
+`1.0065` geomean with `kmeans` at `1.0269`, so the `kmeans` figure is itself
+unstable by ~5% and the honest summary is "roughly 1% worse on
+`bench/rust_compare`, clearly better on training". Outputs were byte-identical
+for all eleven workloads in every variant, so this was a speed-only decision.
+The size-conditional policies were also measured here (`1.0075` at threshold 6,
+`0.9995` at threshold 12, `0.9954` at threshold 28): threshold 28 is the only
+configuration that beats base on both suites, at `0.9810` on q6 versus the
+shipped `0.9528`. It was not chosen because the task was to make the training
+step faster, and because a rule that depends on a block's instruction count
+moving across a threshold is exactly the kind of cliff that produced the 1.1197
+row above.
+
+### Methodology notes, all learned the hard way here
+
+* `tools/disasm.py` decodes by linear sweep and drifts by a few bytes, which
+  accumulates. An early reading of it claimed 34 of 35 FP loops in the training
+  binary were misaligned. Matching 686 block addresses logged from the codegen
+  itself against the binary found no such thing, and a raw `hexdump` of the
+  bytes at the logged offsets showed correctly aligned loop heads sitting on
+  instruction boundaries. **Verify alignment claims against raw bytes and the
+  ELF program headers, never against a linear-sweep disassembly.** Runtime
+  address here is `0x401000 + code_len` (`code_vaddr=0x400000`,
+  `code_file_offset=0x1000`), so `address % 16 == code_len % 16`.
+* Pad before logging or after, but know which: a debug print placed before the
+  padding call reports an unaligned `code_len` and looks like a bug.
+* Isolated microbenches disagree with the module they came from, in both
+  directions, with identical code. Measure the workload the change is for.
+* Discard warm-up rounds and rotate the order of paired runs.
+* A binary being the same size does not mean a compiler flag had no effect, and
+  a flag having no effect is worth knowing: compare `md5sum` of the outputs.
+* Instruction count reductions do not imply end-to-end speedups. The fold that
+  caused all of this removed 14 blocks from the hot function and made it slower
+  until the layout was fixed.
+
+### Reproduction
+
+```
+# 1. the deciding metric, paired, warm-up discarded, order alternated
+./zig-out/bin/lir build -O2 ai/noema_v3_train_cli.lir --backend=native -o /tmp/t_new
+/tmp/t_new /tmp/ck.npg3 20 8 | grep -E 'q6_compute_cost_ms|test_bpb_final|ece_final'
+#    repeat >= 7 rounds alternating with a binary built by the pre-change compiler
+
+# 2. the kernel-level diagnostic (no ratio on its own; see above)
+./zig-out/bin/lir run ai/noema_v3/perf/loop_alignment.lir --backend=native
+
+# 3. the gates
+zig build test
+python3 ai/run_tests.py            # 222/222
+python3 bench/rust_compare/run_c.py --rounds 1   # 11/11, exit 0
+```

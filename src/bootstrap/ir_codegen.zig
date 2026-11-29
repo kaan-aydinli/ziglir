@@ -4,6 +4,21 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
+
+/// Hot-loop alignment modulus, in bytes.
+///
+/// Loop headers are padded so their first instruction starts on a
+/// ALIGN_LOOP_MOD boundary. The front end fetches/decodes 16-byte windows and
+/// groups instructions into 32-byte regions, so a loop header that straddles a
+/// region boundary re-decodes on every iteration; the penalty is paid once per
+/// iteration and is invisible in instruction counts.
+///
+/// Measured on the NOEMA v3 trainer (ai/noema_v3/perf/loop_alignment.md):
+/// q6_compute_cost_ms 4467 -> 4177 (-6.5%), faster in 8/9 paired rounds, with
+/// bit-identical training output. 16 was measurably worse than 32 here, 64 was
+/// worse than both, and aligning function entries as well regressed q6 by 9.7%.
+const ALIGN_LOOP_MOD: u32 = 32;
+
 const builtin = @import("builtin");
 
 /// Sampled once per compile, from the machine the compiler is running on.
@@ -3883,10 +3898,9 @@ pub const IRCodegen = struct {
             self.cur_rcx_const = null;
             self.cur_r11_const = null;
             if (is_loop_header[bi]) {
-                const rem = self.code_len & 15;
+                const rem = self.code_len % ALIGN_LOOP_MOD;
                 if (rem != 0) {
-                    const pad = 16 - rem;
-                    self.emitNopPadding(pad);
+                    self.emitNopPadding(ALIGN_LOOP_MOD - rem);
                 }
             }
             self.cur_next_emit_bi = if (ord_i + 1 < ir_fn.block_count and !(can_shrink and !self.cur_shrink_shared and ord_i == 1))
