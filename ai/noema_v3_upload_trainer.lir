@@ -19,6 +19,12 @@ import "src/noema_v3/noema_v3_stream_ingest.lir"
 // balances memory against shard count for the server's 64 MiB upload path while
 // streaming arbitrarily large direct-invocation corpora into out_soa/shard_N.
 const NV3_UT_STREAM_CHUNK: i64 = 1048576
+// Wall-clock ceiling for the deep pass over packed shards, in milliseconds. Sized
+// against apps/noema-chat/server.mjs, whose TRAIN_TIMEOUT_MS defaults to 600000:
+// 420 s of training plus ingest and the graph/NPG stages has to fit in 600 s, and
+// the measured per-row cost rises with the corpus resident in RAM (0.78 ms/row at
+// 19 KiB, 2.10 ms/row at 8 MiB), so the row budget is calibrated separately.
+const NV3_UT_DEEP_DEADLINE_MS: i64 = 420000
 
 fn nv3_ut_write_progress(path: string, cur: i64, tot: i64, bytes_done: i64) {
     if @string_len(path) == 0 or @string_eq(path, "-") { return }
@@ -97,6 +103,25 @@ fn nv3_ut_next_line(buf: *u8, pos_box: *i64, total: i64) -> string {
     if end > start and (((@read_u8(@ptr_add(buf, end - 1)) as i64) & 255) == 13) { end = end - 1 }
     pos_box[0] = if p < total { p + 1 } else { total }
     return nv3_syn_slice_str(buf, start, end - start)
+}
+
+// Fail-soft decimal parse for the OPTIONAL protocol lines: an absent, empty or
+// non-numeric line yields `fallback`, so a caller that still sends six lines gets
+// exactly the behaviour it had before those lines existed. Unlike a positive-only
+// parser this accepts 0, because 0 is a meaningful request ("no budget", "no
+// slicing override") rather than a typo.
+fn nv3_ut_parse_nonneg_or(s: string, fallback: i64) -> i64 {
+    let n = @string_len(s)
+    if n <= 0 { return fallback }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = @string_char_at(s, i)
+        if c < 48 or c > 57 { return fallback }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
 }
 
 // ---- Pure-LIR SHA-256 (FIPS 180-4) ------------------------------------------------------------
@@ -237,7 +262,16 @@ fn main() -> i64 {
     let out_nv3g = nv3_ut_next_line(in_cfg, pbox, cn)
     let prog_path = nv3_ut_next_line(in_cfg, pbox, cn)
     let out_soa = nv3_ut_next_line(in_cfg, pbox, cn)
+    // Optional line 7: deep-pass corpus budget in bytes; 0 or absent keeps the
+    // corpus-derived default. Optional line 8: rows per logits slice; 0 or absent
+    // keeps 32 rows (a 64 KiB readout). See the deep pass in main() for why both
+    // exist: the budget decides how much of the corpus is really trained, and the
+    // slice size decides whether a 1 MiB shard fits in RAM at all.
+    let deep_budget_txt = nv3_ut_next_line(in_cfg, pbox, cn)
+    let chunk_rows_txt = nv3_ut_next_line(in_cfg, pbox, cn)
     @free(pbox as *u8)
+    let req_deep_budget = nv3_ut_parse_nonneg_or(deep_budget_txt, 0)
+    let req_chunk_rows = nv3_ut_parse_nonneg_or(chunk_rows_txt, 0)
 
     if @string_len(in_txt) == 0 or @string_len(out_nv3g) == 0 {
         @free(in_cfg)
@@ -314,6 +348,10 @@ fn main() -> i64 {
     // arena, token, topic and hash tables grow on demand (noema_v3_nv3g.lir), and
     // main_buf is the whole corpus rather than a capped prefix of it.
     var soa_docs: i64 = 0
+    // Kept for the deep pass below: the shard directories are the only copy of the
+    // corpus that is bounded to read back, so training on volume means training on
+    // them, not on the in-RAM sample.
+    var shard_count: i64 = 0
     if @string_len(out_soa) > 0 and @string_eq(out_soa, "-") == false {
         let _mk = @mkdir(out_soa, 493)
         let shards_box = @malloc(8) as *i64
@@ -328,6 +366,7 @@ fn main() -> i64 {
             return 1
         }
         soa_docs = streamed
+        shard_count = shards_box[0]
         // Per-shard manifest_guard-compatible shard_meta.json (sha256 + byte_length).
         var si: i64 = 0
         while si < shards_box[0] {
@@ -341,6 +380,28 @@ fn main() -> i64 {
     nv3_ut_write_progress(prog_path, 92, total_stages, main_len)
 
     var npg_steps: i64 = 0
+    // Deep-pass and window-pass telemetry, declared here because LIR variables are
+    // block-scoped and the transcript that reports them is written after the block.
+    // Section 6.5 item 5: clipping was real but invisible - these counters are what
+    // makes "did the optimizer actually take these steps, and were they shortened?"
+    // answerable from the transcript instead of from the source.
+    var deep_budget: i64 = 0
+    var deep_chunk: i64 = 0
+    var deep_shards: i64 = 0
+    var deep_bytes: i64 = 0
+    var deep_slices: i64 = 0
+    var deep_steps: i64 = 0
+    var deep_clipped: i64 = 0
+    var deep_nonfinite: i64 = 0
+    var deep_bad: i64 = 0
+    var deep_untrained: i64 = 0
+    var deep_deadline_stop: i64 = 0
+    var deep_bpb_first: i64 = 0
+    var deep_bpb_last: i64 = 0
+    var deep_norm_sq: f64 = 0.0
+    var deep_clip_scale: f64 = 1.0
+    var win_len_used: i64 = 0
+    var win_steps_used: i64 = 0
     if @string_len(out_npg) > 0 and @string_eq(out_npg, "-") == false {
         let tr = nv3_trainer_create(Nv3TrainerCfg {
             d_model: NV3_P6_D_MODEL, d_k: NV3_P6_D_K, d_h: NV3_P6_D_H, conv_k: NV3_P6_CONV_K,
@@ -348,7 +409,118 @@ fn main() -> i64 {
         })
         let _warm = nv3_trainer_load_npg(tr, "ai/noema_v3/checkpoints/noema_v3_promoted.npg3")
 
-        let win_len: i64 = 48
+        // ---- Deep pass over the packed SoA shards -------------------------------
+        // Before this, the shards written above were never read back: the only
+        // training was the 768-byte window sample below, so a 600 MB upload produced
+        // 576 shards and trained on 0.001% of the corpus (SCALABILITY_REPORT.md
+        // section 6.5 items 2 and 4). This pass trains on the shards themselves via
+        // nv3_trainer_run_soa_chunked, whose readout is sliced, so the ~2.1 GB single
+        // logits block that OOM-killed a 1 MiB shard is gone.
+        //
+        // The budget is corpus-proportional and bounded: corpus / 16 rows, clamped to
+        // [2 KiB, 192 KiB]. The ceiling is a TIME budget sized against the server's
+        // 600 s default TRAIN_TIMEOUT_MS, and it is calibrated to the WORST per-row
+        // cost measured, not the best: 0.78 ms/row on a 19 KiB corpus, but 2.10
+        // ms/row on an 8 MiB corpus whose 717 MB graph stays resident while training.
+        // 192 KiB rows therefore costs ~400 s in the slow case and ~150 s in the fast
+        // one, which leaves ingest inside the timeout. An earlier 512 KiB ceiling
+        // measured 1104 s end to end on 8 MiB - a production job would have been
+        // killed by its own timeout while reporting nothing, which is exactly the
+        // silent-failure class this pass exists to remove.
+        // A full deep pass over 600 MB measured ~147 hours, so the ceiling is not a
+        // claim about the data; stdin line 7 raises or removes it, and an explicit
+        // override also disables the wall-clock guard below. Whatever the budget
+        // leaves untrained is reported in deep_rows_untrained, never implied trained.
+        // The floor is small on purpose: a 19 KiB note should not pay for 16 KiB of
+        // training it does not have.
+        deep_budget = main_len / 16
+        if deep_budget < 2048 { deep_budget = 2048 }
+        if deep_budget > 196608 { deep_budget = 196608 }
+        if req_deep_budget > 0 { deep_budget = req_deep_budget }
+        // Per-shard wall-clock guard. It cannot interrupt a slice already running, so
+        // it only refuses to START another shard once the deadline has passed; with the
+        // default ceiling the budget is spent inside the first shard anyway. It exists
+        // for the operator who raises the budget by hand and then walks away.
+        var deep_deadline_ns: i64 = NV3_UT_DEEP_DEADLINE_MS * 1000000
+        if req_deep_budget > 0 { deep_deadline_ns = 0 }
+        // 32 rows per slice = a 65536-byte readout, the top of the 32-64 KiB range.
+        // Slice size barely moves wall time at a fixed row budget (measured 4.6-5.5 s
+        // for 16384 rows at 32/256/2048 rows per slice) but it decides how many
+        // optimizer steps the budget buys, and steps are what move bpb: on one shard
+        // 512 steps reached 3.117 where 8 steps reached 7.596. Small slices also keep
+        // peak RSS flat (22.6 MB vs 118.4 MB for the same shard unsliced).
+        deep_chunk = 32
+        if req_chunk_rows > 0 { deep_chunk = req_chunk_rows }
+
+        if shard_count > 0 {
+            let deep_stats = @malloc(16 * 8) as *i64
+            let deep_tele = @malloc(4 * 8) as *f64
+            let deep_t0 = @time_ns()
+            var di: i64 = 0
+            while di < shard_count {
+                var rows_left: i64 = 0
+                if deep_budget > deep_bytes { rows_left = deep_budget - deep_bytes }
+                if deep_deadline_ns > 0 {
+                    // @time_ns() is u64, so the elapsed span is cast before it meets
+                    // the i64 deadline (LIR-E3004 rejects the mixed comparison).
+                    let elapsed_ns = (@time_ns() - deep_t0) as i64
+                    if elapsed_ns > deep_deadline_ns {
+                        rows_left = 0
+                        deep_deadline_stop = 1
+                    }
+                }
+                if rows_left > 0 {
+                    let sdir = out_soa + "/shard_" + @int_to_string(di)
+                    let dctl = Nv3ChunkCtl {
+                        chunk_rows: deep_chunk, step_per_chunk: 1,
+                        max_rows: rows_left, stats: deep_stats, tele: deep_tele
+                    }
+                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, 0.015, 2.0, dctl)
+                    if dm.ok == 1 {
+                        deep_shards = deep_shards + 1
+                        deep_bytes = deep_bytes + deep_stats[2]
+                        deep_slices = deep_slices + deep_stats[0]
+                        deep_steps = deep_steps + deep_stats[6]
+                        deep_clipped = deep_clipped + deep_stats[4]
+                        deep_nonfinite = deep_nonfinite + deep_stats[5]
+                        deep_bad = deep_bad + deep_stats[3]
+                        deep_untrained = deep_untrained + deep_stats[12]
+                        if deep_bpb_first == 0 { deep_bpb_first = deep_stats[7] }
+                        deep_bpb_last = deep_stats[8]
+                        deep_norm_sq = deep_tele[0]
+                        deep_clip_scale = deep_tele[1]
+                    } else {
+                        // Fail loud: a shard that could not be trained is counted, not
+                        // folded into a successful-looking transcript.
+                        deep_bad = deep_bad + 1
+                    }
+                }
+                di = di + 1
+            }
+            @free(deep_stats as *u8)
+            @free(deep_tele as *u8)
+        }
+        npg_steps = npg_steps + deep_steps
+        nv3_ut_write_progress(prog_path, 50, total_stages, main_len)
+
+        // Section 6.5 item 2: win_len and target_steps were hard-wired to 48 and 16,
+        // so exactly 768 bytes of ANY corpus reached this loop - 0.001% of 600 MB, and
+        // the same 768 bytes for a 4 KiB note. Both now follow the corpus, with a floor
+        // that keeps tiny corpora working and a ceiling that keeps an upload an upload.
+        // The shard deep pass above is what scales with real volume; this loop stays a
+        // cheap in-RAM sample of the graph text.
+        var win_len: i64 = 48
+        var target_steps: i64 = 16
+        if main_len >= 262144 {
+            win_len = 256
+            target_steps = 64
+        }
+        if main_len >= 16777216 {
+            win_len = 512
+            target_steps = 128
+        }
+        win_len_used = win_len
+        win_steps_used = target_steps
         let in_b = @malloc(win_len * 8) as *i64
         let tgt_b = @malloc(win_len * 8) as *i64
         let prov_w = @malloc(win_len * 8) as *i64
@@ -356,7 +528,6 @@ fn main() -> i64 {
         let lw_w = @malloc(win_len * 8) as *f64
         let logits_w = @malloc(win_len * NV3_VOCAB_UTF8 * 8) as *f64
 
-        let target_steps: i64 = 16
         var st: i64 = 0
         while st < target_steps {
             var w_off: i64 = 0
@@ -455,6 +626,36 @@ fn main() -> i64 {
     print("corpus_bytes=") printInt(main_len)
     print("ingest_flags=") printInt(gh[26])
     print("ingest_loss=") printInt(gh[27])
+    // Deep-pass transcript: how much of THIS corpus actually reached the optimizer,
+    // how the readout was sliced to fit in RAM, what the budget deliberately left
+    // untrained, and what gradient clipping did to the steps. deep_bpb_first is the
+    // first slice scored at the incoming weights, deep_bpb_last the last slice scored
+    // after every earlier slice's update, so a falling pair is the run showing that it
+    // learned rather than asserting it. window_* is the cheap in-RAM sample loop.
+    print("deep_shards=") printInt(deep_shards)
+    print("deep_bytes=") printInt(deep_bytes)
+    print("deep_budget=") printInt(deep_budget)
+    print("deep_chunk_rows=") printInt(deep_chunk)
+    print("deep_logits_bytes=") printInt(deep_chunk * NV3_VOCAB_UTF8 * 8)
+    print("deep_slices=") printInt(deep_slices)
+    print("deep_optimizer_steps=") printInt(deep_steps)
+    print("deep_clipped_steps=") printInt(deep_clipped)
+    print("deep_skipped_nonfinite_steps=") printInt(deep_nonfinite)
+    print("deep_bad_shards=") printInt(deep_bad)
+    print("deep_rows_untrained=") printInt(deep_untrained)
+    // 0 means the guard was off, which only happens when stdin line 7 set the budget
+    // explicitly: an operator who asks for a bigger pass gets it, unguarded.
+    var deep_deadline_reported: i64 = NV3_UT_DEEP_DEADLINE_MS
+    if req_deep_budget > 0 { deep_deadline_reported = 0 }
+    print("deep_deadline_ms=") printInt(deep_deadline_reported)
+    print("deep_deadline_stop=") printInt(deep_deadline_stop)
+    print("deep_bpb_first=") printFloat((deep_bpb_first as f64) / 1000000.0) println("")
+    print("deep_bpb_last=") printFloat((deep_bpb_last as f64) / 1000000.0) println("")
+    print("deep_grad_norm_sq=") printFloat(deep_norm_sq) println("")
+    print("deep_clip_scale=") printFloat(deep_clip_scale) println("")
+    print("window_len=") printInt(win_len_used)
+    print("window_steps=") printInt(win_steps_used)
+    print("window_bytes=") printInt(win_len_used * win_steps_used)
 
     nv3_syn_graph_free(gh)
     @free(main_buf) @free(len_box as *u8) @free(in_cfg)

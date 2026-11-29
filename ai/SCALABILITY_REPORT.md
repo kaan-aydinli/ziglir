@@ -451,3 +451,197 @@ printf '%s\n' /tmp/parts/corpus.tr.part00.txt - /tmp/p0.npg3 /tmp/p0.nv3g - /tmp
 ./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 --backend=native -o /tmp/sds
 /tmp/sds /tmp/soa0/shard_0 1     # SOA_BYTE_STEPS * 2048 = istenen logits baytı
 ```
+
+## 7. İki üretim düzeltmesi: corpus'a bağlı adım bütçesi + dilimli logits (2026-11-29)
+
+Bölüm 6.5 iki sert duvar saymıştı: (#2) derin eğitim corpus boyutundan bağımsız
+`target_steps=16 × win_len=48` = **768 bayt** ile sınırlıydı ve (#4) `nv3_trainer_run_soa`
+logits'i tek blokta `t_len × 256 × 8` bayt olarak ayırdığı için 1 MiB shard ~2,1 GB
+isteyip sessizce OOM-kill oluyordu. İkisi de üretim kodunda düzeltildi ve ölçüldü.
+Bu bölüm yalnız gerçek ölçüm içeriyor; tahmin olan her yer "doğrulanmadı" diye işaretli.
+
+### 7.1 Kod düzeyinde ne değişti
+
+| Dosya | Değişiklik | Geriye uyum |
+|---|---|---|
+| `ai/src/noema_v3/noema_v3_ek_hnb.lir` | `nv3_ek_hnb_fwd_bwd_acc(m, batch, do_backward, zero_grads)` eklendi; gradyan sıfırlama `zero_grads`'e bağlandı | `nv3_ek_hnb_fwd_bwd` artık `zero_grads=1` ile çağıran ince bir sarmalayıcı → eski davranış bit-özdeş |
+| `ai/src/noema_v3/noema_v3_trainer.lir` | `nv3_trainer_apply_grads_tele(..., tele: *f64)` — kırpma telemetrisi (4 × f64) | `nv3_trainer_apply_grads` sarmalayıcı, `tele = 0 as *f64`; dönüş değeri semantiği değişmedi (`scale_mt.lir:483` hâlâ `!= 1` kontrol ediyor) |
+| `ai/src/noema_v3/noema_v3_trainer.lir` | `nv3_trainer_run_soa_chunked(...)` + `Nv3ChunkCtl { chunk_rows, step_per_chunk, max_rows, stats, tele }` | `nv3_trainer_run_soa` olduğu gibi duruyor; `soa_deep_step` legacy modu aynı sayıları basıyor |
+| `ai/noema_v3_upload_trainer.lir` | Paketlenen shard'ları **geri okuyan** derin pass; `win_len`/`target_steps` corpus'a bağlı; stdin 7./8. opsiyonel satır; 420 s duvar-saati muhafızı; 18 yeni transkript anahtarı | 6 satır gönderen mevcut çağıran (`server.mjs:739`) değişmeden çalışıyor; `nv3_ut_next_line` giriş tükenince `""` döndüğü için eksik satır = varsayılan |
+| `ai/noema_v3/perf/soa_deep_step.lir` | `[chunk_rows] [step_per_chunk] [max_rows]` argümanları + dilim/kırpma telemetrisi | Argümansız çağrı legacy yolu koşuyor |
+
+İki tasarım notu dürüstlük açısından önemli:
+
+- **Dilimleme bağlamı kısaltır.** Her dilim kendi nedensel bağlamına sahip (ilk satırında
+  reset zorunlu), yani model shard'ın tamamı yerine en çok `chunk_rows` bayt geçmiş görür.
+  Bu, sınırsız bağlam yerine sınırlı bellek seçen bilinçli bir ödünleşim.
+- **Adım modu bpb telemetrisini belirler.** `step_per_chunk=1` her dilimde bir optimizasyon
+  adımı atar (shard içinde öğrenme görünür); `step_per_chunk=0` dilimleri `m.grads` içinde
+  biriktirip tek adım atar (`run_soa`'nın "shard başına bir derin adım" şekli korunur).
+  Birikim, çekirdekteki `dwp[idx] = dwp[idx] + …` yazımı sayesinde matematiksel olarak
+  gerçek bir mini-batch'tir (`noema_v3_kernels.lir:181`).
+
+### 7.2 Eşdeğerlik kapısı: regresyon yok
+
+| Koşu | Sonuç |
+|---|---|
+| Legacy, locked `train_soa` (645 satır) | `SOA_BPB=7.987905` — değişiklik öncesi referansla **bit-özdeş** |
+| `chunk_rows=4096 ≥ t_len` → tek dilim | `SOA_BPB=7.987905`, `SOA_SLICES=1`, `SOA_ROWS_UNTRAINED=0` — **bit-özdeş** |
+| `chunk_rows=32, step_per_chunk=0` (21 dilim, birikimli) | merged `SOA_BPB=7.98785` vs `7.987905`; fark 5,5e-5 ve tamamı 21 dilim sınırında kısalan bağlamdan |
+| Üretim corpus'u (19.620 B), HEAD binary vs yeni binary | Mevcut **tüm** anahtarlar birebir aynı (`ok, topics, atoms, bigrams, trigrams, forbidden_*, soa_docs, corpus_bytes, ingest_loss, anti_verbatim_audit_ok, probe_emitted_bytes`); yalnız `npg_steps` 16→80 ve yeni `deep_*`/`window_*` anahtarları eklendi |
+| `noema_v3_train_cli` `/tmp/gate.npg3 20 8` (36 optimizasyon adımı, hepsi artık `_tele` sarmalayıcısından geçiyor) | `train_bpb_init=7.987905 train_bpb_final=5.959565`, `dev 7.983638 → 6.11168`, `test 7.983105 → **6.083383**`, `q5_heldout_bpb=6.083383`, `all_splits_bpb_improved=1`, `q_gate_pass=1`, `trained_steps=36` — §10.3'teki kayıtlı referansla **bit-özdeş** |
+| `trainer.lir`/`ek_hnb.lir`'i içe aktaran 6 downstream binary | `train_cli`, `promote_cli`, `infer_cli`, `phase9_bench_cli`, `chat_backend`, `scale_mt` — hepsi `-O2 --backend=native` ile temiz derlendi |
+| Kapılar | `zig build test` exit=0 · `ai/run_tests.py` **222/222** |
+
+Kırpma telemetrisi ilk adımda bile boş dönmedi: locked shard'da
+`SOA_GRAD_NORM_SQ=355002.82`, `SOA_CLIP_SCALE=0.003357` → **ilk adım ~298× kırpılmış**.
+Bu, 6.5 #5'in sayısal kanıtı: kırpma hep vardı, sadece görünmüyordu.
+
+### 7.3 Duvar kalktı mı: gerçek 1 MiB shard üzerinde önce/sonra
+
+Denek, 8 MB kanıt koşusunun kendi ürettiği `shard_0` (`stream.bin = 1.026.688 B`),
+yani üretim hattından çıkan gerçek bir shard.
+
+| Yol | Çıkış | Süre | Tepe RSS | Logits | Eğitilen satır | bpb ilk → son |
+|---|---|---|---|---|---|---|
+| Legacy (dilimsiz, `nv3_trainer_run_soa`) | **`EXIT=-9` OOM-kill** | 54,5 s | **3773,3 MB** | 2005 MiB istendi | 0 | — |
+| Dilimli (`chunk_rows=32`, bütçe yok) | **`EXIT=0 OK`** | 811,9 s | 1346,8 MB | **65536 B** | **1.026.687 (tamamı, `ROWS_UNTRAINED=0`)** | **7,989165 → 2,329877** |
+
+32084 dilim, 32084 optimizasyon adımı, `SOA_BAD_SLICES=0`, `SOA_SKIPPED_NONFINITE_STEPS=0`,
+`SOA_CLIPPED_STEPS=32084` (hepsi kırpıldı), merged bpb 3,303695.
+**1 MiB shard artık eğitilebilir**; 6.5 #4'teki duvar kalktı.
+
+**Dürüst düzeltme:** 6.5 #4 bu duvarı yalnız logits'e bağlamıştı. Ölçüm iki bileşen
+gösteriyor: 2005 MiB logits **+** satır başına ~1,08 KB çağrı-başı bellek tutulması
+(1 MiB shard için ~1,1 GB) ≈ 3,1 GB → ölçülen 3773,3 MB tepe. Yani duvarın yarısı
+logits değildi ve dilimleme ikisini birden küçülttüğü için işe yaradı (bkz. 7.4).
+
+### 7.4 Yeni bulgu: çağrı başına ~1,08 KB/satır kalıcı bellek (mevcut yolda, düzeltilmedi)
+
+Dilimli koşunun tepesi 64 KiB'lık dilime rağmen 1346,8 MB oldu. Sebep dilimleme değil:
+tutulma `nv3_ek_hnb_fwd_bwd` **çağrı sayısı** ile lineer büyüyor ve legacy yolda da var.
+
+| Ölçüm | Dilim/çağrı sayısı | Tepe RSS | Çağrı başına |
+|---|---|---|---|
+| Legacy, locked shard, `steps=1` | 1 | 4,8 MB | — |
+| Legacy, locked shard, `steps=50` | 50 | 38,2 MB | **696 KB** (645 satır → 1,08 KB/satır) |
+| Legacy, locked shard, `steps=64` | 64 | 47,7 MB | 683 KB |
+| Dilimli, 19 KB shard, `chunk=32` | 512 | 22,6 MB | 45,1 KB (32 satır → 1,41 KB/satır) |
+| 8 MB koşu, tavan 512 KiB satır | 16384 | 717,1 MB | 44,8 KB |
+| 8 MB koşu, tavan 192 KiB satır (gönderilen) | 6144 | 295,4 MB | 49,2 KB |
+| Dilimli, 1 MiB shard, `chunk=32` | 32084 | 1346,8 MB | 43,0 KB |
+
+Tutulma dilim boyutuyla da ölçekleniyor: aynı 16384 satırlık bütçede `chunk=256` →
+315 KB/dilim, `chunk=2048` → 3200 KB/dilim. Yani maliyet ≈ satır × ~1,08-1,56 KB,
+çağrı başına.
+
+**Kök neden bulunamadı (doğrulanmadı).** `nv3_ek_hnb_fwd_bwd_acc` gövdesi ad düzeyinde
+dengeli: 33 `@malloc`, 33 `@free`, malloc edilip free edilmemiş tek isim yok. İki aday
+kalıyor ve ikisi de bu oturumda test edilmedi: (a) callee'lerden birinde koşullu atlanan
+bir `@free`, (b) freestanding native slab allocator'ın (`__lir_malloc`/`__lir_free`,
+`region_dir`, `FREED_MMAP`, `free_ring_cursor`) serbest blokları yeniden kullanmaması.
+Sonuç ne olursa olsun pratik etki aynı: **uzun eğitim koşuları dilimlemeyle bile RSS'i
+sınırsız büyütür** — 32084 dilim 1,3 GB, 100 bin dilim ~4 GB olur ve bu makinede
+(3939 MB RAM, swap 0) OOM-kill'e gider. Bir sonraki düzeltme sırası bu.
+
+### 7.5 8 MB kanıt koşusu (istenen küçük kanıt)
+
+Corpus: `build_pretrain_corpus_at_scale.py --target-bytes 8388608 --seed 20261129
+--pool-file ai/noema_v3/pretrain_pool_snapshot.txt` → **8.389.289 B, doc=14217,
+tekrar eden doc=0, sha256 `8bb23e850a13dfa2…`**, havuz 2034 benzersiz cümle (47× tekrar).
+Koşu: üretim protokolü, yani **6 satırlık stdin ve hiçbir override yok**.
+
+| Ölçülen | Değer |
+|---|---|
+| Çıkış / süre / tepe RSS | `ok=1`, `EXIT=0`, **314,2 s**, 295,4 MB |
+| **Veri kaybı** | `soa_docs=14217` = üretilen doc; `corpus_bytes=8389289` = üretilen bayt; `ingest_loss=0`; 9 shard paketlendi |
+| **Öğrenme (bpb düşüşü)** | `deep_bpb_first=5,895405` → `deep_bpb_last=3,679731` |
+| **Kırpma telemetrisi** | `deep_clipped_steps=6144` / `deep_optimizer_steps=6144` (hepsi kırpıldı), `deep_skipped_nonfinite_steps=0`, son adım `grad_norm_sq=21714,28`, `clip_scale=0,013572` |
+| Dilimleme | `deep_chunk_rows=32`, `deep_logits_bytes=65536` (64 KiB), `deep_slices=6144`, `deep_bad_shards=0` |
+| Dürüst bütçe muhasebesi | `deep_bytes=196608` = corpus'un **%2,34'ü**; `deep_rows_untrained=830079`; `deep_deadline_stop=0` |
+| Pencere yolu | `window_bytes` 768 → **16384** (21×); `win_len=256`, `window_steps=64` |
+| Model yolu | `npg_steps=6208` (6144 derin + 64 pencere), eskiden 16 |
+
+Eski durumla karşılaştırma: aynı corpus'ta derin eğitime giren bayt **768 → 196.608 (256×)**,
+optimizasyon adımı **16 → 6208 (388×)**, ve bunların hepsi transkriptte doğrulanabilir.
+
+### 7.6 Ölçümün değiştirdiği karar: zaman-aşımı kalibrasyonu
+
+İlk kalibrasyon tavanı 512 KiB satırdı ve 8 MB koşusu **1104,3 s** sürdü (tepe 717,1 MB,
+`deep_bpb 5,895405 → 3,630165`, 16384 adım). Bu, `server.mjs`'in varsayılan
+`TRAIN_TIMEOUT_MS = 600000` değerini **aşıyor**: üretim işi kendi zaman aşımıyla
+ölürdü. Tavan bu yüzden ölçüme göre 192 KiB satıra indirildi ve 420 s'lik bir
+duvar-saati muhafızı eklendi (`NV3_UT_DEEP_DEADLINE_MS`); muhafız shard sınırında
+çalışır, koşan bir dilimi kesmez ve stdin 7. satırı ile bütçe elle verildiğinde
+devre dışı kalır (bilinçli override'ı engellememek için).
+
+Satır maliyeti sabit değil, bu da kalibrasyonun neden en kötü ölçüme dayandığını gösteriyor:
+
+| Bağlam | ms/satır |
+|---|---|
+| 19 KB corpus, warm-start, süreç içi | 0,78-0,81 |
+| 8 MB corpus, warm-start, süreç içi (717 MB grafik bellekte) | **2,10** |
+| 19 KB shard, taze init, standalone | 0,30 |
+| Aynı 1024 satır: taze init standalone / warm-start süreç içi | 292 ms / ~800 ms → **2,7×** |
+
+Warm-start ile taze init arasındaki 2,7× farkın mekanizması **izole edilmedi**
+(adaylar: değer aralığına duyarlı `nv3_exp`/`nv3_log` yakınsaması, denormal sayılar,
+süreç içi önbellek baskısı). Rapor uydurma sebep yazmıyor; sayıyı olduğu gibi veriyor.
+
+### 7.7 Dilim boyutu seçimi: ölçüm
+
+Aynı 16384 satırlık bütçe, 19.008 satırlık shard, taze init:
+
+| `chunk_rows` | Logits dilimi | Dilim | Süre | Tepe RSS | `bpb_first → bpb_last` |
+|---|---|---|---|---|---|
+| **32 (gönderilen)** | **64 KiB** | 512 | 4,9 s | 22,6 MB | 8,003991 → **3,117230** |
+| 256 | 512 KiB | 64 | 4,6 s | 20,2 MB | 7,981398 → 4,799599 |
+| 2048 | 4 MiB | 8 | 5,5 s | 29,0 MB | 7,987388 → 7,595906 |
+| 0 = legacy, bütçesiz (19008 satır) | 38,9 MB | 1 | 6,4 s | 118,4 MB | 7,988106 (tek adım) |
+
+İki sonuç: (1) sabit satır bütçesinde dilim boyutu duvar saatini neredeyse
+değiştirmiyor (4,6-5,5 s), yani küçük dilimlerin hız bedeli yok; (2) bpb'yi belirleyen
+şey **adım sayısı** — 512 adım 3,117'ye inerken 8 adım 7,596'da kalıyor. Küçük dilim
+aynı bütçeden daha çok adım çıkarıyor ve tepe RSS'i düz tutuyor. Bu yüzden varsayılan
+32 satır = 65536 B, yani onaylanan 32-64 KiB aralığının üst sınırı.
+
+### 7.8 Ne kaldı (dürüst kapanış)
+
+1. **600 MB'ın tamamı hâlâ eğitilmiyor.** Gönderilen tavan 192 KiB satır = 600 MB'ın
+   %0,03'ü. Tam derin pass ~147 saat (6.4) ve 7.4'teki çağrı-başı tutulma eklenince
+   tek süreçte bellek olarak da mümkün değil.
+2. **Çağrı başına ~1,08 KB/satır tutulmanın kök nedeni bulunmadı** (7.4). En yüksek
+   öncelikli kalan iş bu; dilimleme duvarı kaldırdı ama sızıntıyı kaldırmadı.
+3. `deep_shards=1`: bütçe ilk shard içinde tükendiği için 9 shard'ın 8'i hiç okunmadı.
+   Bütçe shard'lar arasında döndürülmüyor (round-robin değil).
+4. 6.5 #1 (`read_file_whole`, corpus tam RAM'e) ve 6.5 #3 (`nv3_soa_load` 1 MiB tavanı)
+   olduğu gibi duruyor: 8 MB koşusunun 295 MB tepesi hâlâ corpus'un belleğe
+   alınmasından geliyor.
+5. `promoted.npg3` warm-start'ının dönüş değeri hâlâ kullanılmıyor (`let _warm = …`);
+   yüklenemezse koşu sessizce taze init ile devam ediyor.
+
+### 7.9 Tekrar üretim
+
+```bash
+export PATH=/tmp/zigbin:$PATH          # ziglang 0.13.0
+./zig-out/bin/lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/sds
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir   --backend=native -o /tmp/ut
+
+# Kapı 1 — bit-özdeşlik (beklenen: SOA_BPB=7.987905, iki yolda da)
+/tmp/sds ai/noema_v3/corpus_locked/train_soa 1                # legacy
+/tmp/sds ai/noema_v3/corpus_locked/train_soa 1 4096 1         # tek dilim
+
+# Kapı 2 — 1 MiB shard'da duvar (legacy ölür, dilimli yaşar)
+python3 ai/noema_v3/build_pretrain_corpus_at_scale.py --target-bytes 8388608 --seed 20261129 \
+    --pool-file ai/noema_v3/pretrain_pool_snapshot.txt --out /tmp/corpus8mb.txt
+mkdir -p /tmp/p8/soa
+printf '%s\n' /tmp/corpus8mb.txt ai/noema_v3/prod_bridge_scaffold.tr.txt \
+    /tmp/p8/o.npg3 /tmp/p8/o.nv3g /tmp/p8/prog.bin /tmp/p8/soa | /tmp/ut
+/tmp/sds /tmp/p8/soa/shard_0 1                                # EXIT=-9, tepe ~3773 MB
+/tmp/sds /tmp/p8/soa/shard_0 1 32 1 0                         # EXIT=0, ~812 s, bpb 7,989 -> 2,330
+
+# Kapı 3 — çağrı başına tutulma (beklenen: 4,8 / 38,2 / 47,7 MB)
+/tmp/sds ai/noema_v3/corpus_locked/train_soa 1
+/tmp/sds ai/noema_v3/corpus_locked/train_soa 50
+/tmp/sds ai/noema_v3/corpus_locked/train_soa 64               # harness 64 adımda sınırlı
+```

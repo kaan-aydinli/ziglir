@@ -768,7 +768,18 @@ fn nv3_ek_hnb_hier_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, ctx_in: Nv3HierBw
     @free(dh0_seq as *u8) @free(dr0_seq as *u8) @free(dgam0 as *u8) @free(deta0 as *u8)
 }
 
+// Backward-compatible entry point: every historical caller gets zero_grads = 1,
+// i.e. exactly the behaviour this kernel has always had.
 fn nv3_ek_hnb_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i64) -> Nv3FoldStats {
+    return nv3_ek_hnb_fwd_bwd_acc(m, batch, do_backward, 1)
+}
+
+// `zero_grads` controls whether the parameter gradients are cleared before the
+// backward sweep. Chunked training (see nv3_trainer_run_soa_chunked) passes 0 for
+// every chunk after the first so the slices of one shard accumulate into a single
+// optimizer step instead of turning each chunk into its own step. With
+// zero_grads = 1 the result is bit-identical to the pre-chunking kernel.
+fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i64, zero_grads: i64) -> Nv3FoldStats {
     let t_len = batch.t_len
     let d = m.cfg.d_model
     if t_len <= 0 or batch.prompt_len < 0 or batch.prompt_len > t_len {
@@ -894,7 +905,13 @@ fn nv3_ek_hnb_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i64) 
         t = t + 1
     }
 
-    if do_backward != 0 { nv3_zero(m.grads, m.total_params) }
+    if do_backward != 0 {
+        // zero_grads = 0 keeps whatever the previous chunk of this shard left in
+        // m.grads, so the slices of one shard sum into one optimizer step.
+        if zero_grads != 0 {
+            nv3_zero(m.grads, m.total_params)
+        }
+    }
     let loss_nats = nv3_ek_hnb_top_fwd_bwd(m, batch, fuse_seq, dfuse_seq, do_backward)
     let bpb = nv3_bpb_from_nats(loss_nats, batch.loss_weights, t_len)
 

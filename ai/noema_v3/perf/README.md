@@ -287,7 +287,11 @@ layout changes on `q6_compute_cost_ms`, not on an isolated kernel.**
 
 ```
 ./zig-out/bin/lir build ai/noema_v3/perf/soa_deep_step.lir -O2 --backend=native -o /tmp/sds
-/tmp/sds <shard_dir> [steps]        # steps defaults to 1, capped at 64
+/tmp/sds <shard_dir> [steps] [chunk_rows] [step_per_chunk] [max_rows]
+#   steps           defaults to 1, capped at 64
+#   chunk_rows      0 (default) = legacy whole-shard path; >0 = sliced readout
+#   step_per_chunk  1 (default) = one optimizer step per slice; 0 = accumulate, one step
+#   max_rows        0 (default) = whole shard; >0 = training budget in corpus rows
 ```
 
 Times **one** real deep training step — `nv3_trainer_run_soa(dir, 1, 0.015, 2.0)`,
@@ -316,6 +320,38 @@ reaches ingest and the SoA store intact (`ingest_loss=0`, 1,015,129 documents in
 and out) but never reaches the deep model: `noema_v3_upload_trainer.lir` trains
 16 windows of 48 bytes regardless of corpus size, and `noema_v3_train_cli.lir`
 points at the 646-byte locked corpus.
+
+### Sliced mode: the 1 MiB wall is gone (`chunk_rows > 0`)
+
+Both limits above were fixed in production code — see `ai/SCALABILITY_REPORT.md`
+section 7. `chunk_rows > 0` routes the step through
+`nv3_trainer_run_soa_chunked`, which slices the readout to
+`chunk_rows * 2048` bytes instead of `t_len * 2048`, and reports what it did in
+`SOA_SLICES`, `SOA_STEPS_APPLIED`, `SOA_LOGITS_BYTES`, `SOA_CLIPPED_STEPS`,
+`SOA_SKIPPED_NONFINITE_STEPS`, `SOA_GRAD_NORM_SQ`, `SOA_CLIP_SCALE`,
+`SOA_BPB_FIRST` / `SOA_BPB_LAST`, `SOA_SHARD_ROWS` / `SOA_ROWS_UNTRAINED`.
+
+Equivalence gate — `chunk_rows >= t_len` is a single slice and must reproduce the
+legacy numbers exactly: `SOA_BPB=7.987905` on `corpus_locked/train_soa`, both ways.
+
+Same `shard_0` from the 8 MB proof run (`stream.bin = 1,026,688 B`):
+
+| mode | exit | wall | peak RSS | logits | rows trained | bpb first → last |
+| --- | --- | --- | --- | --- | --- | --- |
+| legacy, unsliced | **`-9` SIGKILL** | 54.5 s | **3773.3 MB** | 2005 MiB requested | 0 | — |
+| `chunk_rows=32` | **`0` OK** | 811.9 s | 1346.8 MB | **65536 B** | **1,026,687 (all)** | **7.989165 → 2.329877** |
+
+So a full 1 MiB shard is trainable now. Two honest caveats, both measured:
+
+- The peak is still 1346.8 MB despite a 64 KiB slice, because RSS grows ~43-49 KB
+  **per fwd+bwd call** (≈1.08 KB per corpus row) — and that retention is in the
+  pre-existing path, not in the slicing: legacy `steps=1/50/64` on the locked shard
+  peaks at 4.8 / 38.2 / 47.7 MB. Root cause not found; see section 7.4.
+- Slicing shortens the causal context to `chunk_rows` bytes per slice, so slice
+  size trades context for memory. At a fixed row budget it barely changes wall time
+  (4.6-5.5 s for 16384 rows at 32/256/2048 rows per slice) but it decides how many
+  optimizer steps the budget buys, and steps are what move bpb: 512 steps reached
+  3.117 where 8 steps reached 7.596.
 
 `bpb=7.987905` on the locked shard is the reference value used for bit-identity
 checks elsewhere in this repository; if this file ever prints something
