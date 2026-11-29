@@ -220,6 +220,12 @@ yani herkes tarafından yeniden üretilebilir.
 
 `@time_ns` ile `nv3_ek_hnb_fwd_bwd` içinden ölçüldü (bir eğitim adımı, 238 ms):
 
+> **Bayatlık notu (2026-11-29):** bu tablo §9.2 (yalnız-ileri level'lar), §10
+> (pointer hoist) ve §10.2 (softmax füzyonu) uygulanmadan **önce** ölçüldü: adımı
+> 238 ms gösteriyor, güncel adım 143,4 ms. Ayrıca buradaki *kernel* satırları izole
+> mikro-bench'tir, adımın içinde ölçülmedi. **Güncel profil ve tek cevap §10.3'te.**
+> Bu tablo, neyin ne kadar değiştiğini göstermek için burada duruyor.
+
 | bölüm | ms | pay |
 |---|---|---|
 | embed conv + causal surprise | 0,64 | %0,3 |
@@ -483,3 +489,78 @@ Böylece bölüm 9.1 profilindeki `softmax_ce_forward` 8,24 ms +
 eğitim adımı üzerindeki üçüncü ve son büyük "aynı işi iki kez yapma" kaynağı
 kapatıldı. Kalan büyük kalem §10.1'de ölçülüp reddedilen register-tahsisi
 ekseni ve head `linear_backward`'ın kendisi.
+
+### 10.3 Güncel profil: eğitimi en çok uzatan işlem (2026-11-29, yeniden ölçüldü)
+
+§9.1'in tablosu üç optimizasyondan (§9.2 yalnız-ileri level'lar, §10 pointer
+hoist, §10.2 softmax füzyonu) öncesini anlatıyordu ve bayatladı. Aynı yöntemle
+— `nv3_ek_hnb_fwd_bwd`, `hier_bwd`, `level_run` ve `top_fwd_bwd` içine geçici
+`@time_ns` biriktiricileri, sonra **tamamı geri alındı** (worktree `6742dc4`'e
+bayt-özdeş döndü, dosyada tek `@time_ns` kalmadı) — yeniden ölçüldü.
+
+Koşu: native, locked corpus, `pre=20 sp=8`, t_len=645, d_model=12, 8828
+parametre, **36 eğitim adımının medyanı**. Bir adımın toplamı **143,4 ms**
+(§9.1'de 238 ms idi). `q6_compute_cost_ms=4816` ile tutarlı.
+
+**İşlem düzeyinde sıralama (bir eğitim adımı içinde):**
+
+| işlem | adım başına ms | pay |
+|---|---|---|
+| **`nv3_haib_seq_two_level_fwd_bwd` ×3** (L0 21,30 · L1 20,01 · L2 18,85) | **60,16** | **%42,0** |
+| head `nv3_linear_backward` (645 × 256 yollu) | 13,86 | %9,7 |
+| `top` ileri süpürme (rmsnorm + swiglu + head `linear_forward`, 645 token) | 12,74 | %8,9 |
+| `nv3_proj_kvq_backward` ×3 (3,46 · 3,23 · 3,44) | 10,13 | %7,1 |
+| `nv3_swiglu_backward` (645 token) | 8,92 | %6,2 |
+| `nv3_softmax_ce_fwd_bwd` (füzyonlu) | 7,43 | %5,2 |
+| `nv3_proj_kvq_forward` ×6 (~1,17 her biri) | 7,02 | %4,9 |
+| `nv3_ek_hnb_embed_conv_bwd` | 4,56 | %3,2 |
+| `nv3_haib_seq_fwd_only` ×3 (1,18 her biri) | 3,56 | %2,5 |
+| router geri-yayılım döngüleri (r2 1,25 · r1 1,16 · r0 0,003) | 2,41 | %1,7 |
+| 6× `nv3_axpy` gradyan birikimi | 1,64 | %1,1 |
+| router/fuse doldurma döngüleri | ~1,24 | %0,9 |
+| `embed_conv_fwd` + `compute_causal_surprise` | 0,49 | %0,3 |
+| `nv3_rmsnorm_backward` | 0,25 | %0,2 |
+| kalan (tahsis/serbest bırakma, `nv3_copy`, işaretlenmemiş aralar) | ~9 | ~%6 |
+
+**Tek cevap:** eğitimi en çok uzatan işlem, level başına bir kez koşan
+**iki-seviye segment-checkpoint'li HAIB dizi geri yayılımı**
+(`nv3_haib_seq_two_level_fwd_bwd`). Üç çağrısı adımın **%42**'si; en yakın
+rakibi head `linear_backward` %9,7. Geri yayılım isteyen üç level koşusunun
+toplamı (two_level + proj_kvq_backward) **%49**. Aynı level'ların
+**yalnız-ileri** geçişi 1,18 ms — yani geri yayılım, ileri geçişin **~17 katı**;
+§9.2'de yapılan "gradyan istemeyen level'lar backward koşmasın" işi tam da bu
+uçurumun yarısını (6 koşudan 3'ünü) sildi.
+
+**Bölüm düzeyinde** (§9.1 ile karşılaştırmalı, aynı yöntem):
+
+| bölüm | şimdi ms | pay | §9.1 (eski) |
+|---|---|---|---|
+| `hier_bwd` (L1+L0 geri + router + embed_conv_bwd) | 63,16 | %44,0 | 92,39 (%39) |
+| `top` (fwd + softmax + head/swiglu bwd) | 44,42 | %31,0 | 94,58 (%40) |
+| level-2 geri yayılım koşusu | 26,46 | %18,4 | 38,75 (%16) |
+| 3 yalnız-ileri level + router/fuse döngüleri | 8,29 | %5,8 | 11,82 (%5) |
+| embed conv + causal surprise | 0,49 | %0,3 | 0,64 (%0,3) |
+| **toplam** | **143,45** | | **238** |
+
+`hier_bwd`'ın içi: L0 backward 27,87 · L1 backward 27,11 · `embed_conv_bwd`
+4,56 · router2 1,25 · router1 1,16 · router0 0,003 ms. `top`'un içi: head
+`linear_backward` 13,86 · ileri süpürme 12,74 · `swiglu_backward` 8,92 ·
+softmax füzyonu 7,43 · axpy birikimi 1,64 · `rmsnorm_backward` 0,25 ms.
+
+**Değerlendirme geçişi** (`do_backward=0`, n=8): toplam **12,09 ms** — `top` 8,38
+(%69; bunun 6,04'ü ileri süpürme, 2,89'u softmax), üç yalnız-ileri level 3,50,
+embed+surprise 0,21. Geri yayılım hiç koşmadığı için §9.2'den önceki 94,84 ms'nin
+~8 kat altında.
+
+**Yöntem uyarısı:** §9.1'in *kernel* satırları izole mikro-bench'ti (head
+`linear_backward` 29,27 ms, `softmax_ce` 8,24+10,12 ms); yukarıdaki sayılar
+**gerçek adımın içinde** ölçüldü. İki yöntem karşılaştırılabilir değil — izole
+koşuda önbellek durumu farklı. Bu yüzden "2,1× hızlandı" gibi oranlar değil,
+yalnız güncel adım-içi paylar esas alınmalı. Karar için doğru ölçü bu tablo.
+
+**Sıradaki kaldırıcılar bu tablodan okunuyor:** (1) `two_level_fwd_bwd` —
+checkpoint'lemenin kendisi §9.1'de ~%9 ölçülmüştü, ama 60 ms'lik gövdenin
+yeniden-hesaplama süpürmeleri ve HAIB read/write backward'ları ayrı ayrı
+ölçülmedi; (2) head `linear_backward` + ileri süpürme (26,6 ms, %18,6) — §10'un
+pointer-hoist işi burada 1,4× verdi, kalan maliyet §10.1'de ölçülüp reddedilen
+register-tahsisi ekseni; (3) `proj_kvq_backward` (10,1 ms) hiç el değmedi.
