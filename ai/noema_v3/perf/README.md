@@ -40,7 +40,7 @@ the parts that are meant to be stable. Timings are wall-clock and single-run
 variance on this host is roughly ±10%, so re-measure with at least three runs
 before drawing a conclusion from a small delta.
 
-## Why the file exists
+## Why `linear_bwd_shape.lir` exists
 
 The 2026-11 profile of the training step put `nv3_linear_backward` at 29.27 ms,
 the largest single kernel. The first hypothesis was "the scalar f64 loops need
@@ -69,7 +69,7 @@ refuses, and the generic spilling path runs instead. Binding the pointer once
 gives the fold a stable base and the loop shrinks from 496 to 418 instructions
 with heap compares down from 48 to 32.
 
-## Things measured and rejected
+## `linear_bwd_shape`: things measured and rejected
 
 * **Unroll factor.** With the same kernel, 2x unrolling is the fastest shape
   (`0.835x` of 4x) and 8x is the slowest (`1.287x`) — more unrolling means more
@@ -89,7 +89,7 @@ with heap compares down from 48 to 32.
   the whole function. All four variants produced bit-identical training output,
   so this was purely a speed decision.
 
-## Follow-up for the compiler
+## Follow-up for the compiler (address fold)
 
 The source-level hoist is a workaround. The durable fix is to teach the address
 fold that a base loaded from a struct field slot is still a stable base when the
@@ -201,3 +201,46 @@ fn acc(dy: *f64, g_in: G, n: i64) {
 
 `./zig-out/bin/lir ir <that file>` shows the duplicate `*(v56 + 8)` pair in the
 loop head; that is the shape any future attempt should start from.
+
+## `softmax_ce_fusion.lir`
+
+```
+./zig-out/bin/lir run ai/noema_v3/perf/softmax_ce_fusion.lir --backend=native
+```
+
+Compares `nv3_softmax_ce_forward` followed by `nv3_softmax_ce_backward` against
+the fused `nv3_softmax_ce_fwd_bwd` on the training shape (645 rows x 256 vocab,
+every third row weighted 0 so the skip path runs too):
+
+| key | meaning |
+| --- | --- |
+| `FUSE_MISMATCH` | 1 if the returned losses differ, plus one per differing `dlogits` cell. Must be `0`. |
+| `FUSE_CELLS_COMPARED` | `rows*vocab + 1` = 165121 |
+| `FUSE_LOSS` | the loss both paths agree on |
+| `FUSE_MS_SEPARATE` / `FUSE_MS_FUSED` | 7 alternating rounds of 30 calls |
+| `FUSE_RATIO` | separate ÷ fused, higher is better |
+| `FUSE_RESULT` | `OK` / `FAIL` (exit code 1 on FAIL) |
+
+### Recorded on this host
+
+| backend | `FUSE_RATIO` | `FUSE_MISMATCH` |
+| --- | --- | --- |
+| native | 1.857 / 1.878 / 1.879 (three runs) | 0 |
+| c | **0.909** | 0 |
+
+The native win is large and the C result is a genuine regression, and both are
+expected: the separate backward recomputes a whole max pass and a whole
+256-term `nv3_exp` pass per row before it can normalise, and the native backend
+does not remove that duplication, while `zig cc -O2` largely does. The fused
+kernel additionally pays a scratch allocation and a free, which is what is left
+once a C compiler has already folded the recomputation away. Training runs on
+`--backend=native`, and correctness is identical on all three backends
+(`FUSE_MISMATCH=0` on native and c; `ai/tests/noema_v3_01_finite_diff` and
+`ai/tests/noema_v3_04_ek_hnb_causality` pass on native, vm and c), so the fused
+path is what shipped - but anyone porting the perf story to the C backend
+should know the kernel-level gain does not carry over.
+
+End to end, over 12 paired rounds of the training CLI timed with its own
+`q6_compute_cost_ms` counter: median 5455.5 -> 5052.5 ms, `0.926x`. Individual
+6-round batches measured `0.927` and `0.963`, so quote the combined figure and
+treat anything under ~4% here as noise.

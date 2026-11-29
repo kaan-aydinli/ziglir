@@ -445,6 +445,61 @@ fn nv3_softmax_ce_backward(dloss: f64, logits: *f64, targets: *i64, loss_weights
     }
 }
 
+// Fused softmax cross-entropy: one sweep per row produces both the loss and
+// dlogits. Bit-identical to nv3_softmax_ce_forward followed by
+// nv3_softmax_ce_backward - same max pass, same nv3_exp values accumulated in
+// the same order into the same sum_exp, same lse, same normalisation - but the
+// exp pass runs once per row instead of twice and the backward's duplicate max
+// pass disappears. The exp values are parked in a vocab-sized scratch that is
+// reused across rows, so this costs O(vocab) memory instead of O(rows*vocab).
+// The backward used to write e into dlogits and read it back in the next loop;
+// that round trip was unobservable, so the scratch replaces it.
+fn nv3_softmax_ce_fwd_bwd(dloss: f64, logits: *f64, targets: *i64, loss_weights: *f64, dlogits: *f64, rows: i64, vocab: i64) -> f64 {
+    if rows <= 0 or vocab <= 0 { return 0.0 }
+    nv3_zero(dlogits, rows * vocab)
+    let ex = @malloc(vocab * 8) as *f64
+    var total_loss: f64 = 0.0
+    var r: i64 = 0
+    while r < rows {
+        let base = r * vocab
+        let wt = loss_weights[r]
+        let tgt = targets[r]
+        if wt != 0.0 and tgt >= 0 and tgt < vocab {
+            var maxv = logits[base]
+            var c: i64 = 1
+            while c < vocab {
+                let v = logits[base + c]
+                if v > maxv { maxv = v }
+                c = c + 1
+            }
+            var sum_exp: f64 = 0.0
+            c = 0
+            while c < vocab {
+                let e = nv3_exp(logits[base + c] - maxv)
+                ex[c] = e
+                sum_exp = sum_exp + e
+                c = c + 1
+            }
+            let lse = maxv + nv3_log(sum_exp)
+            total_loss = total_loss + wt * (lse - logits[base + tgt])
+            let inv_sum = 1.0 / sum_exp
+            let scale = dloss * wt
+            c = 0
+            while c < vocab {
+                var grad_c = ex[c] * inv_sum
+                if c == tgt {
+                    grad_c = grad_c - 1.0
+                }
+                dlogits[base + c] = scale * grad_c
+                c = c + 1
+            }
+        }
+        r = r + 1
+    }
+    @free(ex as *u8)
+    return total_loss
+}
+
 fn nv3_bpb_from_nats(total_nats: f64, loss_weights: *f64, rows: i64) -> f64 {
     var wsum: f64 = 0.0
     var r: i64 = 0

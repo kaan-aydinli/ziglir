@@ -576,13 +576,20 @@ fn nv3_ek_hnb_top_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch,
         t = t + 1
     }
 
-    let loss_nats = nv3_softmax_ce_forward(batch.logits_out, batch.tgt_bytes, batch.loss_weights, t_len, NV3_VOCAB_UTF8)
+    // The forward-only sweep is now just the do_bwd == 0 case: when gradients
+    // are wanted the fused kernel below returns the same loss from the same row
+    // sweep that fills dlogits, so the exp pass runs once per row instead of
+    // twice and the backward's duplicate max pass is gone.
+    var loss_nats: f64 = 0.0
+    if do_bwd == 0 {
+        loss_nats = nv3_softmax_ce_forward(batch.logits_out, batch.tgt_bytes, batch.loss_weights, t_len, NV3_VOCAB_UTF8)
+    }
 
     if do_bwd != 0 {
         let dlogits = @malloc(t_len * NV3_VOCAB_UTF8 * 8) as *f64
         let dtop_seq = @malloc(t_len * d * 8) as *f64
         let dnorm1_seq = @malloc(t_len * d * 8) as *f64
-        nv3_softmax_ce_backward(1.0, batch.logits_out, batch.tgt_bytes, batch.loss_weights, dlogits, t_len, NV3_VOCAB_UTF8)
+        loss_nats = nv3_softmax_ce_fwd_bwd(1.0, batch.logits_out, batch.tgt_bytes, batch.loss_weights, dlogits, t_len, NV3_VOCAB_UTF8)
 
         let s_dx = @malloc(d * 8) as *f64
         let s_dwg = @malloc(d * dh * 8) as *f64

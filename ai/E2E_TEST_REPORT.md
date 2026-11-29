@@ -427,3 +427,59 @@ değil q6 ile ölçülmeli. Ayrıntı + yeniden üretim tarifi:
 Kaynak düzeyindeki hoist yerinde kaldı; worktree bu denemeden **bayt-özdeş**
 geri döndü (`lir` md5 `3a45e2ff84d2`, `train_cli` md5 `2a1eceb8524c` = commit
 `368d0cc`'te doğrulanan binary).
+
+### 10.2 `softmax_ce` füzyonu: backward, forward'ın işini yeniden yapıyordu (2026-11-29)
+
+Bölüm 9.4'ün ikinci maddesi ölçüldü ve uygulandı. `nv3_softmax_ce_backward`,
+satır başına **forward'ın az önce hesapladıklarını yeniden hesaplıyordu**: tam
+bir max geçişi (256 karşılaştırma) ve tam bir `nv3_exp` geçişi (256 exp,
+~94 ns/exp), oysa normalleştirmek için yalnız bu exp değerlerine ihtiyacı var.
+
+Yeni `nv3_softmax_ce_fwd_bwd` iki işi tek satır süpürmesinde yapıyor: exp
+değerleri satırlar arasında yeniden kullanılan **vocab boyutunda** bir scratch'e
+park ediliyor (yani `O(rows*vocab)` değil `O(vocab)` bellek — 645×256 için
+1,32 MB yerine 2 KB). Çağıran `nv3_ek_hnb_top_fwd_bwd` artık `do_bwd != 0`
+iken füzyonu, değilse yalnız-ileri yolu kullanıyor. `nv3_softmax_ce_backward`
+**silinmedi**: `noema_v3_01_finite_diff` ve `noema_v3_03_preopt_and_step`
+testleri onu doğrudan çağırıyor.
+
+**Bit-özdeşlik yapısal olarak kuruldu, sonra ölçüldü.** Aynı max geçişi, aynı
+`nv3_exp` değerleri, aynı sırada aynı `sum_exp` birikimi, aynı `lse`, aynı
+normalleştirme. Backward'ın `e`'yi `dlogits`'e yazıp bir sonraki döngüde geri
+okuması gözlemlenemez bir ara adımdı (aynı tur içinde üzerine yazılıyor),
+scratch onun yerini aldı. Ölçülen: **`FUSE_MISMATCH=0`** — dönüş loss'u ve
+**165.121** `dlogits` hücresi birebir, native ve C backend'inde.
+
+| ölçüm | önce | sonra | kazanç |
+|---|---|---|---|
+| izole kernel, native (3 koşu) | 269,6 / 307,8 / 291,5 ms | 145,1 / 163,9 / 155,1 ms | **1,857 / 1,878 / 1,879×** |
+| `train_cli` q6, 12 paired tur medyan | 5455,5 ms | **5052,5 ms** | **0,926× (%7,4)** |
+| aynı kernel, C backend | — | — | **0,909× (yavaşlama)** |
+
+Altı turluk iki ayrı batch `0,927` ve `0,963` verdi; birleşik 12 tur
+medyanı (`0,926`) esas sayı, ~%4'ün altı bu iş yükünde gürültü.
+
+**C backend'indeki yavaşlama gerçek ve beklenen:** ayrı backward'daki yeniden
+hesaplamanın büyük kısmını `zig cc -O2` zaten katlıyor, geriye füzyonun scratch
+tahsisi/serbest bırakması kalıyor. Eğitim `--backend=native` koşuyor ve
+doğruluk üç backend'de de aynı (testler 01/03/04 native+vm+c'de geçiyor), o
+yüzden füzyon gemiye alındı — ama kernel düzeyindeki kazanç C'ye taşınmıyor.
+
+**Doğrulama zinciri:** `ai/run_tests.py` **222/222** exit 0 (01 FD-gradyan,
+03 preopt, 04 nedensellik+FD-loss üç backend'de de `ok`) · `zig build test`
+exit 0 (Zig kaynağı değişmedi) · `phase5_audit` **35 `[OK]` 0 `[FAIL]`**
+(7.987905→5.959565 / 6.11168 / 6.083383) · `phase6_audit` 27 `[OK]`
+(6.083383→5.739479) · `phase10_prod_audit` **28 `[OK]` 0 `[FAIL]`** — üçü de
+sonda aynı çevresel `HTTP 401`. Eğitim stdout'u 12 paired turun hepsinde
+birebir: `train_bpb_final=5.959565`, `dev=6.11168`, `test=6.083383`,
+`ece_final=0.168306`, `trained_steps=36`, `q_gate_pass=1`.
+
+Kalıcı harness: **`ai/noema_v3/perf/softmax_ce_fusion.lir`** (çıkış kodu 1 =
+iki yol ayrıştı). Kayıtlı sayılar ve C uyarısı: `ai/noema_v3/perf/README.md`.
+
+Böylece bölüm 9.1 profilindeki `softmax_ce_forward` 8,24 ms +
+`softmax_ce_backward` 10,12 ms kalemleri tek bir ~%46 daha ucuz geçişe indi;
+§9.2 (yalnız-ileri level'lar) ve §10 (pointer hoist) ile birlikte bu turda
+eğitim adımı üzerindeki üçüncü ve son büyük "aynı işi iki kez yapma" kaynağı
+kapatıldı. Kalan büyük kalem §10.1'de ölçülüp reddedilen register-tahsisi
+ekseni ve head `linear_backward`'ın kendisi.
