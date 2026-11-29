@@ -281,6 +281,90 @@ Adımın %79'u `top` (94,58 ms) + backward level'lar (38,75 ms ve `hier_bwd` iç
 Çekirdekler zaten 4× unroll'lu ve bağımsız biriktiricili; kalan yavaşlık skaler f64 ve
 **vektörleştirme yokluğu** (head backward 4M MAC'i 29,27 ms'te = ~19 cycle/MAC). Bundan sonrası
 için üç yol var ve hiçbiri bu turun işi değil: (1) derleyicide SSE2 vektörizasyonu — roadmap'te,
-sayısal sonucu değiştirmez; (2) `softmax_ce` forward+backward füzyonu — backward, forward'ın
+sayısal sonucu değiştirmez;
+**2026-11-29 düzeltmesi:** (1) numaralı teşhis ölçümle yanlışlandı — sıcak döngünün yalnız
+%3'ü FP talimatı, %34'ü spill/reload. Ayrıntı ve yapılan iş: **§10**. (2) `softmax_ce` forward+backward füzyonu — backward, forward'ın
 hesapladığı 165k `exp`'i yeniden hesaplıyor, ~8 ms/adım (%3), toplama sırası korunursa bit-bit
 aynı; (3) f32 ağırlık/state kvantizasyonu — sayısal sonucu değiştirir, ayrı bir karar.
+
+## 10. Güncelleme (2026-11-29): darboğaz vektörleştirme değil, adresleme idi
+
+Bölüm 9.4'ün "kalan yavaşlık skaler f64 ve **vektörleştirme yokluğu**" teşhisi **ölçümle
+yanlışlandı**. Kullanıcının seçtiği SSE2 vektörizasyonu işine başlamadan önce sıcak döngü izole
+bir dosyada derlenip söküldü (`tools/disasm.py`) ve fatura şöyle çıktı:
+
+```
+nv3_linear_backward ic dongu govdesi: 496 talimat / 4 cikti elemani
+  spill store + reload            170   %34
+  heap-bounds merdiveni            96   %19   (24x cmp lo/hi + jb/ja)
+  FP + GPR<->xmm movq              64   %13
+  tekrarlanan ayni yukleme         31    %6
+  GERCEK FP ISI (mulsd/addsd)      16    %3
+```
+
+Yani 16 skaler FP talimatını 8 pakli talimata indirmek döngünün ~%1,6'sını etkilerdi. Ayrıca
+codegen'da **xmm register tahsisi hiç yok**: f64 değerler GPR'da yaşıyor ve her FP işlemi
+`movq` ile xmm0/xmm1'e gidip geliyor (binary'de 164 `movq`, `-O0/-O1/-O2`'de aynı). Gerçek
+vektörleştirme önce FP register allocation istiyor — ayrı ve büyük bir iş, bu turun kapsamı değil.
+
+**Kök neden bulundu.** Bir eleman erişimi 20 talimat tutuyordu; ideal biçimi 7 (uzunluk
+`cmp/jae`, `lea (base,idx,8)`, iki heap-aralık `cmp`, `mov (%rax),%dst`). `ir_codegen.zig`'deki
+`emitFoldedMemAccess` o ucuz biçimi zaten üretebiliyor, ama **kararlı bir base vreg** istiyor
+(`vreg_fold_base[addr]`). `grad.dw[idx]` yazımında base her erişimde struct'ın stack
+slotundan yeniden yükleniyor — dökümde `mov 0x8(%rsi),%rax` art arda iki kez, iki farklı slota —
+bu yüzden base katlama penceresinin içinde yeniden tanımlanmış sayılıyor, fold reddediyor ve
+spill'li genel yol koşuyordu.
+
+**Yapılan:** hedef pointer'larını çağrı başına bir kez bağlamak (`let dwp = grad.dw`). Aynı
+aritmetik, aynı sıra, aynı bağımsız biriktiriciler; değişen yalnız adresleme.
+`noema_v3_kernels.lir`'de 5 kernel'de 39 erişim (`rmsnorm_backward`, `linear_backward`,
+`swiglu_forward`, `swiglu_backward`, `causal_depthwise_conv1d_backward`) ve
+`noema_v3_haib.lir`'de 4 fonksiyonda 32 erişim (`read_backward`, `write_forward`,
+`write_backward`, `write_f32_state`) = **71 erişim**. `khg`'deki mevcut `let ns = g.node_state`
+idiomu bunun zaten kod tabanı geleneği olduğunu gösteriyor.
+
+| ölçüm | önce | sonra | kazanç |
+|---|---|---|---|
+| izole kernel (`ai/noema_v3/perf/linear_bwd_shape.lir`, native, 3 koşu) | 8,00 ms | 5,69 ms | **1,38–1,41×** |
+| sıcak döngü gövdesi | 496 talimat | 418 talimat | −%16 |
+| heap-bounds karşılaştırması | 48 | 32 | −%33 |
+| `train_cli` tam koşu (pre=20, sp=8), paired 5 tur medyan | 5772 ms | **4777 ms** | **0,828× (%17,2)** |
+| `q6_compute_cost_ms` (binary'nin kendi sayacı) | 5864 | 5407 | −%7,8 |
+| `train_cli` binary boyutu | 899.866 B | 895.770 B | −4 KB |
+
+**Sayısal sonuç bit-bit aynı.** Beş paired koşuda eski ve yeni binary'nin tüm eğitim çıktısı
+birebir: `train_bpb_final=5.959565`, `dev=6.11168`, `test=6.083383`, `ece_final=0.168306`,
+`trained_steps=36`, `selfplay 4/2/2`, `q_gate_pass=1`. Dört ayrı yama kombinasyonu
+(kernels / +haib / +preopt / +khg) da aynı çıktıyı verdi — fark yalnız sürede.
+
+Kalıcı koruma: **`ai/noema_v3/perf/linear_bwd_shape.lir`** iki biçimi yan yana koşup
+`SHAPE_MISMATCH=0` (3340 hücre: dw+dx+db) ve `SHAPE_RATIO` yazıyor, uyuşmazlıkta exit=1.
+Native'de 1,382/1,387/1,406; C backend'inde de `SHAPE_MISMATCH=0` (oran 2,707).
+Ayrıntı ve yeniden ölçüm tarifi: `ai/noema_v3/perf/README.md`.
+
+**Doğrulama zinciri (hepsi bu commit'te koştu):** `ai/run_tests.py` **222/222**, exit 0 ·
+`zig build test` exit 0 (Zig kaynağı değişmedi) · `phase5_audit.py` **35 `[OK]`, 0 `[FAIL]`**,
+bpb kapıları commit'li raporla birebir · `phase6_audit.py` 27 `[OK]`, `locked test bpb improved
+> 0.20 (6.083383 -> 5.739479)` · `phase10_prod_audit.py` **28 `[OK]`, 0 `[FAIL]`**. Üçü de sonda
+canlı `apps/noema-chat` sözleşmesine istek attığı için `HTTP 401` ile bitiyor — çevresel,
+değişiklikten önce de aynıydı. (`phase10`'un iki binary'si sandbox sıfırlandığı için eksikti;
+`apps/noema-chat/README.md`'deki komutlarla yeniden derlendi.)
+
+**Ölçülüp reddedilenler** (hepsi `ai/noema_v3/perf/README.md`'de):
+* **Unroll faktörü 4 → 2.** En hızlı biçim bu (4×'e göre `0,835×`; 8× ise `1,287×` — bu döngü
+  zaten 15 kullanılabilir GPR'ı aşıyor, ek unroll derinliği doğrudan spill'e dönüşüyor).
+  Reddedildi: biriktirici sayısını değiştirdiği için FP toplama sırası ve dolayısıyla sayısal
+  sonuç değişir; commit'li `noema_v3_locked.npg3` + `reports/phase5_*` yeniden üretilmesi
+  gerekirdi. FP ağacını değiştirmeden canlı değerleri azaltmak (her `g_q`'yu iki kullanımının
+  hemen başında bağlamak) da denendi: `0,988×`, gürültü içinde.
+* **Aynı hoist'in `preopt` ve `khg`'ye genişletilmesi.** Uygulandı, uçtan uca ölçüldü, geri
+  alındı: kernels `0,859×` → +haib `0,828×` → +preopt `0,888×` → +khg `0,989×`. İkisi de
+  yavaşlatıyor; muhtemel neden, fonksiyon boyunca canlı kalan ek pointer'lar. Dört varyant da
+  bit-özdeş eğitim çıktısı verdiği için bu tamamen bir hız kararıydı.
+
+**Derleyiciye kalan iş:** kaynak düzeyindeki hoist bir çalışma etrafı. Kalıcı çözüm, katlamanın
+"fonksiyon içinde hiç atanmayan bir struct alanından yüklenen base"i kararlı base sayması —
+o zaman `grad.dw[idx]` kendiliğinden katlanır ve kernel yazarlarının bunu bilmesi gerekmez.
+Yeri `src/bootstrap/ir_codegen.zig`, `vreg_fold_base`'in yanı. Harness hazır: böyle bir
+değişiklikten sonra `SHAPE_RATIO` 1,0'a **struct biçimi hızlandığı için** yaklaşmalı,
+hoisted biçim yavaşladığı için değil.
