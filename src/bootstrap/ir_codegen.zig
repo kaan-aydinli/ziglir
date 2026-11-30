@@ -3160,7 +3160,13 @@ pub const IRCodegen = struct {
     /// the GPR home, so a vreg it reads has to keep that home current.
     fn isFpCachedReadOp(op: IROp) bool {
         return switch (op) {
-            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => true,
+            // `.ftoi` reads its f64 operand through the cache too, so a chain
+            // that ends by converting back to an integer reads the last SSE
+            // register directly rather than forcing the value home and loading it
+            // into a GPR first. The operand stays cached, which also lets the
+            // arithmetic that produced it skip its write-through when nothing
+            // else reads the home.
+            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge, .ftoi => true,
             else => false,
         };
     }
@@ -6743,25 +6749,46 @@ pub const IRCodegen = struct {
                 self.storeRegToVreg(0, inst.dest);
             },
             .ftoi => {
-                self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
-                // movq xmm0, rcx
-                self.emit8(0x66);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC1);
-                // cvttsd2si rax, xmm0
+                // Bring the f64 operand into an SSE register: from the cache when
+                // it is already there, which is the whole point of treating ftoi
+                // as a cached read, so the conversion reads the last arithmetic
+                // result directly instead of forcing it home and back. When the
+                // cache cannot serve it the home is loaded into xmm0, which is the
+                // spelling this always used, so the fallback is unchanged.
+                var xc: u8 = 0;
+                var from_cache = false;
+                if (self.fp_xmm_cache_on and inst.src1 != 0 and inst.src1 < MAX_VREGS) {
+                    if (self.fpOperandXmm(inst.src1, 0, 0)) |r| {
+                        xc = r;
+                        from_cache = true;
+                    }
+                }
+                if (!from_cache) {
+                    self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
+                    // movq xmm0, rcx
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x6E);
+                    self.emit8(0xC1);
+                    xc = 0;
+                }
+                // cvttsd2si rax, xc — F2 REX.W 0F 2C /r (reg=rax, rm=xc)
                 self.emit8(0xF2);
-                self.emit8(0x48);
+                self.emitRexSse(true, 0, xc);
                 self.emit8(0x0F);
                 self.emit8(0x2C);
-                self.emit8(0xC0);
+                self.emitModRM(3, 0, xc);
                 // Trap if cvttsd2si returned INT64_MIN (NaN/Inf/OOB) unless input == -2^63
                 self.mov64imm(11, 0x8000_0000_0000_0000);
                 self.emit8(0x4C);
                 self.emit8(0x39);
                 self.emit8(0xD8); // cmp rax, r11
                 const ftoi_ok1 = self.emitJccReloc(0x5, .code_offset, 0, fi); // jne .ok
+                // The cold path compares the input bit pattern; the cached spelling
+                // has it only in SSE, so bring it to rcx here rather than on the
+                // hot path. The home spelling already left it in rcx.
+                if (from_cache) self.movqXmmToGpr(1, xc);
                 self.mov64imm(11, 0xC3E0_0000_0000_0000);
                 self.emit8(0x4C);
                 self.emit8(0x39);
@@ -6773,6 +6800,11 @@ pub const IRCodegen = struct {
                 self.relocs[ftoi_ok1].target_id = ftoi_done;
                 self.relocs[ftoi_ok2].target_id = ftoi_done;
                 self.storeRegToVreg(0, inst.dest);
+                // Release the operand at its last use, as the arithmetic and
+                // compare paths do, so a dead f64 does not hold a register the
+                // next iteration would otherwise have to evict and write back.
+                if (from_cache and !self.vreg_const_known[inst.src1] and
+                    self.vreg_last_use[inst.src1] == self.cur_inst_pos) self.fpCacheDropVreg(inst.src1);
             },
             .ftou => {
                 self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
