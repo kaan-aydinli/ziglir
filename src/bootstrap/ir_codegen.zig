@@ -2027,7 +2027,6 @@ pub const IRCodegen = struct {
         @memset(self.vreg_fold_disp[0..n], 0);
         @memset(self.vreg_fold_away[0..n], false);
         @memset(self.vreg_fold_byte[0..n], false);
-
         var use_cnt: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
         countVregUses(ir_fn, &use_cnt);
         // Uses of an offset expression that a fold consumed. When that reaches the
@@ -3334,6 +3333,19 @@ pub const IRCodegen = struct {
         if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
     }
 
+    /// Write an SSE register's f64 into `vreg`'s home, whichever form the
+    /// allocator gave it - a GPR that carries the bits, or a spill slot. Does
+    /// nothing when the vreg has no home to write.
+    fn fpStoreHomeFromXmm(self: *IRCodegen, vreg: u16, xmm: u8) void {
+        if (vreg == 0 or vreg >= MAX_VREGS) return;
+        if (self.vregPhys(vreg)) |phys| {
+            self.movqXmmToGpr(phys, xmm);
+            return;
+        }
+        const slot = self.vreg_spill_slot[vreg];
+        if (slot > 0) self.movsdSlotFromXmm(slot, xmm);
+    }
+
     /// Write a cached value back to its GPR home, then release the register.
     ///
     /// Only one kind of value can have a stale home: an FP result that the
@@ -3348,14 +3360,24 @@ pub const IRCodegen = struct {
         const x = self.fp_xmm[vreg];
         if (x == NO_XMM) return;
         if (self.fp_vreg[vreg] and !self.fp_escaped[vreg]) {
-            if (self.vregPhys(vreg)) |phys| {
-                self.movqXmmToGpr(phys, x);
-            } else {
-                const slot = self.vreg_spill_slot[vreg];
-                if (slot > 0) self.movsdSlotFromXmm(slot, x);
-            }
+            self.fpStoreHomeFromXmm(vreg, x);
         }
         self.fpCacheDropVreg(vreg);
+    }
+
+    /// Empty the cache at a point where the instruction stream carries on
+    /// afterwards. A private FP result has no home store - the register is its
+    /// only copy - so every one of them has to be written back first, or the
+    /// reads that follow would go to a home nobody ever wrote. A pinned or web
+    /// register is left to the machinery that owns it.
+    fn fpCacheFlushAll(self: *IRCodegen) void {
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            const v = self.fp_xmm_owner[x];
+            if (v == 0 or v >= MAX_VREGS) continue;
+            self.fpCacheWriteBack(v);
+        }
+        self.fpCacheDropAll();
     }
 
     /// Forget every cached value, emitting nothing. Safe at any op that can
@@ -3491,12 +3513,7 @@ pub const IRCodegen = struct {
     /// something outside the cache reads it from there.
     fn fpPublish(self: *IRCodegen, vreg: u16, xmm_src: u8) void {
         if (!self.fp_escaped[vreg]) return;
-        if (self.vregPhys(vreg)) |phys| {
-            self.movqXmmToGpr(phys, xmm_src);
-            return;
-        }
-        const slot = self.vreg_spill_slot[vreg];
-        if (slot > 0) self.movsdSlotFromXmm(slot, xmm_src);
+        self.fpStoreHomeFromXmm(vreg, xmm_src);
     }
 
     /// Emit an f64 add/sub/mul/div entirely in SSE registers. Returns false when
@@ -3550,6 +3567,13 @@ pub const IRCodegen = struct {
             }
         }
         const s2r = self.fpOperandXmm(s2, 0, @as(u16, 1) << @intCast(xr)) orelse {
+            // Declining here is not the same as declining at the top: `xr`
+            // already holds the first operand, and when the handover above gave
+            // this register to the result it also released the operand's own, so
+            // the caller's repair would find nothing cached to write back. Store
+            // it from the register that holds it, or a private first operand
+            // would reach the GPR fallback with a home nobody ever wrote.
+            self.fpStoreHomeFromXmm(s1, xr);
             self.fpCacheDropVreg(d);
             return false;
         };
@@ -4036,16 +4060,40 @@ pub const IRCodegen = struct {
         return true;
     }
 
-    /// A GPR sequence is about to read this value's home. When the loop has been
-    /// skipping that home's stores, because nothing but the web's own SSE
-    /// instructions read it, the register has to write it first or the sequence
-    /// would compute with an older number. This is the rare path - it runs only
-    /// where the SSE emitter declined an instruction - and it is what lets the
-    /// common path drop the store entirely.
-    fn fpWebRepair(self: *IRCodegen, v: u16) void {
-        const x = self.fpWebRegHere(v) orelse return;
-        if (self.fp_web_publish[v]) return;
-        self.fpWebStoreHomeRaw(v, x);
+    /// A GPR sequence is about to read this value's home, so the home has to be
+    /// brought up to date first. Two mechanisms leave a value out of its home
+    /// while the SSE path serves it: a loop web, whose stores the interval skips
+    /// because nothing but the web's own instructions read them, and the f64
+    /// cache, which never writes the home of a result the analysis proved
+    /// private - for those the register is the only copy that exists.
+    ///
+    /// Both are sound only for as long as the emitter really does serve every
+    /// read of the value, and that is decided per instruction, here: register
+    /// pressure, a two-address shape, or a missing home makes it decline, and a
+    /// declined op sends the caller down the GPR spelling that reads the home.
+    /// Without this repair that read returns a number nobody ever stored. The
+    /// analysis cannot see the case coming, because it classifies reads by opcode
+    /// and every opcode involved is one the cache implements.
+    ///
+    /// This is the rare path - it runs only where the SSE emitter declined an
+    /// instruction - and it is what lets the common path drop the store entirely.
+    fn fpHomeRepair(self: *IRCodegen, v: u16) void {
+        if (v == 0 or v >= MAX_VREGS) return;
+        if (self.fpWebRegHere(v)) |x| {
+            if (!self.fp_web_publish[v]) self.fpWebStoreHomeRaw(v, x);
+            return;
+        }
+        // Only a private result needs this. A constant's home is materialised by
+        // its own definition and an escaped result was written through when it
+        // was published, and neither is ever changed in the register afterwards,
+        // so their homes are already what the fallback expects - and keeping them
+        // resident costs nothing.
+        if (!self.fp_vreg[v] or self.fp_escaped[v]) return;
+        if (self.fp_xmm[v] == NO_XMM) return;
+        // Write back and release: the value is single-definition, so the register
+        // and the home now hold the same number, and letting go of it costs the
+        // next read a reload instead of leaving a stale home behind.
+        self.fpCacheWriteBack(v);
     }
 
     /// A GPR sequence just wrote the home of a web member - a bailed-out
@@ -4322,7 +4370,7 @@ pub const IRCodegen = struct {
         // which measured as a 0.92x regression on 11_kmeans while the loop body
         // itself got 14 instructions shorter.
         if (self.overflowed) return;
-        self.emitDeferredPtrCold();
+        self.emitDeferredPtrCold(false);
         if (self.overflowed) return;
 
         self.relaxAndPatch();
@@ -5419,7 +5467,7 @@ pub const IRCodegen = struct {
                         // reads the position from cur_inst_pos, which the loop
                         // only assigns further down, just before compileIRInst.
                         self.cur_inst_pos = cur_pos;
-                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
+                                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
                         ii += 2;
                         continue;
                     }
@@ -5703,7 +5751,7 @@ pub const IRCodegen = struct {
                 }
 
                 self.cur_inst_pos = cur_pos;
-                self.compileIRInst(inst, @intCast(bi), fi);
+                        self.compileIRInst(inst, @intCast(bi), fi);
                 if (self.overflowed) return;
                 ii += 1;
             }
@@ -5895,8 +5943,8 @@ pub const IRCodegen = struct {
     fn compileFusedFcmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
         self.fpEmitPinLoadsForBranch(cur_bi, br_inst);
         if (!self.fpEmitCompare(cmp_inst)) {
-            self.fpWebRepair(cmp_inst.src1);
-            self.fpWebRepair(cmp_inst.src2);
+            self.fpHomeRepair(cmp_inst.src1);
+            self.fpHomeRepair(cmp_inst.src2);
             self.emitUcomisdFromGprs(cmp_inst);
         }
         self.emitFusedBranchTail(fcmpBranchCc(cmp_inst.op), br_inst, cur_bi, fi);
@@ -6100,7 +6148,7 @@ pub const IRCodegen = struct {
                 // boundary or comes round the back edge. In the web's register it
                 // costs the store to the destination's home and nothing else.
                 if (self.fpWebCopy(inst)) return;
-                self.fpWebRepair(inst.src1);
+                self.fpHomeRepair(inst.src1);
                 if (self.vregPhys(inst.dest)) |rd| {
                     self.loadVregToReg(inst.src1, rd);
                 } else {
@@ -6522,8 +6570,8 @@ pub const IRCodegen = struct {
                 // three movq the GPR sequence needs around one arithmetic
                 // instruction disappear.
                 if (self.fpEmitArith(inst)) return;
-                self.fpWebRepair(inst.src1);
-                self.fpWebRepair(inst.src2);
+                self.fpHomeRepair(inst.src1);
+                self.fpHomeRepair(inst.src2);
                 const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
@@ -6581,8 +6629,8 @@ pub const IRCodegen = struct {
                     // The GPR spelling reads both operands out of their homes,
                     // and a web member whose stores the loop has been skipping
                     // has a home that is behind the register.
-                    self.fpWebRepair(inst.src1);
-                    self.fpWebRepair(inst.src2);
+                    self.fpHomeRepair(inst.src1);
+                    self.fpHomeRepair(inst.src2);
                     self.emitUcomisdFromGprs(inst);
                 }
                 switch (inst.op) {
@@ -9630,6 +9678,17 @@ pub const IRCodegen = struct {
     fn emitPtrTrapN(self: *IRCodegen, reg: u8, access_bytes: u8) void {
         std.debug.assert(reg != 4);
         if (self.deferred_ptr_cold_count >= self.deferred_ptr_cold.len) {
+            // A full table used to mean degrading to the inline trampoline, and
+            // that trampoline calls the verifier between two instructions of the
+            // program. The call empties the SSE cache, and emptying is only sound
+            // for values whose home is current - a private FP result has no home
+            // store at all, so the next read of it computed with a number nobody
+            // had ever written. Flushing the table keeps the call out of the
+            // stream entirely, which is both correct and what the hot path wants.
+            self.flushDeferredPtrColdInline();
+        }
+        if (self.deferred_ptr_cold_count >= self.deferred_ptr_cold.len) {
+            // Unreachable unless the table cannot be drained.
             self.emitPtrTrapNInline(reg, access_bytes);
             return;
         }
@@ -9665,10 +9724,14 @@ pub const IRCodegen = struct {
     /// Flush the cold bodies deferred since the last call. Must run right after
     /// a function's (or helper routine's) epilogue so they land past every block
     /// that could otherwise fall through into them.
-    fn emitDeferredPtrCold(self: *IRCodegen) void {
+    /// `mid_stream` says whether the instruction stream carries on right after
+    /// these bodies. At a function's end it does not, and forgetting the cache
+    /// costs nothing; in the middle of a function the reads that come next go to
+    /// the homes, so the private values have to be written back on the way out.
+    fn emitDeferredPtrCold(self: *IRCodegen, mid_stream: bool) void {
         // Out-of-line region: reached by a jump from somewhere inside a block,
         // so it inherits no SSE register state from the code emitted before it.
-        self.fpCacheDropAll();
+        if (mid_stream) self.fpCacheFlushAll() else self.fpCacheDropAll();
         for (self.deferred_ptr_cold[0..self.deferred_ptr_cold_count]) |dc| {
             const body = self.code_len;
             self.relocs[dc.j_cold1].target_id = body;
@@ -9676,6 +9739,18 @@ pub const IRCodegen = struct {
             self.emitPtrColdBody(dc.reg, dc.access_bytes, dc.resume_pos);
         }
         self.deferred_ptr_cold_count = 0;
+    }
+
+    /// Put the deferred cold bodies here, jumped over, because the table is
+    /// full and the stream has to keep deferring. Each body ends by jumping back
+    /// to its own access, so the only thing the fall-through path needs is one
+    /// jump over the lot - the hot stream stays free of trampolines, and no
+    /// helper call ever lands between two instructions of the program.
+    fn flushDeferredPtrColdInline(self: *IRCodegen) void {
+        if (self.deferred_ptr_cold_count == 0) return;
+        const j_over = self.emitJmpReloc(.code_offset, 0, self.cur_fn_idx);
+        self.emitDeferredPtrCold(true);
+        self.relocs[j_over].target_id = self.code_len;
     }
 
     /// The cold half of the pointer check: NULL / kernel-range / heap-range
@@ -9756,6 +9831,14 @@ pub const IRCodegen = struct {
 
     fn emitPtrTrapNInline(self: *IRCodegen, reg: u8, access_bytes: u8) void {
         std.debug.assert(reg != 4);
+        // This form puts the verifier call between two instructions of the
+        // program, and a call empties the SSE cache on the way out. Emptying is
+        // sound only for values whose home is current: a private FP result has no
+        // home store at all, the register is its only copy, so write those back
+        // first or the next read computes with a number nobody ever stored. The
+        // deferred form needs none of this - its call sits in a cold body the
+        // fall-through path never enters.
+        self.fpCacheFlushAll();
         const trap_kind: TargetKind = switch (access_bytes) {
             4 => .chk_heap4_fn,
             8 => .chk_heap8_fn,
