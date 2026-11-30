@@ -85,6 +85,30 @@ const NO_XMM: u8 = 0xFF;
 const FP_XMM_FIRST: u8 = 4;
 const FP_XMM_LAST: u8 = 15;
 const FP_XMM_COUNT: usize = FP_XMM_LAST - FP_XMM_FIRST + 1;
+/// How many literal factors one loop may keep in SSE registers across its back
+/// edge. Four is what the inner loops of the training kernels use, and it leaves
+/// eight of the twelve cache registers to the round-robin.
+const FP_PIN_MAX: usize = 4;
+/// How many blocks outside a pinned loop may jump into its header. Each one is a
+/// place the loads have to be emitted, and a loop with more entries than this is
+/// left alone rather than given a longer tail of loads.
+const FP_PIN_MAX_PREDS: usize = 8;
+/// How many phi webs one loop may keep in SSE registers of their own, how many
+/// vregs one web may have, and how far the merge that builds them is willing to
+/// look. A web is the set of f64 vregs that the copies lowering one loop-carried
+/// variable tie together - the header phi, a value per arm and the latch copy -
+/// and they hold the same number at different points of one iteration, so they
+/// share one register.
+const FP_WEB_MAX: usize = 3;
+const FP_WEB_MAX_MEMBERS: usize = 8;
+const FP_WEB_CAND_MAX: usize = 8;
+const FP_WEB_MAX_EDGES: usize = 32;
+/// Pins and webs together. Twelve cache registers minus this is what the
+/// round-robin still has for a loop's intermediates, and four is the least that
+/// leaves a chain of the usual length unevicted.
+const FP_RESERVE_MAX: usize = 8;
+/// "This vreg belongs to no phi web", the u8 counterpart of NO_XMM.
+const NO_WEB: u8 = 0xFF;
 
 const MAX_CODE_BYTES = 2097152;
 const MAX_RODATA_BYTES = 262144;
@@ -394,6 +418,46 @@ pub const IRCodegen = struct {
     fp_def_block: [MAX_VREGS]u16 = undefined,
     /// Kill switch, kept so the cache can be measured against the GPR path.
     fp_xmm_cache_on: bool = true,
+    /// The one loop in this function whose literal factors stay in SSE registers
+    /// across its back edge, as the block interval `fp_pin_lo..fp_pin_hi`, with
+    /// `fp_pin_lo == 0xFFFF` for none. The loads are emitted in the tails of the
+    /// blocks outside the interval that jump into its header, which is what makes
+    /// them cost once per entry into the loop instead of once per iteration.
+    fp_pin_lo: u16 = 0xFFFF,
+    fp_pin_hi: u16 = 0,
+    fp_pin_count: u8 = 0,
+    fp_pin_vreg: [FP_PIN_MAX]u16 = undefined,
+    fp_pin_xmm: [FP_PIN_MAX]u8 = undefined,
+    /// The blocks outside the interval that jump into the header.
+    fp_pin_preds: [FP_PIN_MAX_PREDS]u16 = undefined,
+    fp_pin_npreds: u8 = 0,
+    /// The SSE registers the pins occupy, so `fpCacheAcquire` never hands one of
+    /// them out as an eviction victim while the loop is being emitted.
+    fp_pin_mask: u16 = 0,
+    /// True while a block of the pinned interval is being emitted.
+    fp_pin_active: bool = false,
+    /// Kill switch for the pins, for the same reason as `fp_xmm_cache_on`.
+    fp_pin_on: bool = true,
+    /// The phi webs of the pinned loop: the register each web keeps its value in,
+    /// the member whose home the entry load reads, and the members themselves.
+    /// Reserved registers are in `fp_pin_mask` together with the pins, so one
+    /// bitmask keeps the cache off both.
+    fp_web_count: usize = 0,
+    fp_web_reg: [FP_WEB_MAX]u8 = undefined,
+    fp_web_entry: [FP_WEB_MAX]u16 = undefined,
+    fp_web_nmem: [FP_WEB_MAX]usize = undefined,
+    fp_web_mem: [FP_WEB_MAX][FP_WEB_MAX_MEMBERS]u16 = undefined,
+    /// Web index per vreg, or NO_WEB. Filled per function by analyzeFpWebs.
+    fp_vreg_web: [MAX_VREGS]u8 = undefined,
+    /// Per web member: does anything the register cannot serve read this home?
+    /// A member read after the loop, or read inside it by an op that goes through
+    /// the GPR path, has to be stored on every definition. One that nothing but
+    /// the web's own SSE instructions ever reads is not stored at all, which is
+    /// what turns the loop's remaining traffic back into arithmetic.
+    fp_web_publish: [MAX_VREGS]bool = undefined,
+    /// Kill switch for the webs, independent of the pins so that a regression can
+    /// be narrowed to one of the two.
+    fp_web_on: bool = true,
     /// Linearised position of the instruction being emitted, on the same
     /// numbering the allocator uses for `vreg_last_use`.
     cur_inst_pos: u32 = 0,
@@ -448,6 +512,23 @@ pub const IRCodegen = struct {
         // of a numeric program get compared: same source, same compiler, one
         // environment variable apart.
         self.fp_xmm_cache_on = std.posix.getenv("LIR_NO_FP_XMM") == null;
+        self.fp_pin_on = std.posix.getenv("LIR_NO_FP_PIN") == null;
+        self.fp_web_on = std.posix.getenv("LIR_NO_FP_WEB") == null;
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        self.fp_pin_lo = 0xFFFF;
+        self.fp_pin_hi = 0;
+        self.fp_pin_count = 0;
+        self.fp_pin_npreds = 0;
+        self.fp_pin_mask = 0;
+        self.fp_pin_active = false;
+        @memset(&self.fp_pin_vreg, 0);
+        @memset(&self.fp_pin_xmm, NO_XMM);
+        @memset(&self.fp_pin_preds, 0xFFFF);
+        @memset(&self.fp_web_reg, NO_XMM);
+        @memset(&self.fp_web_entry, 0);
+        @memset(&self.fp_web_nmem, 0);
+        for (&self.fp_web_mem) |*w| @memset(w, 0);
         self.src = source;
         self.ir = module;
         self.fn_count = 0;
@@ -3240,6 +3321,12 @@ pub const IRCodegen = struct {
     /// Release the SSE register holding `vreg` without writing anything back.
     fn fpCacheDropVreg(self: *IRCodegen, vreg: u16) void {
         if (vreg == 0 or vreg >= MAX_VREGS) return;
+        // A web member is not released at its last use inside the loop: the next
+        // iteration reads it again, and the register is reserved for the web for
+        // as long as the interval is being emitted. Forgetting it here would make
+        // the next read reload the home, which is the round trip the reservation
+        // exists to remove.
+        if (self.fp_pin_active and self.fpWebOf(vreg) != NO_WEB) return;
         const x = self.fp_xmm[vreg];
         if (x == NO_XMM) return;
         self.fp_xmm[vreg] = NO_XMM;
@@ -3281,6 +3368,14 @@ pub const IRCodegen = struct {
             self.fp_xmm[v] = NO_XMM;
             self.fp_xmm_owner[x] = 0;
         }
+        // One register carries every member of a web, and an owner slot names
+        // only one of them, so the rest are cleared here rather than left
+        // pointing at a register the loop is no longer emitting.
+        for (0..self.fp_web_count) |w| {
+            for (self.fp_web_mem[w][0..self.fp_web_nmem[w]]) |m| {
+                self.fp_xmm[m] = NO_XMM;
+            }
+        }
     }
 
     fn fpCacheAssign(self: *IRCodegen, vreg: u16, x: u8) u8 {
@@ -3289,7 +3384,11 @@ pub const IRCodegen = struct {
         return x;
     }
 
-    /// Reserve an SSE register for `vreg`. `protect` is a bitmask of registers
+    /// Reserve an SSE register for `vreg`. A register reserved for a pinned loop
+    /// constant is never handed out anywhere in the function, not just inside the
+    /// loop: the loads are emitted at the end of a predecessor block, ahead of
+    /// its terminator, and an operand of that very terminator must not claim the
+    /// register the loads have just filled. `protect` is a bitmask of registers
     /// that must not be evicted, because the instruction being emitted already
     /// loaded an operand into them. Returns null when nothing can be reserved
     /// and the caller has to fall back to its GPR sequence.
@@ -3298,6 +3397,7 @@ pub const IRCodegen = struct {
         if (self.fp_xmm[vreg] != NO_XMM) return self.fp_xmm[vreg];
         for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
             if (self.fp_xmm_owner[x] != 0) continue;
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
             return self.fpCacheAssign(vreg, @intCast(x));
         }
         var tried: usize = 0;
@@ -3305,6 +3405,7 @@ pub const IRCodegen = struct {
             const x = self.fp_xmm_clock;
             self.fp_xmm_clock = if (x >= FP_XMM_LAST) FP_XMM_FIRST else x + 1;
             if ((protect & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
             const victim = self.fp_xmm_owner[x];
             if (victim == 0 or victim == vreg) continue;
             self.fpCacheWriteBack(victim);
@@ -3403,9 +3504,15 @@ pub const IRCodegen = struct {
         if (!self.fp_xmm_cache_on) return false;
         const d = inst.dest;
         if (d == 0 or d >= MAX_VREGS) return false;
-        // An in-place update would overwrite one of its own operands. The
-        // allocator keeps dest distinct, but this does not rely on that.
-        if (d == inst.src1 or d == inst.src2) return false;
+        // A dest whose web has a reserved register writes that register, so
+        // `s = s + x` is one in-place addsd instead of a copy out and a copy back,
+        // and a first operand from the same web is already there. For any other
+        // dest an in-place update would overwrite one of its own operands, and
+        // `d == src2` stays rejected even for a web member because SSE arithmetic
+        // writes its first operand, which would reverse the order.
+        const d_web = self.fpWebRegHere(d);
+        if (d == inst.src2) return false;
+        if (d == inst.src1 and d_web == null) return false;
         if (!self.fp_vreg[d]) return false;
         if (self.vreg_fold_away[d]) return false;
         // A vreg with no home cannot be written back when it is evicted, so
@@ -3420,7 +3527,14 @@ pub const IRCodegen = struct {
         // copying every intermediate into a fresh register.
         const h1: u8 = if (s1 != 0 and s1 < MAX_VREGS) self.fp_xmm[s1] else NO_XMM;
         var xr: u8 = NO_XMM;
-        if (h1 != NO_XMM and s1 != s2 and !self.vreg_const_known[s1] and
+        if (d_web) |rx| {
+            // The result has to land in the web's register, so the first operand
+            // is brought there. When it is a member of the same web it is already
+            // there and this costs nothing; when it is a temporary that dies here,
+            // the handover below has already computed it into this very register.
+            xr = rx;
+            if (!self.fpLoadToXmm(s1, xr, @as(u16, 1) << @intCast(xr))) return false;
+        } else if (h1 != NO_XMM and s1 != s2 and !self.vreg_const_known[s1] and
             self.vreg_last_use[s1] == self.cur_inst_pos)
         {
             xr = h1;
@@ -3440,7 +3554,10 @@ pub const IRCodegen = struct {
         };
         const s1_taken = (h1 != NO_XMM and xr == h1);
         self.sse2ArithXmm(inst.op, xr, s2r);
-        self.fpPublish(d, xr);
+        // A web member's home is written whether or not the analysis considers
+        // the value escaped: from here on the register is what the loop reads, so
+        // the home is the only copy anybody else can see.
+        if (d_web != null) self.fpWebStoreHome(d, xr) else self.fpPublish(d, xr);
         // Release an operand that dies here. Freeing the register is the cheap
         // half of this; the load-bearing half is that a cached value never
         // outlives the vreg it belongs to. An in-place alias reuses a register
@@ -3474,6 +3591,550 @@ pub const IRCodegen = struct {
             if (self.vreg_last_use[v] == self.cur_inst_pos) self.fpCacheDropVreg(v);
         }
         return true;
+    }
+
+    /// Pick one loop in this function whose literal factors are worth keeping in
+    /// SSE registers across the back edge, and the registers to keep them in.
+    ///
+    /// The cache is emptied at every block boundary because a value loaded on one
+    /// path cannot be assumed resident on another. A constant differs in the one
+    /// respect that matters here: its home is never written, so loading it early
+    /// is always right, and leaving the loop owes nothing. That is what makes
+    /// this safe where pinning a loop-carried *value* would not be, since that one
+    /// would need a write-back at every exit of the loop.
+    ///
+    /// Residency still has to hold on every path into the loop, so the interval
+    /// has to be entered only through its header: the back edge preserves the
+    /// registers because nothing in the interval clobbers the SSE file or leaves
+    /// for an out-of-line region that comes back, and the blocks outside the
+    /// interval that jump into the header get the loads at the end of their own
+    /// body, and a constant qualifies only when the allocator's live range for it
+    /// covers every one of those tails, so a load cannot read a home that has not
+    /// been written yet on that path, or one that has already been handed to
+    /// somebody else.
+    fn analyzeFpPins(self: *IRCodegen, ir_fn: *const IRFn) void {
+        self.fp_pin_lo = 0xFFFF;
+        self.fp_pin_hi = 0;
+        self.fp_pin_count = 0;
+        self.fp_pin_npreds = 0;
+        self.fp_pin_mask = 0;
+        self.fp_pin_active = false;
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        @memset(&self.fp_web_publish, false);
+        if (!self.fp_xmm_cache_on) return;
+        if (!self.fp_pin_on and !self.fp_web_on) return;
+        const nb = ir_fn.block_count;
+        if (nb < 2 or nb > ir_mod.MAX_BLOCKS_PER_FN) return;
+        // The same interval view of a loop the constant analysis uses: a back
+        // edge is a terminator target whose block index is not after the block it
+        // sits in, and the loop is the interval between the two. Header 0 is
+        // skipped because nothing inside the function jumps into it, so there is
+        // no tail to put the loads in - and its terminator is the one the
+        // shrink-wrap path rewrites.
+        // compileFn builds `block_base_pos` later than this runs, and the
+        // numbering is the same cumulative sum of instruction counts.
+        var base: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+        {
+            var acc: u32 = 0;
+            for (0..nb) |b| {
+                base[b] = acc;
+                acc += ir_fn.blocks[b].inst_count;
+            }
+        }
+        var latch: u16 = 1;
+        while (latch < nb) : (latch += 1) {
+            const lblk = &ir_fn.blocks[latch];
+            if (lblk.inst_count == 0) continue;
+            const term = lblk.insts[lblk.inst_count - 1];
+            var back: [2]u16 = .{ 0xFFFF, 0xFFFF };
+            if (term.op == .jump and term.target_block <= latch) back[0] = term.target_block;
+            if (term.op == .cond_jump) {
+                if (term.target_block <= latch) back[0] = term.target_block;
+                if (term.alt_block <= latch) back[1] = term.alt_block;
+            }
+            for (back) |hdr| {
+                if (hdr == 0xFFFF or hdr < 1 or hdr >= nb) continue;
+                if (self.tryPinLoop(ir_fn, hdr, latch, &base)) return;
+            }
+        }
+    }
+
+    /// Check one candidate loop interval and, if it qualifies, record the pins.
+    fn tryPinLoop(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16, base: []const u32) bool {
+        const nb = ir_fn.block_count;
+        var np: u8 = 0;
+        var plist: [FP_PIN_MAX_PREDS]u16 = undefined;
+        for (0..nb) |p| {
+            const pblk = &ir_fn.blocks[p];
+            if (pblk.inst_count == 0) continue;
+            const pt = pblk.insts[pblk.inst_count - 1];
+            var succ: [2]u16 = .{ 0xFFFF, 0xFFFF };
+            if (pt.op == .jump) succ[0] = pt.target_block;
+            if (pt.op == .cond_jump) {
+                succ[0] = pt.target_block;
+                succ[1] = pt.alt_block;
+            }
+            const inside = (p >= lo and p <= hi);
+            for (succ) |t| {
+                if (t == 0xFFFF or t >= nb) continue;
+                if (t == lo) {
+                    if (inside) continue; // the back edge
+                    if (np == FP_PIN_MAX_PREDS) return false;
+                    plist[np] = @intCast(p);
+                    np += 1;
+                }
+                // An edge from outside into the interior of the interval would
+                // reach a block that assumes the pins are already loaded.
+                if (t > lo and t <= hi and !inside) return false;
+            }
+        }
+        if (np == 0) return false;
+        var fp_ops: usize = 0;
+        var cnt: usize = 0;
+        var vr: [FP_PIN_MAX]u16 = undefined;
+        var bi: u16 = lo;
+        while (bi <= hi) : (bi += 1) {
+            const blk = &ir_fn.blocks[bi];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (isCallClobberingOp(inst.op)) return false;
+                switch (inst.op) {
+                    // The 64-bit division helpers are emitted out of line and
+                    // jump back into the block, so the SSE file would not
+                    // survive them. Trap bodies do not come back, and the
+                    // runtime routines stay inside xmm0..xmm3.
+                    .div, .udiv, .@"mod", .umod => return false,
+                    else => {},
+                }
+                if (!isFpCachedReadOp(inst.op)) continue;
+                fp_ops += 1;
+                for ([2]u16{ inst.src1, inst.src2 }) |v| {
+                    if (v == 0 or v >= MAX_VREGS) continue;
+                    if (!self.vreg_const_known[v]) continue;
+                    if (!self.constHomeCovers(ir_fn, v, plist[0..np], base)) continue;
+                    var seen = false;
+                    for (vr[0..cnt]) |u| {
+                        if (u == v) seen = true;
+                    }
+                    if (seen or cnt == FP_PIN_MAX) continue;
+                    vr[cnt] = v;
+                    cnt += 1;
+                }
+            }
+        }
+        // The loop-carried values of the same interval, as phi webs. This runs
+        // before the decision so that a loop with nothing to pin but something to
+        // carry is still worth claiming.
+        self.analyzeFpWebs(ir_fn, lo, hi);
+        if (fp_ops < 2) return false;
+        const keep = if (self.fp_pin_on) cnt else 0;
+        if (keep == 0 and self.fp_web_count == 0) return false;
+        self.fp_pin_lo = lo;
+        self.fp_pin_hi = hi;
+        self.fp_pin_count = @intCast(keep);
+        self.fp_pin_npreds = np;
+        for (0..np) |i| self.fp_pin_preds[i] = plist[i];
+        // Reserved from the top of the range down, so the round-robin hand that
+        // starts at FP_XMM_FIRST keeps the low registers for a loop's
+        // intermediates: a low xmm number needs no REX.B, which makes every
+        // instruction reading it a byte shorter.
+        var next_x: usize = FP_XMM_LAST + 1;
+        for (0..keep) |i| {
+            self.fp_pin_vreg[i] = vr[i];
+            next_x -= 1;
+            const x: u8 = @intCast(next_x);
+            self.fp_pin_xmm[i] = x;
+            self.fp_pin_mask |= @as(u16, 1) << @intCast(x);
+        }
+        // A web that does not fit below the pins is dropped rather than allowed to
+        // squeeze the cache: the cache serves a loop's intermediates, and
+        // evicting one of those to make room costs more than the web saves.
+        while (keep + self.fp_web_count > FP_RESERVE_MAX) self.fpWebDropLast();
+        for (0..self.fp_web_count) |w| {
+            next_x -= 1;
+            const x: u8 = @intCast(next_x);
+            self.fp_web_reg[w] = x;
+            self.fp_pin_mask |= @as(u16, 1) << @intCast(x);
+        }
+        return true;
+    }
+
+    /// Is a constant's home readable at the tail of every block that jumps into
+    /// the pinned loop, which is where its load is going to be emitted?
+    ///
+    /// `vreg_start` and `vreg_end` are the allocator's live range for the value:
+    /// the span of linearised positions in which the register or the slot it chose
+    /// holds it. Covering every tail position with that span is the whole proof -
+    /// the home has been written by then, and it has not been handed to somebody
+    /// else yet. A constant with neither a register nor a slot is re-materialised
+    /// from its immediate, which needs no home at all, but that spelling goes
+    /// through rax and a pin load must not clobber a GPR at the end of a block,
+    /// so it is left out.
+    fn constHomeCovers(self: *const IRCodegen, ir_fn: *const IRFn, v: u16, preds: []const u16, base: []const u32) bool {
+        if (self.vregPhys(v) == null and self.vreg_spill_slot[v] == 0) return false;
+        for (preds) |p| {
+            const cnt = ir_fn.blocks[p].inst_count;
+            if (cnt == 0) return false;
+            const tail = base[p] + cnt - 1;
+            if (self.vreg_start[v] > tail or self.vreg_end[v] < tail) return false;
+        }
+        return true;
+    }
+
+    /// Does this vreg hold an f64? A copy carries no type of its own and a web
+    /// has to be made of floating-point values only, so the answer comes from the
+    /// operations around it: whatever an SSE arithmetic op produces, or whatever
+    /// one of the ops the cache implements reads.
+    fn isFpValueVreg(self: *const IRCodegen, ir_fn: *const IRFn, v: u16) bool {
+        if (v == 0 or v >= MAX_VREGS) return false;
+        if (self.vreg_const_known[v]) return false;
+        if (self.fp_vreg[v]) return true;
+        for (0..ir_fn.block_count) |b| {
+            const blk = &ir_fn.blocks[b];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (isFpArithOp(inst.op) and inst.dest == v) return true;
+                if (isFpCachedReadOp(inst.op) and (inst.src1 == v or inst.src2 == v)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn webHas(mem: []const u16, v: u16) bool {
+        for (mem) |m| {
+            if (m == v) return true;
+        }
+        return false;
+    }
+
+    /// Find the phi webs of the loop tryPinLoop is about to claim, and record for
+    /// each the member whose home the entry load reads.
+    ///
+    /// A loop-carried variable reaches the emitter as several vregs tied together
+    /// by the copies that lower it: the header phi, one value per arm, and the
+    /// latch copy that carries the result round the back edge. Every one of those
+    /// crossings is a GPR round trip today - the definition stores to the home and
+    /// the next read loads it back - and that load sits on the dependency chain
+    /// which sets the loop's pace, so removing it is worth more than removing the
+    /// constant loads the pins remove. The stores stay, deliberately: with a home
+    /// current at every point, an instruction the SSE path declines to serve, a
+    /// read by an op the cache does not implement, and everything after the loop
+    /// exits still find the right number there. That is what makes this safe
+    /// without proving anything about the paths out of the loop.
+    fn analyzeFpWebs(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16) void {
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        @memset(&self.fp_web_publish, false);
+        if (!self.fp_web_on or !self.fp_xmm_cache_on) return;
+
+        // The copies inside the interval are the edges of the webs.
+        var ea: [FP_WEB_MAX_EDGES]u16 = undefined;
+        var eb: [FP_WEB_MAX_EDGES]u16 = undefined;
+        var ne: usize = 0;
+        var bi: u16 = lo;
+        while (bi <= hi) : (bi += 1) {
+            const blk = &ir_fn.blocks[bi];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (inst.op != .copy) continue;
+                const src = inst.src1;
+                const dst = inst.dest;
+                // A copy this analysis cannot place is a copy whose home it would
+                // have to keep current, and a web that contains a value of some
+                // other type would put a bit pattern in an SSE register. Either
+                // way the whole loop is left alone rather than guessed at.
+                if (src == 0 or dst == 0 or src >= MAX_VREGS or dst >= MAX_VREGS) return;
+                if (!self.isFpValueVreg(ir_fn, src) or !self.isFpValueVreg(ir_fn, dst)) continue;
+                if (ne == FP_WEB_MAX_EDGES) return;
+                ea[ne] = src;
+                eb[ne] = dst;
+                ne += 1;
+            }
+        }
+        if (ne == 0) return;
+
+        // Merge the edges that share a vreg. Nothing here is subtle, it is a
+        // union-find over at most FP_WEB_MAX_EDGES pairs, and any shape that does
+        // not fit the arrays gives the loop up instead of being truncated.
+        var wmem: [FP_WEB_CAND_MAX][FP_WEB_MAX_MEMBERS]u16 = undefined;
+        var wcnt: [FP_WEB_CAND_MAX]usize = .{0} ** FP_WEB_CAND_MAX;
+        var wn: usize = 0;
+        for (0..ne) |e| {
+            var ws: usize = FP_WEB_CAND_MAX;
+            var wd: usize = FP_WEB_CAND_MAX;
+            for (0..wn) |w| {
+                if (webHas(wmem[w][0..wcnt[w]], ea[e])) ws = w;
+                if (webHas(wmem[w][0..wcnt[w]], eb[e])) wd = w;
+            }
+            if (ws == FP_WEB_CAND_MAX and wd == FP_WEB_CAND_MAX) {
+                if (wn == FP_WEB_CAND_MAX) return;
+                ws = wn;
+                wn += 1;
+                wmem[ws][0] = ea[e];
+                wmem[ws][1] = eb[e];
+                wcnt[ws] = 2;
+            } else if (wd == FP_WEB_CAND_MAX) {
+                if (wcnt[ws] == FP_WEB_MAX_MEMBERS) return;
+                wmem[ws][wcnt[ws]] = eb[e];
+                wcnt[ws] += 1;
+            } else if (ws == FP_WEB_CAND_MAX) {
+                if (wcnt[wd] == FP_WEB_MAX_MEMBERS) return;
+                wmem[wd][wcnt[wd]] = ea[e];
+                wcnt[wd] += 1;
+            } else if (ws != wd) {
+                if (wcnt[ws] + wcnt[wd] > FP_WEB_MAX_MEMBERS) return;
+                for (wmem[wd][0..wcnt[wd]]) |m| {
+                    if (webHas(wmem[ws][0..wcnt[ws]], m)) continue;
+                    wmem[ws][wcnt[ws]] = m;
+                    wcnt[ws] += 1;
+                }
+                wn -= 1;
+                if (wd != wn) {
+                    wmem[wd] = wmem[wn];
+                    wcnt[wd] = wcnt[wn];
+                }
+            }
+        }
+
+        for (0..wn) |w| {
+            if (self.fp_web_count == FP_WEB_MAX) break;
+            const entry = self.fpWebEntry(ir_fn, lo, hi, wmem[w][0..wcnt[w]]) orelse continue;
+            const k = self.fp_web_count;
+            self.fp_web_entry[k] = entry;
+            self.fp_web_nmem[k] = wcnt[w];
+            for (wmem[w][0..wcnt[w]], 0..) |m, i| {
+                self.fp_web_mem[k][i] = m;
+                self.fp_vreg_web[m] = @intCast(k);
+            }
+            self.fp_web_count += 1;
+        }
+    }
+
+    /// Validate one candidate web, mark which of its members have to keep their
+    /// home current, and return the member whose home the entry load reads: the
+    /// one that is also defined outside the interval, which is the variable's
+    /// value coming in. A web with no such member is never initialised from
+    /// outside the loop, and one with two is ambiguous about which of them the
+    /// register should start with, so both are left alone.
+    fn fpWebEntry(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16, mem: []const u16) ?u16 {
+        if (mem.len < 2) return null;
+        for (mem) |m| {
+            if (m == 0 or m >= MAX_VREGS) return null;
+            if (self.vreg_const_known[m] or self.vreg_fold_away[m]) return null;
+            // The home is what the entry load reads, so a member without one
+            // cannot take part even if nothing else would ever look at it.
+            if (self.vregPhys(m) == null and self.vreg_spill_slot[m] == 0) return null;
+            self.fp_web_publish[m] = false;
+        }
+        var entry: u16 = 0;
+        var reads: usize = 0;
+        for (0..ir_fn.block_count) |b| {
+            const inside = (b >= lo and b <= hi);
+            const blk = &ir_fn.blocks[b];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                const n_reads: usize = 2 + @as(usize, @min(inst.arg_count, inst.args.len));
+                for (mem) |m| {
+                    if (inst.dest == m) {
+                        if (!inside) {
+                            if (entry == 0) entry = m;
+                            if (entry != m) return null;
+                            continue;
+                        }
+                        // Inside the interval a member may only be written by an
+                        // SSE arithmetic op, which the emitter redirects into the
+                        // web's register, or by a copy from its own web, which
+                        // needs no move at all. Anything else - a load, a select,
+                        // a cast - would write the home behind the register's back
+                        // and leave the loop computing with an older number.
+                        if (isFpArithOp(inst.op)) continue;
+                        if (inst.op == .copy and webHas(mem, inst.src1)) continue;
+                        return null;
+                    }
+                    var is_read = false;
+                    for (0..n_reads) |k| {
+                        const v: u16 = switch (k) {
+                            0 => inst.src1,
+                            1 => inst.src2,
+                            else => inst.args[k - 2],
+                        };
+                        if (v == m) is_read = true;
+                    }
+                    if (!is_read) continue;
+                    if (!inside) {
+                        // Read on a path that never sees the register.
+                        self.fp_web_publish[m] = true;
+                        continue;
+                    }
+                    reads += 1;
+                    // A read the SSE path serves comes out of the register, and a
+                    // copy into the same web does not read anything at all. Every
+                    // other read goes to the home, so the home has to be written.
+                    if (isFpCachedReadOp(inst.op)) continue;
+                    if (inst.op == .copy and webHas(mem, inst.dest)) continue;
+                    self.fp_web_publish[m] = true;
+                }
+            }
+        }
+        if (entry == 0 or reads == 0) return null;
+        return entry;
+    }
+
+    /// Drop the last web, which is what happens when the pins and the webs
+    /// together would leave the round-robin too little of the register file.
+    fn fpWebDropLast(self: *IRCodegen) void {
+        if (self.fp_web_count == 0) return;
+        self.fp_web_count -= 1;
+        for (self.fp_web_mem[self.fp_web_count][0..self.fp_web_nmem[self.fp_web_count]]) |m| {
+            self.fp_vreg_web[m] = NO_WEB;
+        }
+    }
+
+    fn fpWebOf(self: *const IRCodegen, v: u16) u8 {
+        if (v == 0 or v >= MAX_VREGS) return NO_WEB;
+        return self.fp_vreg_web[v];
+    }
+
+    /// The SSE register holding `v`'s web, while a block of the interval is being
+    /// emitted. Outside the loop the reserved register holds nothing anybody may
+    /// read and the value lives in its home like any other f64.
+    fn fpWebRegHere(self: *const IRCodegen, v: u16) ?u8 {
+        if (!self.fp_pin_active or self.fp_web_count == 0) return null;
+        const w = self.fpWebOf(v);
+        if (w == NO_WEB or w >= self.fp_web_count) return null;
+        return self.fp_web_reg[w];
+    }
+
+    /// Write a web member's home from the register its web lives in, if anything
+    /// outside the web's own SSE instructions reads that home.
+    fn fpWebStoreHome(self: *IRCodegen, v: u16, x: u8) void {
+        if (!self.fp_web_publish[v]) return;
+        self.fpWebStoreHomeRaw(v, x);
+    }
+
+    fn fpWebStoreHomeRaw(self: *IRCodegen, v: u16, x: u8) void {
+        if (self.vregPhys(v)) |phys| {
+            self.movqXmmToGpr(phys, x);
+            return;
+        }
+        const slot = self.vreg_spill_slot[v];
+        if (slot > 0) self.movsdSlotFromXmm(slot, x);
+    }
+
+    /// A copy whose destination belongs to a web. When the source is a member of
+    /// the same web the register already holds the value, so all that is left is
+    /// the store to the destination's home - one instruction, exactly what the
+    /// GPR copy would have cost, except that the read on the other side of the
+    /// block boundary now costs nothing.
+    fn fpWebCopy(self: *IRCodegen, inst: IRInst) bool {
+        const dst = self.fpWebRegHere(inst.dest) orelse return false;
+        const same_web = self.fpWebOf(inst.src1) == self.fpWebOf(inst.dest);
+        if (!same_web and !self.fpLoadToXmm(inst.src1, dst, @as(u16, 1) << @intCast(dst))) {
+            // The caller emits the GPR copy and then fpWebSyncAfterGpr, which
+            // reads the home that copy has just written.
+            return false;
+        }
+        self.fpWebStoreHome(inst.dest, dst);
+        return true;
+    }
+
+    /// A GPR sequence is about to read this value's home. When the loop has been
+    /// skipping that home's stores, because nothing but the web's own SSE
+    /// instructions read it, the register has to write it first or the sequence
+    /// would compute with an older number. This is the rare path - it runs only
+    /// where the SSE emitter declined an instruction - and it is what lets the
+    /// common path drop the store entirely.
+    fn fpWebRepair(self: *IRCodegen, v: u16) void {
+        const x = self.fpWebRegHere(v) orelse return;
+        if (self.fp_web_publish[v]) return;
+        self.fpWebStoreHomeRaw(v, x);
+    }
+
+    /// A GPR sequence just wrote the home of a web member - a bailed-out
+    /// arithmetic op, or a copy the register could not be brought into. The web's
+    /// register has to follow the home, or the next read inside the loop would
+    /// compute with the number from before the bail-out.
+    fn fpWebSyncAfterGpr(self: *IRCodegen, v: u16) void {
+        const x = self.fpWebRegHere(v) orelse return;
+        _ = self.fpLoadHomeToXmm(v, x);
+    }
+
+    /// Enter the pins and the phi webs into the cache model without emitting
+    /// anything: the loads already ran in a predecessor, or the back edge
+    /// preserved them.
+    fn fpPinsMarkResident(self: *IRCodegen) void {
+        for (0..self.fp_pin_count) |i| {
+            const v = self.fp_pin_vreg[i];
+            self.fp_xmm[v] = self.fp_pin_xmm[i];
+            self.fp_xmm_owner[self.fp_pin_xmm[i]] = v;
+        }
+        for (0..self.fp_web_count) |w| {
+            const r = self.fp_web_reg[w];
+            // Every member of the web points at the one register: they are the
+            // same number at different points of the iteration, and a read of any
+            // of them wants whatever the web holds now.
+            for (self.fp_web_mem[w][0..self.fp_web_nmem[w]]) |m| {
+                self.fp_xmm[m] = r;
+            }
+            self.fp_xmm_owner[r] = self.fp_web_mem[w][0];
+        }
+    }
+
+    /// A pinned loop's loads go immediately before the terminator that jumps into
+    /// it, so that every path into the loop carries them. Hooking the terminator
+    /// rather than "the last instruction" matters: integer compare-and-branch
+    /// fusion consumes the preceding instruction together with `.cond_jump`, so a
+    /// block whose tail is `cmp; cond_jump` never reaches that last instruction
+    /// through the ordinary path. Reloading on every entry also makes a clobber
+    /// inside the loop merely slower, never wrong.
+    fn fpEmitPinLoadsForTarget(self: *IRCodegen, bi: u16, target: u16) void {
+        if (self.fpPinTargetInLoop(target)) self.fpEmitPinLoadsAt(bi);
+    }
+
+    /// A two-way branch enters the loop if either arm does; the arm that leaves
+    /// it pays the loads as well, which costs instructions and nothing else,
+    /// because every entry re-establishes the pins anyway.
+    fn fpEmitPinLoadsForBranch(self: *IRCodegen, bi: u16, br: IRInst) void {
+        if (self.fpPinTargetInLoop(br.target_block) or self.fpPinTargetInLoop(br.alt_block)) {
+            self.fpEmitPinLoadsAt(bi);
+        }
+    }
+
+    fn fpPinTargetInLoop(self: *const IRCodegen, target: u16) bool {
+        if (self.fp_pin_lo == 0xFFFF or self.fp_pin_npreds == 0) return false;
+        return target >= self.fp_pin_lo and target <= self.fp_pin_hi;
+    }
+
+    fn fpEmitPinLoadsAt(self: *IRCodegen, bi: u16) void {
+        if (!self.isPinPred(bi)) return;
+        self.fpCacheDropAll();
+        self.fpEmitPinLoads();
+    }
+
+    /// The loads themselves, at the end of a block that jumps into the loop. A
+    /// constant in a register is one `movq`, one in a slot is one `movsd`, and
+    /// neither clobbers a GPR - which is why the re-materialised spelling is not
+    /// eligible for a pin. A web is loaded the same way, from the home of the one
+    /// member that is defined outside the loop, and from here on the loop reads
+    /// the register instead of a home.
+    fn fpEmitPinLoads(self: *IRCodegen) void {
+        for (0..self.fp_pin_count) |i| {
+            const v = self.fp_pin_vreg[i];
+            const x = self.fp_pin_xmm[i];
+            if (self.vregPhys(v)) |phys| {
+                self.movqGprToXmm(x, phys);
+            } else if (self.vreg_spill_slot[v] > 0) {
+                self.movsdXmmFromSlot(x, self.vreg_spill_slot[v]);
+            }
+        }
+        for (0..self.fp_web_count) |w| {
+            _ = self.fpLoadHomeToXmm(self.fp_web_entry[w], self.fp_web_reg[w]);
+        }
+    }
+
+    /// Is `bi` one of the blocks whose tail carries the pin loads?
+    fn isPinPred(self: *const IRCodegen, bi: u16) bool {
+        for (self.fp_pin_preds[0..self.fp_pin_npreds]) |p| {
+            if (p == bi) return true;
+        }
+        return false;
     }
 
     /// Decide, once per function and after every other vreg analysis has run,
@@ -4089,6 +4750,7 @@ pub const IRCodegen = struct {
         // in: which constants were elided, which vregs live across a call, which
         // accesses were folded into an addressing mode.
         self.analyzeFpCache(ir_fn);
+        self.analyzeFpPins(ir_fn);
         const has_calls = self.detectEntryRegOnlyParams(ir_fn);
         var has_stack_addr_taken = false;
         for (ir_fn.local_addr_taken[0..@min(ir_fn.total_locals, 256)]) |at| {
@@ -4510,6 +5172,11 @@ pub const IRCodegen = struct {
             // inside one block - and it is what makes a constant loaded in a
             // conditional block unreadable as though it were loaded everywhere.
             self.fpCacheDropAll();
+            // A block of the pinned loop is the one place the cache does not
+            // start empty: its literal factors were loaded in the tail of
+            // whichever block jumped in, or came round the back edge.
+            self.fp_pin_active = (self.fp_pin_lo != 0xFFFF and bi >= self.fp_pin_lo and bi <= self.fp_pin_hi);
+            if (self.fp_pin_active) self.fpPinsMarkResident();
             const blk = &ir_fn.blocks[bi];
             var ii: u16 = 0;
             while (ii < blk.inst_count) {
@@ -5043,6 +5710,7 @@ pub const IRCodegen = struct {
 
         // Emit out-of-line 64-bit division fallbacks so fast 32-bit division has zero taken jumps
         // Out-of-line region, same as the cold trap bodies: no inherited state.
+        self.fp_pin_active = false;
         self.fpCacheDropAll();
         for (self.deferred_div64[0..self.deferred_div64_count]) |dd| {
             self.relocs[dd.j_div64].target_id = self.code_len;
@@ -5207,6 +5875,11 @@ pub const IRCodegen = struct {
     }
 
     fn compileFusedCmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
+        // Before the compare, not before the jump: a pinned loop's loads have to
+        // sit ahead of the pair, because `cmp` and `jcc` only macro-fuse when
+        // they are adjacent, and putting four loads between them costs the
+        // preheader a fused branch on every outer iteration.
+        self.fpEmitPinLoadsForBranch(cur_bi, br_inst);
         const eff_op = self.emitCmpOperands(cmp_inst.op, cmp_inst.src1, cmp_inst.src2);
         self.emitFusedBranchTail(cmpCc(eff_op), br_inst, cur_bi, fi);
     }
@@ -5219,7 +5892,12 @@ pub const IRCodegen = struct {
     /// gcc's. The compare and the branch share one tail with the integer path so
     /// the two layouts cannot drift apart.
     fn compileFusedFcmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
-        if (!self.fpEmitCompare(cmp_inst)) self.emitUcomisdFromGprs(cmp_inst);
+        self.fpEmitPinLoadsForBranch(cur_bi, br_inst);
+        if (!self.fpEmitCompare(cmp_inst)) {
+            self.fpWebRepair(cmp_inst.src1);
+            self.fpWebRepair(cmp_inst.src2);
+            self.emitUcomisdFromGprs(cmp_inst);
+        }
         self.emitFusedBranchTail(fcmpBranchCc(cmp_inst.op), br_inst, cur_bi, fi);
     }
 
@@ -5417,12 +6095,18 @@ pub const IRCodegen = struct {
             },
             .copy => {
                 if (inst.dest == 0) return;
+                // A copy into a web is where a loop-carried value crosses a block
+                // boundary or comes round the back edge. In the web's register it
+                // costs the store to the destination's home and nothing else.
+                if (self.fpWebCopy(inst)) return;
+                self.fpWebRepair(inst.src1);
                 if (self.vregPhys(inst.dest)) |rd| {
                     self.loadVregToReg(inst.src1, rd);
                 } else {
                     self.loadVregToReg(inst.src1, 0);
                     self.storeRegToVreg(0, inst.dest);
                 }
+                self.fpWebSyncAfterGpr(inst.dest);
             },
             .select => {
                 if (inst.dest == 0) return;
@@ -5837,6 +6521,8 @@ pub const IRCodegen = struct {
                 // three movq the GPR sequence needs around one arithmetic
                 // instruction disappear.
                 if (self.fpEmitArith(inst)) return;
+                self.fpWebRepair(inst.src1);
+                self.fpWebRepair(inst.src2);
                 const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
@@ -5875,6 +6561,7 @@ pub const IRCodegen = struct {
                 self.emit8(0x7E);
                 self.emit8(0xC0 | (dst_reg & 7));
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                self.fpWebSyncAfterGpr(inst.dest);
             },
             .fneg => {
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
@@ -5889,7 +6576,14 @@ pub const IRCodegen = struct {
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => {
                 // Preferred path: read both operands straight out of the
                 // SSE registers when they are already there, and run ucomisd.
-                if (!self.fpEmitCompare(inst)) self.emitUcomisdFromGprs(inst);
+                if (!self.fpEmitCompare(inst)) {
+                    // The GPR spelling reads both operands out of their homes,
+                    // and a web member whose stores the loop has been skipping
+                    // has a home that is behind the register.
+                    self.fpWebRepair(inst.src1);
+                    self.fpWebRepair(inst.src2);
+                    self.emitUcomisdFromGprs(inst);
+                }
                 switch (inst.op) {
                     .fcmp_eq => {
                         self.emit8(0x0F);
@@ -6200,11 +6894,13 @@ pub const IRCodegen = struct {
                 self.emit8(0x0B);
             },
             .jump => {
+                self.fpEmitPinLoadsForTarget(cur_bi, inst.target_block);
                 if (inst.target_block != self.cur_next_emit_bi) {
                     _ = self.emitJmpReloc(.block, inst.target_block, fi);
                 }
             },
             .cond_jump => {
+                self.fpEmitPinLoadsForBranch(cur_bi, inst);
                 if (self.vregPhys(inst.src1)) |rs| {
                     self.emitRex(rs, rs);
                     self.emit8(0x85);

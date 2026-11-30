@@ -29,7 +29,9 @@
 // stored into and loaded back out of a heap array, a loop-carried accumulator
 // that is redefined on every iteration, a variable written on both paths of a
 // branch (S8), sixteen live values over twelve registers (S9) and a real NaN
-// branched on by all eight comparisons (S10).
+// branched on by all eight comparisons (S10) and the literal factors of a
+// nested loop, which the pinned-constant hoist loads once per entry into the
+// loop instead of once per iteration (S11).
 //
 // S8 and S9 were added after both bugs they catch had already shipped once and
 // S1..S7 still passed: the earlier scenarios only ever define a value once, and
@@ -39,16 +41,24 @@
 // and "fp cache across a conditional float literal ...") pin the same two
 // shapes against absolute expected output, native and VM.
 //
-// `LIR_NO_FP_XMM=1` compiles the same source with the cache switched off, which
-// is the fastest way to tell a cache bug from a probe bug: if the numbers differ
-// between the two spellings of the environment variable, the cache is wrong.
+// `LIR_NO_FP_XMM=1` compiles the same source with the cache switched off,
+// `LIR_NO_FP_PIN=1` switches off only the pinned-constant hoist that S11 probes,
+// and `LIR_NO_FP_WEB=1` switches off only the loop-carried phi webs, which is the
+// fastest way to tell a codegen bug from a probe bug: if the numbers differ
+// between the two spellings of any of the three, the compiler is wrong. All three
+// set together reproduce the pre-cache binary byte for byte.
+//
+// S11 is also a unit test in src/bootstrap/tests.zig ("loop-carried f64 webs hold
+// their value across the back edge"), against absolute expected output on native
+// and VM, because a web that loses its value on one path is silent in a
+// differential probe that computes both spellings the same wrong way.
 //
 // Run (all three backends must print identical numbers):
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=native
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=c
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=vm
 //
-// Keys printed: FPX_S1..FPX_S10 (each CACHED and FORCED), FPX_MISMATCH,
+// Keys printed: FPX_S1..FPX_S11 (each CACHED and FORCED), FPX_MISMATCH,
 // FPX_RESULT.
 
 // Pushes one f64 through a call boundary. A call clobbers every xmm register and
@@ -483,11 +493,66 @@ fn fpx_s10_forced(p: *f64, b: *f64) -> f64 {
     return hit
 }
 
+// ── S11: the literal factors of a nested loop ────────────────────────────
+// A loop that reads the same literals on every iteration can load them once, at
+// the end of each block that jumps into the loop, and keep them in SSE registers
+// that the cache then refuses to hand out to anybody else. That is sound only if
+// every entry path really carries the loads, if no op inside the loop can
+// clobber them (a call or a division disqualifies the loop), and if reserving
+// those registers does not starve the values the loop still needs cached.
+//
+// CACHED spells the four factors as literals, so the hoist applies. FORCED reads
+// the identical four numbers out of a heap array, which leaves the analysis
+// nothing to pin: same arithmetic, same order of operations, no reserved
+// register. The loop is nested so that the pinned loads sit in a block that runs
+// once per outer iteration, and main calls both spellings twice, so a load
+// emitted only on the first entry would show up on the second.
+fn fpx_s11_cached(p: *f64, n: i64) -> f64 {
+    var acc: f64 = 0.0
+    var o: i64 = 0
+    while o < 8 {
+        var inner: f64 = 0.0
+        var i: i64 = 0
+        while i < n {
+            let x = p[i]
+            let t = x * 1.0000001 + 0.25
+            inner = inner + t * 2.5 - 0.125
+            i = i + 1
+        }
+        acc = acc + inner * 0.5 + (o as f64) * 0.75
+        o = o + 1
+    }
+    return acc
+}
+
+fn fpx_s11_forced(p: *f64, n: i64, fac: *f64) -> f64 {
+    var acc: f64 = 0.0
+    var o: i64 = 0
+    while o < 8 {
+        var inner: f64 = 0.0
+        var i: i64 = 0
+        while i < n {
+            let x = p[i]
+            let t = x * fac[0] + fac[1]
+            inner = inner + t * fac[2] - fac[3]
+            i = i + 1
+        }
+        acc = acc + inner * 0.5 + (o as f64) * 0.75
+        o = o + 1
+    }
+    return acc
+}
+
 fn main() -> i64 {
     let p = @malloc(64 * 8) as *f64
     let b = @malloc(16 * 8) as *f64
     let out = @malloc(2 * 8) as *f64
     let dst = @malloc(40 * 8) as *f64
+    let fac = @malloc(4 * 8) as *f64
+    fac[0] = 1.0000001
+    fac[1] = 0.25
+    fac[2] = 2.5
+    fac[3] = 0.125
     var i: i64 = 0
     while i < 64 {
         p[i] = ((i * 37) % 23) as f64 * 0.375 - 2.5
@@ -563,9 +628,20 @@ fn main() -> i64 {
     if s10c != s10f { bad = bad + 1 }
     if s10c != 32.0 { bad = bad + 1 }
 
+    let s11c = fpx_s11_cached(p, 16)
+    let s11f = fpx_s11_forced(p, 16, fac)
+    let s11c2 = fpx_s11_cached(p, 16)
+    let s11f2 = fpx_s11_forced(p, 16, fac)
+    print("FPX_S11_CACHED=") printFloat(s11c) println("")
+    print("FPX_S11_FORCED=") printFloat(s11f) println("")
+    if s11c != s11f { bad = bad + 1 }
+    if s11c2 != s11c { bad = bad + 1 }
+    if s11f2 != s11f { bad = bad + 1 }
+
     print("FPX_MISMATCH=") printInt(bad) println("")
     if bad != 0 {
         print("FPX_RESULT=FAIL") println("")
+        @free(fac as *u8)
         @free(p as *u8)
         @free(b as *u8)
         @free(out as *u8)
@@ -573,6 +649,7 @@ fn main() -> i64 {
         return 1
     }
     print("FPX_RESULT=OK") println("")
+    @free(fac as *u8)
     @free(p as *u8)
     @free(b as *u8)
     @free(out as *u8)

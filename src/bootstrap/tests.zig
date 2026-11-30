@@ -6179,3 +6179,92 @@ test "fused fp compare branches keep every relation false on NaN" {
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
 }
+
+// A loop-carried f64 reaches the emitter as a web of vregs tied together by the
+// copies that lower the phi: the header phi, one value per conditional arm, and
+// the latch copy that carries the result round the back edge. `analyzeFpWebs`
+// gives the whole web one reserved SSE register so the loop reads it there
+// instead of round-tripping through the GPR home on every block boundary, and
+// drops the store to a home that nothing but the web's own SSE instructions ever
+// reads. Two things have to survive that, and this source pins both: a member
+// read after the loop (`KEEP_X`, `DROP_X`, and the accumulator both functions
+// return) and a member read inside the loop by an op the SSE path does not serve
+// - `buf[i] = x` stores through the home, so `web_keep`'s web has to keep
+// writing it, and `BUF29`/`BUFSUM` read back what those stores wrote.
+// `web_drop` is the same loop with nothing but SSE reads inside it, which is the
+// spelling whose stores disappear. Both are compared against absolute numbers
+// rather than against each other, because a web that loses its value across the
+// back edge is silent in any comparison that computes both spellings the same
+// wrong way: the native ELF and the VM have to print exactly these six lines.
+// (`LIR_NO_FP_WEB=1` on the same source prints them too; the switch cannot be
+// set from inside a test, so that A/B lives in the perf probe.)
+const fp_web_loop_carried_lir_source =
+    \\fn web_keep(n: i64, buf: *f64) -> f64 {
+    \\    var x: f64 = 1.5
+    \\    var s: f64 = 0.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.25 + 0.5
+    \\        if x > 100.0 { x = x * 0.5 }
+    \\        buf[i] = x
+    \\        s = s + x
+    \\        i = i + 1
+    \\    }
+    \\    print("KEEP_X=") printFloat(x) println("")
+    \\    return s
+    \\}
+    \\
+    \\// The same loop with nothing but SSE reads inside it: every member of the web
+    \\// except the one read after the loop can stop writing its home.
+    \\fn web_drop(n: i64) -> f64 {
+    \\    var x: f64 = 1.5
+    \\    var s: f64 = 0.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.25 + 0.5
+    \\        if x > 100.0 { x = x * 0.5 }
+    \\        s = s + x * 0.25 - 0.125
+    \\        i = i + 1
+    \\    }
+    \\    print("DROP_X=") printFloat(x) println("")
+    \\    return s
+    \\}
+    \\
+    \\fn main() -> i64 {
+    \\    let buf = @malloc(64 * 8) as *f64
+    \\    var k: i64 = 0
+    \\    while k < 64 {
+    \\        buf[k] = 0.0
+    \\        k = k + 1
+    \\    }
+    \\    let a = web_keep(30, buf)
+    \\    let b = web_drop(30)
+    \\    print("KEEP_S=") printFloat(a) println("")
+    \\    print("DROP_S=") printFloat(b) println("")
+    \\    print("BUF29=") printFloat(buf[29]) println("")
+    \\    print("BUFSUM=") printFloat(buf[0] + buf[15] + buf[29]) println("")
+    \\    @free(buf as *u8)
+    \\    return 0
+    \\}
+;
+
+test "loop-carried f64 webs hold their value across the back edge" {
+    const expected = "KEEP_X=93.807193\nDROP_X=93.807193\nKEEP_S=1606.206858\n" ++
+        "DROP_S=397.801714\nBUF29=93.807193\nBUFSUM=157.354683\n";
+    const source = fp_web_loop_carried_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_web_loop");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_web_loop>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}

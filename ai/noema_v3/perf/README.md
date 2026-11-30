@@ -624,26 +624,39 @@ diff /tmp/fpx_native.txt /tmp/fpx_c.txt && diff /tmp/fpx_native.txt /tmp/fpx_vm.
 
 Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
 
-Medians of 7 paired rounds over all four binaries, one source
-(`fp_backend_bench.lir`), one host, one session:
+One source (`fp_backend_bench.lir`), one host, one compiler. The first three
+native rows are the medians of 7 paired rounds from the sessions that landed
+them; the last two are medians of 15 paired rounds under a tighter protocol -
+each round, the minimum of 15 runs of each binary, both pinned to one core with
+`taskset`, the round order alternating. The medians of those same rounds are
+within 0.4% of the minima and give the same ordering:
 
 | build | `FPB_MS` | vs C backend | step |
 |---|---|---|---|
 | native, f64 in GPR vregs (`LIR_NO_FP_XMM=1`) | 11.830 | 2.20x slower | - |
 | native + f64 SSE register cache | 8.889 | 1.66x slower | 1.331x |
-| native + fused compare-and-branch | **8.503** | 1.58x slower | 1.045x |
-| C backend, gcc -O2 | 5.370 | 1.00x | - |
+| native + fused compare-and-branch | 8.503 | 1.58x slower | 1.045x |
+| native + pinned loop constants (`LIR_NO_FP_PIN=1`) | 8.382 | 1.60x slower | 0.998x |
+| native + loop-carried phi webs (`LIR_NO_FP_WEB=1`) | **4.504** | **1.17x faster** | **1.857x** |
+| C backend, gcc -O2 | 5.250 | 1.00x | - |
 
-Cumulative 1.391x. `FPB_ACC` is `1524786305.042896` and `FPB_RESULT` is `OK` for
-every row: both changes altered instruction selection, not arithmetic. The first
-two native rows come from one compiler and differ only in the `LIR_NO_FP_XMM`
-environment variable, and with the variable set the emitted binary is
-byte-identical to the pre-cache compiler's output, so that pair is a clean A/B.
+Cumulative **2.63x** over the GPR spelling, and 1.17x faster than the C
+backend. `FPB_ACC` is `1524786305.042896` and `FPB_RESULT` is `OK` for every
+row: all four steps altered instruction selection, not arithmetic. The five
+native rows come from one compiler and differ only in environment variables -
+`LIR_NO_FP_XMM`, `LIR_NO_FP_PIN`, `LIR_NO_FP_WEB` - and with all three set the
+emitted binary is byte-identical to the pre-cache compiler's output, so every
+neighbouring pair is a clean A/B. Minima rather than medians because a single
+run of this file is 4.5-8.4 ms and the host has 2 cores.
 
-Four binaries interleaved in one round is noisier than two: a dedicated 11-round
-A/B of the last step alone puts it at 8.547 -> 8.362 ms, **1.022x**, faster in 10
-of 11 rounds. Treat the table as the shape of the progress and the two-binary
-runs as the size of any single step.
+Interleaving several binaries in one round is noisier than running two: a
+dedicated 11-round A/B of the fusion step alone puts it at 8.547 -> 8.362 ms,
+**1.022x**, faster in 10 of 11 rounds, where this table reads 1.045x. The two
+rows measured under the tighter protocol are effects of 0.2% and 86%, and the
+smaller of the two - the pins - is the one that needs a two-binary run to be
+believed at all; it read 0.997x, 1.004x and 0.998x under three protocols and
+never a win. Treat the table as the shape of the progress and the two-binary
+runs as the size of any single small step.
 
 ### What `fp_xmm_cache.lir` covers, and why each scenario is there
 
@@ -803,8 +816,160 @@ movq   %r10,%xmm4          and read straight back again
 Six GPR-to-xmm round trips and three literal reloads, all serialised through the
 accumulator. gcc's inner loop is eleven instructions because it keeps the four
 literal factors in xmm3..xmm6 outside the loop and both accumulators in xmm
-across the back edge. So the remaining gap is not instruction count, it is that
-this emitter has no floating-point register that survives a back edge: every
-loop-carried f64 lives in a GPR home and pays two `movq` per use. That is the
-next pass, and it needs a real FP register assignment across blocks rather than
-another peephole.
+across the back edge. So the remaining gap was not instruction count, it was that
+this emitter had no floating-point register that survived a back edge: every
+loop-carried f64 lived in a GPR home and paid two `movq` per use. That is what
+the next section closes, and the loop above is what it turned into.
+
+### Pinned loop constants and loop-carried phi webs
+
+Two changes to the same loop, in this order, because the first one is what made
+the second one measurable:
+
+* **Pinned constants** (`analyzeFpPins`, `LIR_NO_FP_PIN=1`). A loop that reads
+  the same literals on every iteration loads them once, at the end of each
+  block that jumps into the loop, into SSE registers the cache then refuses to
+  hand out. Removes the four `movsd`/`movq` per iteration from the bench's
+  inner loop - and on its own is worth **nothing measurable**, because those
+  loads were never on the dependency chain. * **Loop-carried phi webs**
+  (`analyzeFpWebs`, `LIR_NO_FP_WEB=1`). The values a loop carries round its
+  back edge are what the chain is made of, and they were round-tripping through
+  their GPR homes: a store at every definition and a load at the next read, in
+  every block of the loop.
+
+A loop-carried variable does not arrive as one vreg. Phi lowering leaves a
+*web* of them tied together by `copy` instructions - the header phi, one value
+per conditional arm, and the latch copy that carries the result round - and the
+web, not the vreg, is the thing that has to stay in a register. `analyzeFpWebs`
+unions the f64 copies inside the loop interval, gives each web one reserved SSE
+register, maps every member to it at the start of every block of the loop, and
+loads it from the home of the one member that is defined outside the interval
+at each entry into the loop.
+
+What makes it safe is that the stores stay. Every definition inside the loop
+writes the member's home as well as the register, so a home is current at every
+point of the loop and anything the SSE path does not serve - a bailed-out
+arithmetic op, a read by an op the cache does not implement, every path after
+the loop exits - still finds the right number there. Nothing has to be proven
+about the ways out of the loop, which is the part that makes loop residency
+dangerous in the general case.
+
+Then the stores that nothing reads are dropped, one member at a time:
+`fpWebEntry` marks a member as needing its home only if something reads it
+outside the interval, or reads it inside through the GPR path. A member that
+only the web's own SSE instructions ever read is not stored at all. Every place
+that can still fall back to the GPR spelling calls `fpWebRepair` on its sources
+first, which writes the home the fallback is about to read, so dropping the
+store costs speed on that path and never correctness. There are three:
+`.fadd`..`.fdiv` when `fpEmitArith` declines, `.copy` when `fpWebCopy`
+declines, and a `.fcmp_*` when `fpEmitCompare` declines. The last one is easy
+to miss, because `emitUcomisdFromGprs` does not look like a floating-point
+path, and it was missed: both of its call sites now repair, and that was found
+by reading every caller of the function rather than by a failing test. The two
+paths that were checked and need no repair are the deferred-pointer cold
+region, which starts with `fpCacheDropAll`, and `emitPtrColdBody`, which uses
+no xmm at all.
+
+The bench's inner loop, `x = x * 1.0000001 + 0.25; if x > 1000.0 { x = x * 0.5
+} s = s + x`, went from 24 instructions to 10 - and gcc -O2's version of the
+same loop is 11:
+
+```
+mulsd  %xmm15,%xmm11      ; x *= 1.0000001     (pinned constant)
+addsd  %xmm14,%xmm11      ; x += 0.25          (pinned constant)
+ucomisd %xmm13,%xmm11     ; x > 1000.0         (pinned constant, fused branch)
+jbe    1f
+mulsd  %xmm12,%xmm11      ; x *= 0.5           (pinned constant)
+1: add $0x1,%r14
+addsd  %xmm11,%xmm10      ; s += x, in place in the web's own register
+movq   %xmm10,%r13        ; the one store that survives: s is read after the loop
+cmp    $0x40,%r14
+jl     top
+```
+
+Both halves are per-function and per-loop, and both are off by default in the
+sense that a single environment variable restores the previous binary
+byte-for-byte:
+
+```
+LIR_NO_FP_PIN=1 LIR_NO_FP_WEB=1 ./zig-out/bin/lir build ... -o /tmp/off
+cmp /tmp/off /tmp/pre_change_binary     # identical
+LIR_NO_FP_WEB=1 ./zig-out/bin/lir build ... -o /tmp/pins_only   # identical to pins-only
+```
+
+Traps found while building this, all of which cost a round:
+
+* A loop is not one block. The bench's inner loop is the interval `[2,5]` of an
+  eight-block function, with the back edge `5 -> 2`; the `jl` to itself in the
+  disassembly is the *latch's own* tail, and reading the loop shape off the
+  disassembly finds a loop that does not exist in the IR. The analysis uses the
+  same interval view of a loop the constant analysis already used: a back edge
+  is a terminator whose target block index is not after its own. * The loads
+  have to hang off the terminator, not off "the last instruction of the block".
+  Integer compare-and-branch fusion consumes the preceding instruction together
+  with `.cond_jump` and continues with `ii += 2`, so a block ending in `cmp;
+  cond_jump` never reaches its last instruction through the ordinary path. The
+  first version emitted no loads at all and the model still marked the pins
+  resident, which reads as an accumulator of exactly `0.0` - a wrong answer,
+  not a missing optimisation. * They also have to go *before* the fused
+  compare, not before the jump: `cmp` and `jcc` only macro-fuse when they are
+  adjacent, and four loads between them cost the preheader its fused branch on
+  every outer iteration. * A pinned or web register must be exempt from
+  `fpCacheAcquire` everywhere in the function, not only inside the loop. The
+  loads are emitted in a predecessor, and the operands of that predecessor's
+  own terminator are resolved after them, so an exemption scoped to the loop
+  lets the branch claim a register the loads have just filled. * A live-range
+  check, not a "the constant is parked for the whole function" check, is what
+  makes a pin loadable in a predecessor: `vreg_start`/`vreg_end` have to cover
+  the tail position of every block that jumps in. The bench's literals are
+  ordinary allocations, not `vreg_keep_const_reg` ones, and the first version
+  found no candidates at all and silently changed nothing. * Residency per vreg
+  cannot work on this IR, which is why the unit is the web. `analyzeFpCache`
+  only treats a value as floating point when it has exactly one definition, and
+  a loop-carried accumulator is redefined on every iteration, so the pass that
+  would have marked it eligible never saw one; the real structure is a set of
+  vregs tied together by copies, and finding it needed a different analysis
+  rather than a looser check. * Stores that nothing reads are not free. The
+  first web implementation wrote every member's home on every definition -
+  correct, and 5.082 ms instead of 4.504 ms, leaving 11% of the loop on the
+  table - because the store is on the dependency chain through the register,
+  unlike the constant loads the pins removed.
+
+Measured, the same protocol as the table above (15 paired rounds, min of 15
+runs each, one core):
+
+| build | `FPB_MS` | inner loop | vs previous row |
+|---|---|---|---|
+| native, pins and webs off | 8.361 | 24 instructions, 4 constant loads, 6 shuttles | - |
+| + pinned loop constants | 8.382 | 20 instructions, 6 shuttles | 0.998x |
+| + loop-carried phi webs | **4.504** | **10 instructions, 1 store** | **1.857x** |
+| C backend, gcc -O2 | 5.250 | 11 instructions | - |
+
+The pins row is the interesting failure. Four loads per iteration disappeared,
+the loop got 17% shorter, and nothing moved: a load whose result is not on the
+dependency chain is free on an out-of-order core, and this loop is entirely
+bound by the chain through its two accumulators. That is why the webs, which
+remove the `movq` that chain is made of, are worth 1.857x while the pins on
+their own were worth nothing at all (0.998x, a hair slower, and consistently
+so). The pins stay in for two reasons: the webs want the literal factors in
+registers too, because without them a web-resident `x` would still reload
+`1.0000001` from its home on every iteration; and a loop with constants but no
+carried values is the one shape where the pins are the whole story.
+
+The same change on the other kernels in this directory, one run each, ratios of
+the printed timings (web build over both switches off):
+
+| file | key | ratio |
+|---|---|---|
+| `linear_bwd_shape.lir` | `SHAPE_MS_STRUCT` | 1.20x |
+| `linear_bwd_shape.lir` | `SHAPE_MS_HOISTED` | 1.12x |
+| `softmax_ce_fusion.lir` | `FUSE_MS_SEPARATE` | 1.07x |
+| `softmax_ce_fusion.lir` | `FUSE_MS_FUSED` | 1.05x |
+| `haib_parts.lir` | `PARTS_MS_STEP_FWD` | 1.04x |
+| `loop_alignment.lir` | `ALIGN_MS_TWO_LEVEL` | 1.04x |
+| `soa_deep_step.lir` | `SOA_STEP_MS` | 0.99x |
+
+Those are single runs, so they are shape rather than size: every computed value
+in every file in this directory is identical with the webs on and off, and the
+one that reads 0.99x is inside the noise this host produces.
+
