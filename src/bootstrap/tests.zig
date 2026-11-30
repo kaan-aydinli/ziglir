@@ -6268,3 +6268,108 @@ test "loop-carried f64 webs hold their value across the back edge" {
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
 }
+
+/// Regression source for a miscompile in the native -O2 emitter: a modulo whose
+/// divisor is a runtime value, inside a function that also gets a small callee
+/// inlined before an early `return`. The divisor used to be homed in rcx for the
+/// hardware `div`, and the inlined fill's store of its 0.0 constant picked rcx as
+/// scratch, so the divisor reached the division-by-zero check as zero and the
+/// program trapped (SIGILL) instead of computing a remainder.
+const mod_divisor_inlined_fill_lir_source =
+    \\// A runtime modulo and an inlined zero-fill share one function body. The divisor
+    \\// used to be homed in rcx so the hardware `div` could read it straight from
+    \\// there, while the fill's store of the 0.0 constant picked rcx as its scratch
+    \\// register: the divisor became zero, and the division-by-zero check trapped
+    \\// where the program should have computed a remainder. Every backend agrees once
+    \\// the emitter's reserved scratch registers stay out of the allocator's hands.
+    \\//
+    \\// The three ingredients all matter, so keep them together: a callee small
+    \\// enough to inline, a `return` before it that makes the inlined body land in the
+    \\// middle of the caller's live ranges, and a modulo whose divisor is a runtime
+    \\// value (a constant divisor takes the magic-number path and never asks for rcx).
+    \\fn zero_buf(out: *f64, n: i64) {
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        out[i] = 0.0
+    \\        i = i + 1
+    \\    }
+    \\}
+    \\
+    \\fn span_embed(span_ptr: *u8, span_len: i64, d_embed: i64, out_emb: *f64, cnt: *i64) {
+    \\    if span_len <= 0 {
+    \\        return
+    \\    }
+    \\    zero_buf(out_emb, d_embed)
+    \\    var i: i64 = 0
+    \\    while i < span_len {
+    \\        let b = (@read_u8(@ptr_add(span_ptr, i)) as i64) & 255
+    \\        let bucket = (b * 7 + i * 3) % d_embed
+    \\        let centered = ((b as f64) - 127.5) / 127.5
+    \\        out_emb[bucket] = out_emb[bucket] + centered
+    \\        i = i + 1
+    \\    }
+    \\    cnt[0] = i
+    \\}
+    \\
+    \\fn main() -> i64 {
+    \\    let n: i64 = 512
+    \\    let buf = @malloc(n) as *u8
+    \\    var k: i64 = 0
+    \\    while k < n {
+    \\        @write_u8(@ptr_add(buf, k), ((k * 37 + 11) % 251) as u8)
+    \\        k = k + 1
+    \\    }
+    \\    let d: i64 = 64
+    \\    let emb = @malloc(d * 8) as *f64
+    \\    let cnt = @malloc(8) as *i64
+    \\    cnt[0] = -1
+    \\    var zi: i64 = 0
+    \\    while zi < d {
+    \\        emb[zi] = 0.0
+    \\        zi = zi + 1
+    \\    }
+    \\    span_embed(buf, n, d, emb, cnt)
+    \\    var acc: f64 = 0.0
+    \\    var q: i64 = 0
+    \\    while q < d {
+    \\        acc = acc + emb[q] * ((q + 1) as f64)
+    \\        q = q + 1
+    \\    }
+    \\    print("CNT=")
+    \\    printInt(cnt[0])
+    \\    print("ACC=")
+    \\    printInt((acc * 1000000000.0) as i64)
+    \\    print("E0=")
+    \\    printInt((emb[0] * 1000000000.0) as i64)
+    \\    print("E7=")
+    \\    printInt((emb[7] * 1000000000.0) as i64)
+    \\    print("E31=")
+    \\    printInt((emb[31] * 1000000000.0) as i64)
+    \\    print("E63=")
+    \\    printInt((emb[63] * 1000000000.0) as i64)
+    \\    @free(buf)
+    \\    @free(emb)
+    \\    @free(cnt)
+    \\    return 0
+    \\}
+;
+
+test "a runtime modulo's divisor survives an inlined zero-fill" {
+    const expected = "CNT=512\nACC=-429764705882\nE0=1317647058\nE7=-501960784\nE31=1188235294\nE63=-733333333\n";
+    const source = mod_divisor_inlined_fill_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "mod_divisor_fill");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<mod_divisor_fill>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}

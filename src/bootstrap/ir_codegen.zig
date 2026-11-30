@@ -2735,20 +2735,21 @@ pub const IRCodegen = struct {
                             }
                         }
                     }
-                } else if ((inst.op == .@"mod" or inst.op == .umod) and
-                    !(inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2]))
-                {
-                    if (inst.dest > 0 and inst.dest < MAX_VREGS and !self.vreg_crosses_call[inst.dest]) {
-                        if (self.vreg_pref_hw_reg[inst.dest] == NO_REG) {
-                            self.vreg_pref_hw_reg[inst.dest] = 2; // RDX for remainder
-                        }
-                    }
-                    if (inst.src2 > 0 and inst.src2 < MAX_VREGS and !self.vreg_crosses_call[inst.src2]) {
-                        if (self.vreg_pref_hw_reg[inst.src2] == NO_REG) {
-                            self.vreg_pref_hw_reg[inst.src2] = 1; // RCX for divisor
-                        }
-                    }
                 }
+                // No hardware preference is recorded for div/mod operands. x86-64
+                // needs the dividend in rax:rdx but takes the divisor from *any*
+                // general register, and the emitter below already moves the divisor
+                // into rcx at the point of use, so homing it in rcx (or the remainder
+                // in rdx) saved at most one mov per operation. What it cost was far
+                // more: rcx and rdx are the emitter's reserved scratch registers
+                // (see ALL_ALLOC_REGS / the scratch note above), and dozens of
+                // emission paths write them unconditionally. A vreg homed in one of
+                // them was therefore silently overwritten anywhere else in the
+                // function - a divisor of `x % d` became 0 after an unrelated
+                // inlined zero-fill wrote its constant through rcx, which traps on
+                // the division-by-zero check instead of computing the remainder.
+                // Keeping rcx/rdx out of the allocator's hands makes that whole
+                // class impossible rather than patching each scratch site.
             }
         }
 
@@ -6171,7 +6172,7 @@ pub const IRCodegen = struct {
                 };
                 self.emitPtrTrapN(ptr_reg, 8);
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = if (ptr_reg == 1) 2 else 1;
+                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
                     self.loadVregToReg(inst.src2, r);
                     break :blk r;
                 };
@@ -6204,7 +6205,7 @@ pub const IRCodegen = struct {
                     self.emitPtrTrapN(11, 8);
                 }
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = if (ptr_reg == 1) 2 else 1;
+                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
                     self.loadVregToReg(inst.src2, r);
                     break :blk r;
                 };

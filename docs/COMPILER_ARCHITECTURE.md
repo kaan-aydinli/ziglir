@@ -90,6 +90,7 @@ Never optimize by assuming signed overflow cannot occur unless the language spec
 - Use a single instruction encoder with checked buffer writes and typed register/operand representations; avoid scattered raw byte emission where possible.
 - Track stack depth and alignment through every control-flow edge. At a merge, incoming stack states must agree.
 - Register allocation must use liveness information and correct spill slots. A virtual register must never alias another live value's storage.
+- The registers the emitter keeps as its own scratch must never be handed to the allocator as a value's home, not even as a hardware preference. An emission sequence that writes one unconditionally cannot know which value it is overwriting: preferring rcx for a modulo's divisor and rdx for its remainder put live values exactly where the store of an unrelated inlined constant wrote, and the divisor reached the division-by-zero check as zero. Where a sequence needs a scratch register, it must pick one that is not currently a home.
 - Validate all branch displacements and relocation ranges before patching. Out-of-range branches must be expanded or rejected, never truncated.
 - Verify function entry/exit paths restore the stack and callee-saved registers.
 - Generate only supported instructions and reject unsupported IR operations rather than emitting placeholders.
