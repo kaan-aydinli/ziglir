@@ -2380,7 +2380,16 @@ pub const IRCodegen = struct {
                         abs_cand_pos[as.dest] = pos;
                     }
                 }
-                if (ii + 1 < blk.inst_count and isCmpOp(inst.op) and (blk.insts[ii + 1].op == .cond_jump or blk.insts[ii + 1].op == .select) and
+                // An FP comparison is admitted here only for the one consumer
+                // the emitter actually fuses, `.cond_jump`. Marking a bool that
+                // the emitter goes on to materialise anyway leaves it with no
+                // register and no home to be stored to, which is how the first
+                // version of this condition - copied from the integer case,
+                // where `.select` is fused too - corrupted the value. The
+                // single-use scan below is what makes this agree with the
+                // emitter's own `vreg_last_use[dest] == pos + 1` test.
+                const fp_branch_fuse = isFpBranchFusable(inst.op) and blk.insts[ii + 1].op == .cond_jump;
+                if (ii + 1 < blk.inst_count and (isCmpOp(inst.op) or fp_branch_fuse) and (blk.insts[ii + 1].op == .cond_jump or blk.insts[ii + 1].op == .select) and
                     inst.dest > 0 and inst.dest < MAX_VREGS and blk.insts[ii + 1].src1 == inst.dest and
                     self.vreg_def_cnt[inst.dest] == 1)
                 {
@@ -3142,6 +3151,45 @@ pub const IRCodegen = struct {
         self.emit8(0x0F);
         self.emit8(0x2E);
         self.emitModRM(3, a, b);
+    }
+
+    /// The comparison the SSE cache cannot serve: both operands are moved into
+    /// xmm0/xmm1 from their GPR homes and compared there. xmm0 and xmm1 are the
+    /// emitter's scratch and the cache only ever holds xmm4..xmm15, so this
+    /// cannot disturb a cached value.
+    fn emitUcomisdFromGprs(self: *IRCodegen, inst: IRInst) void {
+        const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+            self.loadVregToReg(inst.src1, 0);
+            break :blk 0;
+        };
+        const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
+            self.loadVregToReg(inst.src2, 1);
+            break :blk 1;
+        };
+        // movq xmm0, s1_reg; movq xmm1, s2_reg
+        self.emit8(0x66);
+        self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emit8(0xC0 | (s1_reg & 7));
+        self.emit8(0x66);
+        self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emit8(0xC8 | (s2_reg & 7));
+        if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
+            // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
+            self.emit8(0x66);
+            self.emit8(0x0F);
+            self.emit8(0x2E);
+            self.emit8(0xC8);
+        } else {
+            // ucomisd xmm0, xmm1
+            self.emit8(0x66);
+            self.emit8(0x0F);
+            self.emit8(0x2E);
+            self.emit8(0xC1);
+        }
     }
 
     /// Frame displacement of a spill slot, shared with loadSlotToReg so the two
@@ -4069,8 +4117,9 @@ pub const IRCodegen = struct {
             ir_fn.param_count > 0 and ir_fn.param_count <= 6 and ir_fn.block_count >= 3;
 
         // The shrink state is strictly per function and MUST be cleared here,
-        // unconditionally. The two emitters that act on it (compileFusedCmpBranch
-        // and the .cond_jump arm below) decide purely from
+        // unconditionally. The three emitters that act on it (emitFusedBranchTail,
+        // which both fused compare-and-branch paths share, and the .cond_jump arm
+        // below) decide purely from
         // `cur_shrink_shared and cur_bi == 0`; they have no visibility into
         // `can_shrink`. Until this reset the fields were written only on the
         // can_shrink path, so every function that could not shrink inherited the
@@ -4690,6 +4739,23 @@ pub const IRCodegen = struct {
                         continue;
                     }
 
+                    // Same fusion for the floating-point comparisons whose truth
+                    // is one condition code, which is where the inner loops of
+                    // the training kernels spend their compare.
+                    if (isFpBranchFusable(inst.op) and next_inst.op == .cond_jump and
+                        inst.dest != 0 and next_inst.src1 == inst.dest and
+                        inst.dest < MAX_VREGS and self.vreg_def_cnt[inst.dest] == 1 and
+                        self.vreg_last_use[inst.dest] == cur_pos + 1)
+                    {
+                        // fpEmitCompare releases an operand at its last use and
+                        // reads the position from cur_inst_pos, which the loop
+                        // only assigns further down, just before compileIRInst.
+                        self.cur_inst_pos = cur_pos;
+                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
+                        ii += 2;
+                        continue;
+                    }
+
                     // Fused compare + select optimization -> cmp / test; cmovcc
                     //
                     // One compare can feed a whole *run* of selects: that is
@@ -5046,6 +5112,32 @@ pub const IRCodegen = struct {
         };
     }
 
+    /// The floating-point comparisons whose truth is a single condition code,
+    /// in the encoding `emitJccReloc` takes. `ucomisdXmm` has already swapped
+    /// the two "less than" flavours, so `gt` and `lt` are both "above" and `ge`
+    /// and `le` both "above or equal", and both are false when ucomisd reports
+    /// unordered. That is the IEEE behaviour the setcc spelling has, so a fused
+    /// branch and a materialised bool agree on NaN.
+    ///
+    /// `fcmp_eq` and `fcmp_ne` are deliberately absent. Their truth is a
+    /// combination of two flags - equal means ZF set *and* parity clear, because
+    /// the unordered case sets both - which one jcc cannot express, and emitting
+    /// two branches would undo the fallthrough layout the caller depends on.
+    fn isFpBranchFusable(op: IROp) bool {
+        return switch (op) {
+            .fcmp_gt, .fcmp_lt, .fcmp_ge, .fcmp_le => true,
+            else => false,
+        };
+    }
+
+    fn fcmpBranchCc(op: IROp) u8 {
+        return switch (op) {
+            .fcmp_gt, .fcmp_lt => 0x7, // a
+            .fcmp_ge, .fcmp_le => 0x3, // ae
+            else => 0x7,
+        };
+    }
+
     fn swapCmpOp(op: IROp) IROp {
         return switch (op) {
             .cmp_lt => .cmp_gt,
@@ -5116,7 +5208,26 @@ pub const IRCodegen = struct {
 
     fn compileFusedCmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
         const eff_op = self.emitCmpOperands(cmp_inst.op, cmp_inst.src1, cmp_inst.src2);
-        const cc = cmpCc(eff_op);
+        self.emitFusedBranchTail(cmpCc(eff_op), br_inst, cur_bi, fi);
+    }
+
+    /// The floating-point twin of compileFusedCmpBranch. ucomisd already leaves
+    /// the flags the branch needs, so materialising a bool for it costs a setcc,
+    /// a movzx, a store to the vreg home, a reload and a test before the jump -
+    /// five instructions per iteration in a loop that only ever wanted to
+    /// branch, which is most of what separates this emitter's inner loop from
+    /// gcc's. The compare and the branch share one tail with the integer path so
+    /// the two layouts cannot drift apart.
+    fn compileFusedFcmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
+        if (!self.fpEmitCompare(cmp_inst)) self.emitUcomisdFromGprs(cmp_inst);
+        self.emitFusedBranchTail(fcmpBranchCc(cmp_inst.op), br_inst, cur_bi, fi);
+    }
+
+    /// The half of a fused compare-and-branch that depends only on the condition
+    /// code: the shrink-wrapped early return, or the choice between branching on
+    /// the condition and branching on its inverse so that the following block
+    /// stays the fallthrough.
+    fn emitFusedBranchTail(self: *IRCodegen, cc: u8, br_inst: IRInst, cur_bi: u16, fi: u32) void {
         if (self.cur_shrink_shared and cur_bi == 0) {
             const cont_bi = self.cur_shrink_cont_bi;
             if (br_inst.target_block == cont_bi) {
@@ -5778,40 +5889,7 @@ pub const IRCodegen = struct {
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => {
                 // Preferred path: read both operands straight out of the
                 // SSE registers when they are already there, and run ucomisd.
-                if (!self.fpEmitCompare(inst)) {
-                    const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
-                        self.loadVregToReg(inst.src1, 0);
-                        break :blk 0;
-                    };
-                    const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                        self.loadVregToReg(inst.src2, 1);
-                        break :blk 1;
-                    };
-                    // movq xmm0, s1_reg; movq xmm1, s2_reg
-                    self.emit8(0x66);
-                    self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
-                    self.emit8(0x0F);
-                    self.emit8(0x6E);
-                    self.emit8(0xC0 | (s1_reg & 7));
-                    self.emit8(0x66);
-                    self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
-                    self.emit8(0x0F);
-                    self.emit8(0x6E);
-                    self.emit8(0xC8 | (s2_reg & 7));
-                    if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
-                        // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
-                        self.emit8(0x66);
-                        self.emit8(0x0F);
-                        self.emit8(0x2E);
-                        self.emit8(0xC8);
-                    } else {
-                        // ucomisd xmm0, xmm1
-                        self.emit8(0x66);
-                        self.emit8(0x0F);
-                        self.emit8(0x2E);
-                        self.emit8(0xC1);
-                    }
-                }
+                if (!self.fpEmitCompare(inst)) self.emitUcomisdFromGprs(inst);
                 switch (inst.op) {
                     .fcmp_eq => {
                         self.emit8(0x0F);

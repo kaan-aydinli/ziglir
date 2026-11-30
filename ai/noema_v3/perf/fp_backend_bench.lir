@@ -39,15 +39,20 @@
 //
 //   | build                              | FPB_MS | vs C backend |
 //   | ---------------------------------- | ------ | ------------ |
-//   | build                              | FPB_MS | vs C backend |
-//   | native, f64 in GPR vregs (before)  |  11.54 | 2.53x slower |
-//   | native, f64 SSE register cache     |   8.67 | 1.90x slower |
-//   | C backend, gcc -O2                 |   4.56 | 1.00x        |
+//   | build                              | FPB_MS | vs C  | step   |
+//   | native, f64 in GPR vregs (before)  | 11.830 | 2.20x | -      |
+//   | native + f64 SSE register cache    |  8.889 | 1.66x | 1.331x |
+//   | native + fused compare-and-branch  |  8.503 | 1.58x | 1.045x |
+//   | C backend, gcc -O2                 |  5.370 | 1.00x | -      |
 //
-// The two native rows are one compiler and one source apart only by the
+// Medians of 7 paired rounds over all four binaries in one session. The first
+// two native rows are one compiler and one source apart only by the
 // environment: LIR_NO_FP_XMM=1 turns the cache off without a rebuild and
-// reproduces the pre-cache binary byte for byte, so the pair is a clean A/B and
-// the cache is worth 1.33x here.
+// reproduces the pre-cache binary byte for byte, so that pair is a clean A/B.
+// Four interleaved binaries are noisier than two - a dedicated 11-round A/B of
+// the fusion step alone gives 8.547 -> 8.362 ms, 1.022x, faster in 10 of 11
+// rounds - so read this table as the shape of the progress and re-measure any
+// single step against one other binary.
 //
 // The remaining gap is visible in the disassembly of the inner loop: gcc hoists
 // all four literal factors into xmm3..xmm6 outside the loop and keeps both
@@ -57,6 +62,14 @@
 // comparison result as a bool (seta/movzbq/test/jcc) instead of branching
 // straight off the ucomisd flags. Those three are the next passes, in that order
 // of payoff. See README.md.
+//
+// The setcc sequence is gone now: a comparison whose only use is the cond_jump
+// after it branches straight off the ucomisd flags (compileFusedFcmpBranch),
+// which is what the second step above measures. The literal reloads and the
+// accumulator shuttles are what is left, and the disassembly in README.md shows
+// they are the expensive part - the removed setcc/movzbq/test were never on the
+// dependency chain, which is why three instructions out of twenty-six bought
+// two percent.
 //
 // Note on the second one: the accumulators are shuttled partly by design now.
 // Only a vreg with exactly one definition is cacheable, and a loop-carried

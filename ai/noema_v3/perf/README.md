@@ -624,18 +624,26 @@ diff /tmp/fpx_native.txt /tmp/fpx_c.txt && diff /tmp/fpx_native.txt /tmp/fpx_vm.
 
 Measured on this host (Xeon, 2 cores, zig 0.13), medians of 7 paired rounds:
 
-| build | `FPB_MS` | vs C backend |
-|---|---|---|
-| native, f64 in GPR vregs (`LIR_NO_FP_XMM=1`) | 11.54 | 2.53x slower |
-| native, f64 SSE register cache | **8.67** | 1.90x slower |
-| C backend, gcc -O2 | 4.56 | 1.00x |
+Medians of 7 paired rounds over all four binaries, one source
+(`fp_backend_bench.lir`), one host, one session:
 
-Speedup from the cache: **1.33x**. `FPB_ACC` is `1524786305.042896` on all four
-backends, before and after: the cache changed instruction selection, not
-arithmetic. The two native rows come from one compiler and one source, differing
-only in the `LIR_NO_FP_XMM` environment variable, so the pair is a clean A/B; with
-the variable set the emitted binary is byte-identical to the pre-cache compiler's
-output.
+| build | `FPB_MS` | vs C backend | step |
+|---|---|---|---|
+| native, f64 in GPR vregs (`LIR_NO_FP_XMM=1`) | 11.830 | 2.20x slower | - |
+| native + f64 SSE register cache | 8.889 | 1.66x slower | 1.331x |
+| native + fused compare-and-branch | **8.503** | 1.58x slower | 1.045x |
+| C backend, gcc -O2 | 5.370 | 1.00x | - |
+
+Cumulative 1.391x. `FPB_ACC` is `1524786305.042896` and `FPB_RESULT` is `OK` for
+every row: both changes altered instruction selection, not arithmetic. The first
+two native rows come from one compiler and differ only in the `LIR_NO_FP_XMM`
+environment variable, and with the variable set the emitted binary is
+byte-identical to the pre-cache compiler's output, so that pair is a clean A/B.
+
+Four binaries interleaved in one round is noisier than two: a dedicated 11-round
+A/B of the last step alone puts it at 8.547 -> 8.362 ms, **1.022x**, faster in 10
+of 11 rounds. Treat the table as the shape of the progress and the two-binary
+runs as the size of any single step.
 
 ### What `fp_xmm_cache.lir` covers, and why each scenario is there
 
@@ -656,6 +664,7 @@ exact even though `printFloat` only shows ~6 decimals.
 | S7 | values stored into a heap array and read back |
 | S8 | one variable written on both paths of a branch and read after the join, i.e. a multi-definition vreg behind a phi copy |
 | S9 | sixteen live values over twelve registers with two products reading homes a victim overwrote |
+| S10 | a real NaN branched on by all eight comparisons, which is what the fused compare-and-branch changes |
 
 ### Two soundness bugs this probe caught during development
 
@@ -727,3 +736,75 @@ and forced spellings were wrong in the same way. The detector was
 `ai/run_tests.py`'s exact comparison against `.expected`. S8/S9 are regression
 pins for the shapes, and the probe's real power is the cross-backend diff, not
 the in-program comparison.
+
+### Fused floating-point compare-and-branch
+
+`ucomisd` leaves exactly the flags a branch needs, but the emitter used to
+materialise a bool anyway and then test it:
+
+```
+ucomisd %xmm7,%xmm4        ucomisd %xmm7,%xmm4
+seta    %al                jbe     0x401720
+movzbq  %al,%r8
+test    %r8,%r8
+je      0x40172a
+```
+
+`compileFusedFcmpBranch` now emits the right-hand form when a comparison's only
+use is the `cond_jump` that follows it, which is the same test the integer path
+already used (`vreg_def_cnt == 1` and `vreg_last_use == pos + 1`). Both spellings
+share `emitFusedBranchTail`, so the shrink-wrapped early return and the
+fallthrough-preserving choice between `cc` and `cc ^ 1` cannot drift apart
+between the integer and the floating-point paths.
+
+Only `gt`, `ge`, `lt` and `le` are fusable. `ucomisdXmm` swaps the operands of
+the two "less than" flavours, so all four end up as "above" (`ja`) or "above or
+equal" (`jae`), and both are false when ucomisd reports unordered - the IEEE
+behaviour the setcc spelling had. `eq` and `ne` are left alone on purpose: equal
+means ZF set *and* parity clear, because the unordered case sets both, and one
+jcc cannot say that.
+
+Scenario S10 of `fp_xmm_cache.lir` and the `fused fp compare branches keep every
+relation false on NaN` unit test pin the unordered behaviour against a real NaN
+(`@sqrt` of a negative number, read out of a heap slot so no folder sees it): all
+four ordered relations false, `q == q` false, `q != q` true, i.e. `FPX_S10=32.0`.
+
+**The bug this shipped with once.** The register allocator was told to skip the
+bool of any fusable comparison, using the integer path's condition, which also
+admits `.select` as the consumer. The emitter only fuses `.cond_jump`, so an
+`fcmp` feeding a `select` was left with no register *and* no home: the `setcc`
+result was stored through `storeRegToVreg` into a slot the allocator had never
+assigned. `FPX_S3` came out 1530.875 instead of 1528.3125 - and, as with the two
+cache bugs, `FPX_MISMATCH` stayed 0 because the cached and forced spellings were
+wrong in the same way. Only the cross-backend diff saw it. The allocator
+condition now names the one consumer the emitter actually fuses.
+
+**What the fusion is worth, and what it is not.** Eleven paired rounds with the
+order alternated, same source and same host: 8.362 ms against 8.547 ms for the
+emitter before it, 1.022x, with the fused build faster in 10 of the 11 rounds
+and the two spreads barely overlapping (8.524-8.612 against 8.323-8.574). That is smaller than removing three of the loop's
+twenty-six instructions suggests, and the disassembly says why: the instructions
+that disappeared were never on the dependency chain. What is still there, per
+iteration, is
+
+```
+movq   %r15,%xmm4          a loop-carried value coming back from its GPR home
+movsd  -0x38(%rbp),%xmm5   a literal factor reloaded every iteration
+mulsd  %xmm5,%xmm4
+movq   %rsi,%xmm6          another literal
+addsd  %xmm6,%xmm4
+movq   %xmm4,%r10          written through to the home, because it is escaped
+movq   %rdi,%xmm7          a third literal
+ucomisd %xmm7,%xmm4
+jbe    ...
+movq   %r10,%xmm4          and read straight back again
+```
+
+Six GPR-to-xmm round trips and three literal reloads, all serialised through the
+accumulator. gcc's inner loop is eleven instructions because it keeps the four
+literal factors in xmm3..xmm6 outside the loop and both accumulators in xmm
+across the back edge. So the remaining gap is not instruction count, it is that
+this emitter has no floating-point register that survives a back edge: every
+loop-carried f64 lives in a GPR home and pays two `movq` per use. That is the
+next pass, and it needs a real FP register assignment across blocks rather than
+another peephole.

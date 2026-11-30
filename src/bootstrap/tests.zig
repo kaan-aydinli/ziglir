@@ -6131,3 +6131,51 @@ test "fp cache across a conditional float literal stays bit-exact" {
     try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
     try std.testing.expectEqualStrings(expected, vm_res.stdout);
 }
+
+// Every comparison below is branched on, not stored, so this is the path the
+// fused floating-point compare-and-branch takes: ucomisd leaves the flags and
+// the jump reads them directly instead of a setcc/movzx/test sequence. @sqrt of
+// a negative number is the one NaN this language produces without trapping, and
+// the value has to come out of a heap slot so no constant folder sees it. All
+// four ordered relations must be false on NaN, `q == q` false and `q != q` true,
+// which is what the materialised-bool spelling gave before the fusion.
+const fp_fused_branch_nan_lir_source =
+    \\fn main() -> i64 {
+    \\    let p = @malloc(8) as *f64
+    \\    p[0] = 0.0 - 1.0
+    \\    let q = @sqrt(p[0])
+    \\    var hit: f64 = 0.0
+    \\    if q < 1.0 { hit = hit + 1.0 }
+    \\    if q <= 1.0 { hit = hit + 2.0 }
+    \\    if q > 1.0 { hit = hit + 4.0 }
+    \\    if q >= 1.0 { hit = hit + 8.0 }
+    \\    if q == q { hit = hit + 16.0 }
+    \\    if q != q { hit = hit + 32.0 }
+    \\    if q < q { hit = hit + 64.0 }
+    \\    if q >= q { hit = hit + 128.0 }
+    \\    print("NAN_HIT=") printFloat(hit) println("")
+    \\    print("Q=") printFloat(q) println("")
+    \\    @free(p as *u8)
+    \\    return 0
+    \\}
+;
+
+test "fused fp compare branches keep every relation false on NaN" {
+    const expected = "NAN_HIT=32.0\nQ=nan\n";
+    const source = fp_fused_branch_nan_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_fused_nan");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_fused_nan>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}

@@ -28,7 +28,8 @@
 // an op the cache does not implement (integer cast, sqrt, fabs, neg), values
 // stored into and loaded back out of a heap array, a loop-carried accumulator
 // that is redefined on every iteration, a variable written on both paths of a
-// branch (S8) and sixteen live values over twelve registers (S9).
+// branch (S8), sixteen live values over twelve registers (S9) and a real NaN
+// branched on by all eight comparisons (S10).
 //
 // S8 and S9 were added after both bugs they catch had already shipped once and
 // S1..S7 still passed: the earlier scenarios only ever define a value once, and
@@ -47,7 +48,8 @@
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=c
 //   ./zig-out/bin/lir run ai/noema_v3/perf/fp_xmm_cache.lir --backend=vm
 //
-// Keys printed: FPX_S1..FPX_S9 (each CACHED and FORCED), FPX_MISMATCH, FPX_RESULT.
+// Keys printed: FPX_S1..FPX_S10 (each CACHED and FORCED), FPX_MISMATCH,
+// FPX_RESULT.
 
 // Pushes one f64 through a call boundary. A call clobbers every xmm register and
 // reads its argument from a GPR, so anything that goes through here cannot stay
@@ -439,6 +441,48 @@ fn fpx_s9_forced(p: *f64, dst: *f64) -> f64 {
     return s1 + s2 + s3 + s4 + m1 + m2 + m3
 }
 
+// ---- S10: a real NaN, and every comparison branched on rather than stored.
+// @sqrt of a negative number is the one NaN this language can produce without a
+// trap. The fused compare-and-branch path in the emitter turns `gt`/`ge`/`lt`/
+// `le` straight into ja/jae/jbe/jb off the ucomisd flags, so this is the
+// scenario that pins their unordered behaviour: all four have to be false, `q ==
+// q` false and `q != q` true, which is what the setcc spelling they replaced
+// gave. FPX_S10 must be 32.0 on every backend.
+fn fpx_s10_cached(p: *f64) -> f64 {
+    let q = @sqrt(p[0] * 0.0 - 1.0)
+    var hit: f64 = 0.0
+    if q < 1.0 { hit = hit + 1.0 }
+    if q <= 1.0 { hit = hit + 2.0 }
+    if q > 1.0 { hit = hit + 4.0 }
+    if q >= 1.0 { hit = hit + 8.0 }
+    if q == q { hit = hit + 16.0 }
+    if q != q { hit = hit + 32.0 }
+    if q < q { hit = hit + 64.0 }
+    if q >= q { hit = hit + 128.0 }
+    // Not `hit + q * 0.0`: NaN times anything is NaN, and NaN != NaN, so the
+    // scenario would report a mismatch against itself on every backend.
+    return hit
+}
+
+fn fpx_s10_forced(p: *f64, b: *f64) -> f64 {
+    b[7] = @sqrt(p[0] * 0.0 - 1.0)
+    let q = b[7]
+    var hit: f64 = 0.0
+    b[8] = 0.0
+    if q < 1.0 { b[8] = b[8] + 1.0 }
+    if q <= 1.0 { b[8] = b[8] + 2.0 }
+    if q > 1.0 { b[8] = b[8] + 4.0 }
+    if q >= 1.0 { b[8] = b[8] + 8.0 }
+    if q == q { b[8] = b[8] + 16.0 }
+    if q != q { b[8] = b[8] + 32.0 }
+    if q < q { b[8] = b[8] + 64.0 }
+    if q >= q { b[8] = b[8] + 128.0 }
+    hit = b[8]
+    // Not `hit + q * 0.0`: NaN times anything is NaN, and NaN != NaN, so the
+    // scenario would report a mismatch against itself on every backend.
+    return hit
+}
+
 fn main() -> i64 {
     let p = @malloc(64 * 8) as *f64
     let b = @malloc(16 * 8) as *f64
@@ -511,6 +555,13 @@ fn main() -> i64 {
     print("FPX_S9_CACHED=") printFloat(s9c) println("")
     print("FPX_S9_FORCED=") printFloat(s9f) println("")
     if s9c != s9f { bad = bad + 1 }
+
+    let s10c = fpx_s10_cached(p)
+    let s10f = fpx_s10_forced(p, b)
+    print("FPX_S10_CACHED=") printFloat(s10c) println("")
+    print("FPX_S10_FORCED=") printFloat(s10f) println("")
+    if s10c != s10f { bad = bad + 1 }
+    if s10c != 32.0 { bad = bad + 1 }
 
     print("FPX_MISMATCH=") printInt(bad) println("")
     if bad != 0 {
