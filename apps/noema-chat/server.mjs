@@ -260,6 +260,118 @@ async function resolveSelector(selector) {
 // LIR execution
 // ---------------------------------------------------------------------------------------------
 
+const lirBuildTimeoutMs = intEnv('NOEMA_V3_LIR_BUILD_TIMEOUT_MS', 180000);
+
+/// Find out whether this host can execute a compiled ELF, by compiling and
+/// running a one-line program inside the private work directory. `'compiled'`
+/// means LIR programs are built once and spawned directly; `'vm'` means they all
+/// go through `lir run --backend=vm`, as before. `NOEMA_V3_LIR_BACKEND` pins the
+/// answer for a host where the probe itself cannot run, and an unrecognised value
+/// aborts startup instead of silently picking a backend.
+async function probeCompiledLir() {
+  const forced = process.env.NOEMA_V3_LIR_BACKEND;
+  if (forced !== undefined && forced !== '') {
+    if (forced === 'compiled' || forced === 'vm') return forced;
+    throw new Error(`NOEMA_V3_LIR_BACKEND must be 'compiled' or 'vm' (got '${forced}')`);
+  }
+  // The zero-dependency ELF emitter targets x86_64-linux; on any other host the
+  // native backend produces something this process cannot exec.
+  if (process.platform !== 'linux' || process.arch !== 'x64') return 'vm';
+  const source = path.join(workDir, 'lir-native-probe.lir');
+  const binary = path.join(workDir, 'lir-native-probe');
+  try {
+    await writeFile(source, 'fn main() {\n    println("PROBE_OK")\n}\n', { mode: 0o600 });
+    await spawnCapture(lir, ['build', source, '-o', binary], { timeoutMs: lirBuildTimeoutMs });
+    const run = await spawnCapture(binary, [], { timeoutMs: 30000 });
+    if (run.stdout.trim() !== 'PROBE_OK') {
+      console.warn(`LIR native probe printed ${JSON.stringify(run.stdout.trim().slice(0, 60))} instead of PROBE_OK; falling back to --backend=vm.`);
+      return 'vm';
+    }
+    return 'compiled';
+  } catch (error) {
+    // The usual cause is a temp directory mounted noexec: the build succeeds and
+    // the spawn fails with EACCES. Neither is fatal, the VM serves every program.
+    console.warn(`LIR native probe failed (${error.message}); falling back to --backend=vm.`);
+    return 'vm';
+  } finally {
+    for (const probeFile of [source, binary]) {
+      try { rmSync(probeFile, { force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
+const lirBackendMode = await probeCompiledLir();
+const compiledLirBinaries = new Map();
+
+/// Compile one LIR program into the private work directory, once, and remember
+/// the promise. Resolves to the binary path, or to null when the program could
+/// not be compiled and the VM has to serve it. It never rejects, so warming the
+/// builds in the background cannot produce an unhandled rejection.
+function compiledLirBinary(source) {
+  let pending = compiledLirBinaries.get(source);
+  if (!pending) {
+    pending = (async () => {
+      const binary = path.join(workDir, `${path.basename(source, '.lir')}.bin`);
+      try {
+        await spawnCapture(lir, ['build', source, '-o', binary], { timeoutMs: lirBuildTimeoutMs });
+        if (await fileSize(binary)) {
+          console.log(`LIR fallback compiled: ${path.basename(source)} -> ${binary}`);
+          return binary;
+        }
+        console.warn(`LIR build produced no binary for ${path.basename(source)}; using --backend=vm for it.`);
+      } catch (error) {
+        console.warn(`LIR build failed for ${path.basename(source)} (${error.message}); using --backend=vm for it.`);
+      }
+      // Drop the failed attempt so a later call can retry it: the usual cause is
+      // memory pressure at startup, not a broken program, and the retry costs one
+      // compile rather than serving every request through the VM forever.
+      compiledLirBinaries.delete(source);
+      return null;
+    })();
+    compiledLirBinaries.set(source, pending);
+  }
+  return pending;
+}
+
+/// How to run one LIR program: the operator's prebuilt binary when it exists,
+/// else the binary compiled once above, else `lir run --backend=vm`. `args` holds
+/// the command's leading arguments, so a call site appends its own program
+/// arguments without caring which of the three spellings it got.
+async function lirProgram(prebuilt, source) {
+  if (prebuilt && await fileSize(prebuilt)) return { command: prebuilt, args: [], mode: 'prebuilt' };
+  if (lirBackendMode === 'compiled') {
+    const binary = await compiledLirBinary(source);
+    if (binary) return { command: binary, args: [], mode: 'compiled' };
+  }
+  return { command: lir, args: ['run', source, '--backend=vm'], mode: 'vm' };
+}
+
+const lirFallbackPrograms = [
+  { prebuilt: null, source: LEGACY_BACKEND_LIR },
+  { prebuilt: BACKEND_NATIVE, source: BACKEND_LIR },
+  { prebuilt: TRAINER_NATIVE, source: TRAINER_LIR },
+];
+
+// Warm the fallback compiles now rather than at the first request, but do not
+// let startup wait for them, and do not run them concurrently: two `lir build`
+// processes at once were OOM-killed on this host (3.9 GB, 2 cores) because
+// compiling these programs peaks around 1.5 GB resident each. So the builds are
+// serialized, and a second pass retries whatever the first one lost. Programs
+// with an operator-supplied binary are skipped, so `zig build` plus the README's
+// two `lir build` commands still take precedence.
+if (lirBackendMode === 'compiled') {
+  const warmLirFallbacks = async () => {
+    for (const pass of [1, 2]) {
+      for (const program of lirFallbackPrograms) {
+        if (program.prebuilt && await fileSize(program.prebuilt)) continue;
+        if (pass === 2 && compiledLirBinaries.has(program.source)) continue;
+        await compiledLirBinary(program.source);
+      }
+    }
+  };
+  warmLirFallbacks().catch(error => console.warn(`LIR fallback warm-up failed: ${error.message}`));
+}
+
 // ---------------------------------------------------------------------------------------------
 // inference accounting: real, per-process measurements (no simulated numbers anywhere)
 // ---------------------------------------------------------------------------------------------
@@ -389,7 +501,8 @@ function spawnCapture(command, args, { input, timeoutMs } = {}) {
 
 async function runLegacyChat(kind, prompt) {
   const input = `${kind}\n${prompt}`;
-  const run = await spawnCapture(lir, ['run', '--backend=vm', LEGACY_BACKEND_LIR], { input, timeoutMs: requestTimeoutMs });
+  const prog = await lirProgram(null, LEGACY_BACKEND_LIR);
+  const run = await spawnCapture(prog.command, prog.args, { input, timeoutMs: requestTimeoutMs });
   const values = parseLegacyEnvelope(run.stdout, run.stderr);
   return values;
 }
@@ -472,11 +585,8 @@ async function runChat(rawSelector, prompt) {
   peakConcurrentRuns = Math.max(peakConcurrentRuns, activeRuns);
   let result;
   try {
-    if (await fileSize(BACKEND_NATIVE)) {
-      result = await spawnCapture(BACKEND_NATIVE, [npg, nv3g], { input, timeoutMs: requestTimeoutMs });
-    } else {
-      result = await spawnCapture(lir, ['run', '--backend=vm', BACKEND_LIR, npg, nv3g], { input, timeoutMs: requestTimeoutMs });
-    }
+    const prog = await lirProgram(BACKEND_NATIVE, BACKEND_LIR);
+    result = await spawnCapture(prog.command, [...prog.args, npg, nv3g], { input, timeoutMs: requestTimeoutMs });
   } finally {
     activeRuns -= 1;
   }
@@ -740,12 +850,8 @@ async function runTrainingJob(corpusPath, version, job) {
   const stdin = `${corpusPath}\n${bridgeCorpus}\n${npgOut}\n${nv3gOut}\n${progressFile}\n${shardOut}\n`;
   job.stage = 0;
   job.stageTotal = 100;
-  let stdout = '';
-  if (await fileSize(TRAINER_NATIVE)) {
-    stdout = (await spawnCapture(TRAINER_NATIVE, [], { input: stdin, timeoutMs: trainingTimeoutMs || undefined })).stdout;
-  } else {
-    stdout = (await spawnCapture(lir, ['run', '--backend=vm', TRAINER_LIR], { input: stdin, timeoutMs: trainingTimeoutMs || undefined })).stdout;
-  }
+  const prog = await lirProgram(TRAINER_NATIVE, TRAINER_LIR);
+  const stdout = (await spawnCapture(prog.command, prog.args, { input: stdin, timeoutMs: trainingTimeoutMs || undefined })).stdout;
   const values = Object.fromEntries(stdout.trim().split(/\r?\n/).slice(1).map(line => {
     const at = line.indexOf('=');
     return at > 0 ? [line.slice(0, at), line.slice(at + 1)] : [line, ''];
@@ -1001,13 +1107,26 @@ async function readShardMeta(filePath) {
   }
 }
 
+/// What `/api/health` reports for one LIR program: `native-x86_64-o2` when a
+/// compiled binary serves it - the operator's prebuilt one, or the fallback
+/// compiled into the private work directory - and `vm` when requests go through
+/// `lir run --backend=vm`. It reads the warm-up result instead of resolving the
+/// program, so a health poll can never start a compile; awaiting an in-flight
+/// build is bounded by that build and reports the truth once it lands.
+async function lirRuntimeLabel(prebuilt, source) {
+  if (prebuilt && await fileSize(prebuilt)) return 'native-x86_64-o2';
+  const pending = compiledLirBinaries.get(source);
+  if (pending && await pending) return 'native-x86_64-o2';
+  return 'vm';
+}
+
 async function healthPayload() {
   const models = await describeModels();
   return {
     ok: true,
     engine: 'LIR · pure-LIR NOEMA v3',
-    runtime: await fileSize(BACKEND_NATIVE) ? 'native-x86_64-o2' : 'vm',
-    trainer: await fileSize(TRAINER_NATIVE) ? 'native-x86_64-o2' : 'vm',
+    runtime: await lirRuntimeLabel(BACKEND_NATIVE, BACKEND_LIR),
+    trainer: await lirRuntimeLabel(TRAINER_NATIVE, TRAINER_LIR),
     maxCorpusRun,
     outputModes: ['noema_v3_weight_generation', 'noema_v3_weight_generation_abstain'],
     // Clients switch on this contract instead of sniffing strings: every v3 reply carries one of
@@ -1164,6 +1283,7 @@ server.listen(port, HOST, () => {
   }
   console.log(`NOEMA v3 backend: ${BACKEND_NATIVE} (fallback LIR: ${BACKEND_LIR})`);
   console.log(`NOEMA v3 trainer: ${TRAINER_NATIVE} (fallback LIR: ${TRAINER_LIR})`);
+  console.log(`LIR fallback: ${lirBackendMode === 'compiled' ? 'each .lir compiled once into the private work dir, then spawned directly' : 'lir run --backend=vm (this host cannot execute a compiled ELF)'}`);
   console.log(`auth: ${authEnabled ? (bearerToken ? 'session cookie + bearer token' : 'session cookie (UI); set NOEMA_CHAT_TOKEN for non-browser API clients') : 'DISABLED via NOEMA_CHAT_AUTH=off'}`);
   console.log(`limits: chat ${rateChatPerWindow}/min, train ${rateTrainPerWindow}/min, api ${rateApiPerWindow}/min, concurrent runs ${maxConcurrentRuns}, upload cap ${maxUploadBytes} bytes, train timeout ${trainingTimeoutMs === 0 ? 'unlimited (explicit)' : `${trainingTimeoutMs}ms`}`);
   console.log(`private work dir: ${workDir} (mode 0700, removed on exit)`);
