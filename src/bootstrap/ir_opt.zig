@@ -5429,17 +5429,73 @@ fn unrollCountedLoops(f: *IRFn) bool {
             w4 += 1;
         }
 
-        // One write-back per loop-carried variable. cur_map holds that variable's
-        // last definition in the unrolled body. Emitting one copy per *definition*
-        // (what this loop used to do) let a later copy overwrite an earlier one,
-        // so a variable could be written with a stale value at loop exit.
+        // One write-back per loop-carried variable: cur_map holds that variable's
+        // last definition in the unrolled body, and its home vreg has to receive
+        // that value before the loop arcs back. The write-backs are a *simultaneous*
+        // assignment, not a sequence - every one of them must read the value its
+        // source vreg held at the end of the body, before any write-back overwrites
+        // it. Emitting them in vreg-index order (what this loop used to do) is wrong
+        // the moment one variable's source is another variable's destination: an
+        // `a = b; b = t` swap, or a longer rotation `t = a; a = b; b = t`, has the
+        // earlier copy clobber the very vreg the later one still has to read, so a
+        // variable lands on a stale value at the loop exit. This is the in-place
+        // update renaming the coalescer's `def_cnt[dst] != 1` guard refuses to hand
+        // us; scheduling the write-backs as a parallel copy is what makes it safe.
+        //
+        // Emit a write-back only once no remaining write-back reads its destination
+        // (then writing it cannot clobber a value still owed). When every remaining
+        // write-back is blocked that way they form a cycle - park one cycle source in
+        // a fresh temporary, which turns the cycle into a chain, and resume.
+        var wb_dest: [64]u16 = undefined;
+        var wb_src: [64]u16 = undefined;
+        var wb_done: [64]bool = undefined;
+        var wb_n: usize = 0;
         for (0..MAX_TRACKED_VREGS) |orig_v| {
             if (orig_v == iv) continue;
             if (!is_loop_carried[orig_v]) continue;
             if (cur_map[orig_v] == orig_v) continue;
-            if (w4 < MAX_INSTS_PER_BLOCK - 2) {
-                f.blocks[b_4x].insts[w4] = .{ .op = .copy, .dest = @intCast(orig_v), .src1 = cur_map[orig_v] };
-                w4 += 1;
+            if (wb_n >= wb_dest.len) break;
+            wb_dest[wb_n] = @intCast(orig_v);
+            wb_src[wb_n] = cur_map[orig_v];
+            wb_done[wb_n] = false;
+            wb_n += 1;
+        }
+        var wb_progress = wb_n > 0;
+        while (wb_progress) {
+            wb_progress = false;
+            var wi: usize = 0;
+            while (wi < wb_n) : (wi += 1) {
+                if (wb_done[wi]) continue;
+                var read_by_other = false;
+                var wj: usize = 0;
+                while (wj < wb_n) : (wj += 1) {
+                    if (wj == wi or wb_done[wj]) continue;
+                    if (wb_src[wj] == wb_dest[wi]) {
+                        read_by_other = true;
+                        break;
+                    }
+                }
+                if (read_by_other) continue;
+                if (w4 < MAX_INSTS_PER_BLOCK - 2) {
+                    f.blocks[b_4x].insts[w4] = .{ .op = .copy, .dest = wb_dest[wi], .src1 = wb_src[wi] };
+                    w4 += 1;
+                }
+                wb_done[wi] = true;
+                wb_progress = true;
+            }
+            if (wb_progress) continue;
+            // Remaining write-backs are on a cycle: save one source to a fresh temp.
+            for (0..wb_n) |wk| {
+                if (wb_done[wk]) continue;
+                if (f.vreg_count + 1 < MAX_TRACKED_VREGS and w4 < MAX_INSTS_PER_BLOCK - 2) {
+                    const t_v: u16 = @intCast(f.vreg_count);
+                    f.vreg_count += 1;
+                    f.blocks[b_4x].insts[w4] = .{ .op = .copy, .dest = t_v, .src1 = wb_src[wk] };
+                    w4 += 1;
+                    wb_src[wk] = t_v;
+                    wb_progress = true;
+                }
+                break;
             }
         }
 
