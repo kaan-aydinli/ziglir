@@ -162,6 +162,9 @@ fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
     }
 
     // 4. Out-of-SSA destruction & final cleanup
+    if (scalarEvolutionClosedForm(f)) {
+        _ = deadCodeElimination(f, .O2);
+    }
     if (hasAnyPhi(f)) {
         destructSSA(f);
     }
@@ -5039,6 +5042,551 @@ fn rotateLoops(f: *IRFn) bool {
     }
 
     return changed;
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// SCALAR EVOLUTION — close-form the linear accumulators of a counted loop
+//
+// `while i < n { a0 += i + b; a1 -= i + b; a3 += (i + b) * 5; i += 1 }`
+// carries three accumulators whose per-iteration addend is an affine function
+// of the induction variable. gcc's scalar evolution recognises this and folds
+// each accumulator into a closed form evaluated once after the loop -
+// Σ_{k=0}^{N-1} (a·(ivinit+k) + B) = a·(N·ivinit + N(N-1)/2) + B·N - so the hot loop
+// stops carrying them at all. On arith_bench's k_imul that is the difference
+// between a six-instruction body and gcc's three.
+//
+// This pass does the same, very conservatively. It only fires on a natural
+// single-exit counted loop whose header holds the `cmp_lt`/`cmp_le iv, limit`
+// and whose induction variable steps by exactly +1, and only on an accumulator
+// that (a) is a header phi initialised in the preheader, (b) is updated once
+// per iteration by `acc = acc ± expr` with `expr` affine in `iv`, (c) is read
+// nowhere else inside the loop, and (d) has its update result feeding only the
+// phi. `expr` affine means it reduces to a·iv + c + Σ coeff·inv over loop-
+// invariant leaves; a multiply is only allowed by a known constant, so i*i or a
+// load or a call in the addend bails out. The non-linear recurrence
+// `a2 = a2*3 + t` is deliberately left in the loop - it has no closed form.
+//
+// OVERFLOW. The accumulator wraps mod 2^64 every iteration, so the closed form
+// must too. Addition and multiplication are ring homomorphisms mod 2^64, so the
+// only hazard is the division in N(N-1)/2: computing N(N-1) first and halving
+// loses the top bit when the product overflows. N and N-1 are consecutive, so
+// one is even and the half is exact - the pass evaluates it as
+// (N>>1)·(N-1) + (N&1)·((N-1)>>1), which equals N(N-1)/2 for every N and never
+// overflows before the halving. N is clamped to max(0, limit-ivinit[+1]) so a loop
+// that never runs leaves the accumulator at its initial value.
+const SCEV_MAX_INV = 4;
+
+const Affine = struct {
+    a: i64 = 0, // coefficient of the induction variable
+    c: i64 = 0, // constant term
+    nv: u8 = 0, // number of loop-invariant vreg terms
+    vv: [SCEV_MAX_INV]u16 = .{0} ** SCEV_MAX_INV,
+    vc: [SCEV_MAX_INV]i64 = .{0} ** SCEV_MAX_INV,
+};
+
+const ScevCtx = struct {
+    f: *const IRFn,
+    iv: u16,
+    in_loop: u128,
+    const_known: *const [MAX_TRACKED_VREGS]bool,
+    const_val: *const [MAX_TRACKED_VREGS]i64,
+    def_blk: *const [MAX_TRACKED_VREGS]i32,
+    def_idx: *const [MAX_TRACKED_VREGS]i32,
+};
+
+fn affineAddTerm(af: *Affine, v: u16, coeff: i64) bool {
+    if (coeff == 0) return true;
+    var k: usize = 0;
+    while (k < af.nv) : (k += 1) {
+        if (af.vv[k] == v) {
+            af.vc[k] = af.vc[k] +% coeff;
+            if (af.vc[k] == 0) {
+                af.nv -= 1;
+                af.vv[k] = af.vv[af.nv];
+                af.vc[k] = af.vc[af.nv];
+            }
+            return true;
+        }
+    }
+    if (af.nv >= SCEV_MAX_INV) return false;
+    af.vv[af.nv] = v;
+    af.vc[af.nv] = coeff;
+    af.nv += 1;
+    return true;
+}
+
+fn analyzeAffine(ctx: *const ScevCtx, v: u16, depth: u8) ?Affine {
+    if (v == 0 or v >= MAX_TRACKED_VREGS) return null;
+    if (depth > 24) return null;
+    if (v == ctx.iv) return Affine{ .a = 1 };
+    if (ctx.const_known[v]) return Affine{ .c = ctx.const_val[v] };
+    const db = ctx.def_blk[v];
+    if (db < 0 or db >= @as(i32, @intCast(ctx.f.block_count))) return null;
+    const dbu: usize = @intCast(db);
+    const inloop = (ctx.in_loop & (@as(u128, 1) << @intCast(dbu))) != 0;
+    if (!inloop) {
+        var af = Affine{};
+        if (!affineAddTerm(&af, v, 1)) return null;
+        return af;
+    }
+    const di = ctx.def_idx[v];
+    if (di < 0) return null;
+    const inst = ctx.f.blocks[dbu].insts[@intCast(di)];
+    if (inst.dest != v) return null;
+    switch (inst.op) {
+        .copy => return analyzeAffine(ctx, inst.src1, depth + 1),
+        .add, .sub => {
+            const x = analyzeAffine(ctx, inst.src1, depth + 1) orelse return null;
+            const y = analyzeAffine(ctx, inst.src2, depth + 1) orelse return null;
+            const sgn: i64 = if (inst.op == .add) 1 else -1;
+            var af = Affine{};
+            af.a = x.a +% sgn *% y.a;
+            af.c = x.c +% sgn *% y.c;
+            var i: usize = 0;
+            while (i < x.nv) : (i += 1) {
+                if (!affineAddTerm(&af, x.vv[i], x.vc[i])) return null;
+            }
+            i = 0;
+            while (i < y.nv) : (i += 1) {
+                if (!affineAddTerm(&af, y.vv[i], sgn *% y.vc[i])) return null;
+            }
+            return af;
+        },
+        .mul => {
+            var kk: i64 = 0;
+            var other: u16 = 0;
+            if (inst.src2 > 0 and inst.src2 < MAX_TRACKED_VREGS and ctx.const_known[inst.src2]) {
+                kk = ctx.const_val[inst.src2];
+                other = inst.src1;
+            } else if (inst.src1 > 0 and inst.src1 < MAX_TRACKED_VREGS and ctx.const_known[inst.src1]) {
+                kk = ctx.const_val[inst.src1];
+                other = inst.src2;
+            } else return null;
+            const x = analyzeAffine(ctx, other, depth + 1) orelse return null;
+            var af = Affine{};
+            af.a = x.a *% kk;
+            af.c = x.c *% kk;
+            var i: usize = 0;
+            while (i < x.nv) : (i += 1) {
+                if (!affineAddTerm(&af, x.vv[i], x.vc[i] *% kk)) return null;
+            }
+            return af;
+        },
+        else => return null,
+    }
+}
+
+/// Appends the closed-form instructions to a buffer, to be prepended to the
+/// loop's unique exit block in order. New vregs are taken from the function.
+const ScevEmit = struct {
+    f: *IRFn,
+    buf: [192]IRInst = undefined,
+    n: usize = 0,
+
+    fn ok(self: *const ScevEmit, need: usize) bool {
+        return self.n + need <= self.buf.len and self.f.vreg_count + need + 8 < MAX_TRACKED_VREGS;
+    }
+    fn vreg(self: *ScevEmit) u16 {
+        const v: u16 = @intCast(self.f.vreg_count);
+        self.f.vreg_count += 1;
+        return v;
+    }
+    fn bin(self: *ScevEmit, op: IROp, s1: u16, s2: u16) u16 {
+        const d = self.vreg();
+        self.buf[self.n] = .{ .op = op, .dest = d, .src1 = s1, .src2 = s2 };
+        self.n += 1;
+        return d;
+    }
+    fn konst(self: *ScevEmit, val: i64) u16 {
+        const d = self.vreg();
+        self.buf[self.n] = .{ .op = .const_int, .dest = d, .imm = val };
+        self.n += 1;
+        return d;
+    }
+    fn sel(self: *ScevEmit, cond: u16, tv: u16, fv: u16) u16 {
+        const d = self.vreg();
+        self.buf[self.n] = .{ .op = .select, .dest = d, .src1 = cond, .src2 = tv, .arg_count = 1 };
+        self.buf[self.n].args[0] = fv;
+        self.n += 1;
+        return d;
+    }
+};
+
+fn scalarEvolutionClosedForm(f: *IRFn) bool {
+    if (std.process.hasEnvVarConstant("LIR_NO_SCEV")) return false;
+    var changed = false;
+    var outer: u32 = 0;
+    while (outer < 8) : (outer += 1) {
+        if (f.block_count < 2 or f.block_count > 128) break;
+        if (f.vreg_count + 96 >= MAX_TRACKED_VREGS) break;
+        var cfg: CFGInfo = undefined;
+        buildCFGInfo(f, &cfg);
+        if (cfg.pred_overflow) break;
+        var def_count: [MAX_TRACKED_VREGS]u16 = undefined;
+        isSingleDefVregTable(f, &def_count);
+        var const_known: [MAX_TRACKED_VREGS]bool = .{false} ** MAX_TRACKED_VREGS;
+        var const_val: [MAX_TRACKED_VREGS]i64 = .{0} ** MAX_TRACKED_VREGS;
+        var def_blk: [MAX_TRACKED_VREGS]i32 = .{-1} ** MAX_TRACKED_VREGS;
+        var def_idx: [MAX_TRACKED_VREGS]i32 = .{-1} ** MAX_TRACKED_VREGS;
+        for (0..f.block_count) |bi| {
+            for (0..f.blocks[bi].inst_count) |ii| {
+                const inst = f.blocks[bi].insts[ii];
+                const d = inst.dest;
+                if (d > 0 and d < MAX_TRACKED_VREGS and def_count[d] == 1 and inst.op != .phi) {
+                    def_blk[d] = @intCast(bi);
+                    def_idx[d] = @intCast(ii);
+                    if (inst.op == .const_int) {
+                        const_known[d] = true;
+                        const_val[d] = inst.imm;
+                    }
+                }
+            }
+        }
+        var did = false;
+        for (0..f.block_count) |u_usize| {
+            if (did) break;
+            const u: u16 = @intCast(u_usize);
+            var succs: [2]u16 = undefined;
+            const sc = getSuccs(&f.blocks[u], &succs);
+            for (0..sc) |si| {
+                const h = succs[si];
+                if (h >= f.block_count or !dominates(&cfg, h, u)) continue;
+                if (scevTransformLoop(f, h, u, &cfg, &def_count, &const_known, &const_val, &def_blk, &def_idx)) {
+                    did = true;
+                    changed = true;
+                }
+                if (did) break;
+            }
+        }
+        if (!did) break;
+    }
+    return changed;
+}
+
+fn scevTransformLoop(
+    f: *IRFn,
+    h: u16,
+    u: u16,
+    cfg: *const CFGInfo,
+    def_count: *const [MAX_TRACKED_VREGS]u16,
+    const_known: *const [MAX_TRACKED_VREGS]bool,
+    const_val: *const [MAX_TRACKED_VREGS]i64,
+    def_blk: *const [MAX_TRACKED_VREGS]i32,
+    def_idx: *const [MAX_TRACKED_VREGS]i32,
+) bool {
+    // Natural loop blocks via reverse DFS from the latch stopping at the header.
+    var in_loop: u128 = (@as(u128, 1) << @intCast(h)) | (@as(u128, 1) << @intCast(u));
+    var work: [MAX_BLOCKS_PER_FN]u16 = undefined;
+    var wlen: usize = 0;
+    if (u != h) {
+        work[0] = u;
+        wlen = 1;
+    }
+    while (wlen > 0) {
+        wlen -= 1;
+        const cur = work[wlen];
+        for (0..cfg.pred_cnt[cur]) |pi| {
+            const p = cfg.preds[cur][pi];
+            if ((in_loop & (@as(u128, 1) << @intCast(p))) == 0) {
+                in_loop |= (@as(u128, 1) << @intCast(p));
+                work[wlen] = p;
+                wlen += 1;
+            }
+        }
+    }
+    // Unique non-loop preheader ending in `jump h`.
+    var non_loop_preds: u16 = 0;
+    var preheader: u16 = 0xFFFF;
+    for (0..cfg.pred_cnt[h]) |pi| {
+        const p = cfg.preds[h][pi];
+        if ((in_loop & (@as(u128, 1) << @intCast(p))) == 0) {
+            non_loop_preds += 1;
+            preheader = p;
+        }
+    }
+    if (non_loop_preds != 1 or preheader >= f.block_count) return false;
+    const pb = &f.blocks[preheader];
+    if (pb.inst_count == 0) return false;
+    if (pb.insts[pb.inst_count - 1].op != .jump or pb.insts[pb.inst_count - 1].target_block != h) return false;
+
+    const hb = &f.blocks[h];
+    if (hb.inst_count < 2) return false;
+    const hterm = hb.insts[hb.inst_count - 1];
+    if (hterm.op != .cond_jump) return false;
+    const hcmp = hb.insts[hb.inst_count - 2];
+    if ((hcmp.op != .cmp_lt and hcmp.op != .cmp_le) or hcmp.dest == 0 or hcmp.dest != hterm.src1) return false;
+    const cmp_le = hcmp.op == .cmp_le;
+    // Exactly one continue target (in loop) and one exit target (out of loop).
+    var exit_b: u16 = 0xFFFF;
+    var cont_b: u16 = 0xFFFF;
+    for ([2]u16{ hterm.target_block, hterm.alt_block }) |tb| {
+        if (tb >= f.block_count) return false;
+        if ((in_loop & (@as(u128, 1) << @intCast(tb))) != 0) {
+            if (cont_b != 0xFFFF) return false;
+            cont_b = tb;
+        } else {
+            if (exit_b != 0xFFFF) return false;
+            exit_b = tb;
+        }
+    }
+    if (exit_b == 0xFFFF or cont_b == 0xFFFF) return false;
+    // No other loop block may exit: every non-header loop block ends in a jump
+    // to another loop block (so the iteration count is exactly N).
+    var bi_chk: usize = 0;
+    while (bi_chk < f.block_count) : (bi_chk += 1) {
+        if ((in_loop & (@as(u128, 1) << @intCast(bi_chk))) == 0) continue;
+        if (bi_chk == h) continue;
+        const blk = &f.blocks[bi_chk];
+        if (blk.inst_count == 0) return false;
+        const t = blk.insts[blk.inst_count - 1];
+        if (t.op != .jump or t.target_block >= f.block_count) return false;
+        if ((in_loop & (@as(u128, 1) << @intCast(t.target_block))) == 0) return false;
+    }
+
+    // Induction variable: a header phi stepped by +1 in the latch, compared
+    // `iv <(=) limit` with both ivinit and limit loop-invariant.
+    var iv: u16 = 0;
+    var ivinit: u16 = 0;
+    for (0..hb.inst_count) |ii| {
+        const inst = hb.insts[ii];
+        if (inst.op != .phi or inst.arg_count != 2) continue;
+        var got_pre = false;
+        var got_lat = false;
+        var pre_v: u16 = 0;
+        var lat_v: u16 = 0;
+        for (0..2) |k| {
+            if (inst.phi_blocks[k] == preheader) {
+                got_pre = true;
+                pre_v = inst.args[k];
+            } else if (inst.phi_blocks[k] == u) {
+                got_lat = true;
+                lat_v = inst.args[k];
+            }
+        }
+        if (!got_pre or !got_lat) continue;
+        if (lat_v == 0 or lat_v >= MAX_TRACKED_VREGS) continue;
+        if (def_blk[lat_v] < 0 or @as(u32, @intCast(def_blk[lat_v])) != u) continue;
+        const li = f.blocks[u].insts[@intCast(def_idx[lat_v])];
+        if (li.op != .add or li.dest != lat_v) continue;
+        var step_ok = false;
+        if (li.src1 == inst.dest and li.src2 < MAX_TRACKED_VREGS and const_known[li.src2] and const_val[li.src2] == 1) step_ok = true;
+        if (li.src2 == inst.dest and li.src1 < MAX_TRACKED_VREGS and const_known[li.src1] and const_val[li.src1] == 1) step_ok = true;
+        if (!step_ok) continue;
+        if (hcmp.src1 != inst.dest) continue;
+        const lim = hcmp.src2;
+        if (lim == 0 or lim == inst.dest or lim >= MAX_TRACKED_VREGS) continue;
+        if (def_blk[lim] < 0) continue;
+        if ((in_loop & (@as(u128, 1) << @intCast(def_blk[lim]))) != 0) continue;
+        if (pre_v == 0 or pre_v >= MAX_TRACKED_VREGS) continue;
+        if (def_blk[pre_v] < 0) continue;
+        if ((in_loop & (@as(u128, 1) << @intCast(def_blk[pre_v]))) != 0) continue;
+        iv = inst.dest;
+        ivinit = pre_v;
+        break;
+    }
+    if (iv == 0) return false;
+    const limit = hcmp.src2;
+
+    var ctx = ScevCtx{
+        .f = f,
+        .iv = iv,
+        .in_loop = in_loop,
+        .const_known = const_known,
+        .const_val = const_val,
+        .def_blk = def_blk,
+        .def_idx = def_idx,
+    };
+
+    // Collect candidate accumulators.
+    var acc_phi: [8]u16 = undefined;
+    var acc_init: [8]u16 = undefined;
+    var acc_next: [8]u16 = undefined;
+    var acc_next_blk: [8]u16 = undefined;
+    var acc_is_sub: [8]bool = undefined;
+    var acc_aff: [8]Affine = undefined;
+    var acc_phi_idx: [8]u16 = undefined;
+    var nacc: usize = 0;
+    for (0..hb.inst_count) |ii| {
+        if (nacc >= acc_phi.len) break;
+        const inst = hb.insts[ii];
+        if (inst.op != .phi or inst.arg_count != 2) continue;
+        const acc = inst.dest;
+        if (acc == 0 or acc == iv) continue;
+        var got_pre = false;
+        var got_lat = false;
+        var pre_v: u16 = 0;
+        var lat_v: u16 = 0;
+        for (0..2) |k| {
+            if (inst.phi_blocks[k] == preheader) {
+                got_pre = true;
+                pre_v = inst.args[k];
+            } else if (inst.phi_blocks[k] == u) {
+                got_lat = true;
+                lat_v = inst.args[k];
+            }
+        }
+        if (!got_pre or !got_lat) continue;
+        if (pre_v == 0 or pre_v >= MAX_TRACKED_VREGS or def_blk[pre_v] < 0) continue;
+        if ((in_loop & (@as(u128, 1) << @intCast(def_blk[pre_v]))) != 0) continue; // init invariant
+        if (lat_v == 0 or lat_v >= MAX_TRACKED_VREGS or def_blk[lat_v] < 0) continue;
+        if ((in_loop & (@as(u128, 1) << @intCast(def_blk[lat_v]))) == 0) continue; // next defined in loop
+        const nb: usize = @intCast(def_blk[lat_v]);
+        const ni = f.blocks[nb].insts[@intCast(def_idx[lat_v])];
+        if (ni.dest != lat_v) continue;
+        var is_sub = false;
+        var expr: u16 = 0;
+        if (ni.op == .add and (ni.src1 == acc or ni.src2 == acc)) {
+            expr = if (ni.src1 == acc) ni.src2 else ni.src1;
+        } else if (ni.op == .sub and ni.src1 == acc) {
+            expr = ni.src2;
+            is_sub = true;
+        } else continue;
+        if (expr == 0 or expr == acc) continue;
+        // `acc` must be read nowhere else in the loop, and `lat_v` only by the phi.
+        var safe = true;
+        var bj: usize = 0;
+        while (bj < f.block_count) : (bj += 1) {
+            if (!safe) break;
+            if ((in_loop & (@as(u128, 1) << @intCast(bj))) == 0) continue;
+            for (0..f.blocks[bj].inst_count) |kk| {
+                const o = f.blocks[bj].insts[kk];
+                const is_phi_acc = (bj == h and kk == ii);
+                const is_next = (o.dest == lat_v);
+                if (is_phi_acc or is_next) continue;
+                if (instReadsVreg(o, acc)) {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if (!safe) continue;
+        // lat_v used only by the phi (whole function), and single-def.
+        if (def_count[lat_v] != 1) continue;
+        var lat_uses: u16 = 0;
+        var bj2: usize = 0;
+        while (bj2 < f.block_count) : (bj2 += 1) {
+            for (0..f.blocks[bj2].inst_count) |kk| {
+                if (instReadsVreg(f.blocks[bj2].insts[kk], lat_v)) lat_uses += 1;
+            }
+        }
+        if (lat_uses != 1) continue;
+        const aff = analyzeAffine(&ctx, expr, 0) orelse continue;
+        acc_phi[nacc] = acc;
+        acc_init[nacc] = pre_v;
+        acc_next[nacc] = lat_v;
+        acc_next_blk[nacc] = @intCast(nb);
+        acc_is_sub[nacc] = is_sub;
+        acc_aff[nacc] = aff;
+        acc_phi_idx[nacc] = @intCast(ii);
+        nacc += 1;
+    }
+    if (nacc == 0) return false;
+
+    // Build the closed form into a buffer.
+    var em = ScevEmit{ .f = f };
+    if (!em.ok(40 + nacc * 12)) return false;
+    const c0 = em.konst(0);
+    const c1 = em.konst(1);
+    // N = max(0, limit - ivinit [+1])
+    var nraw = em.bin(.sub, limit, ivinit);
+    if (cmp_le) nraw = em.bin(.add, nraw, c1);
+    const cmpn = em.bin(.cmp_lt, nraw, c0);
+    const nvN = em.sel(cmpn, c0, nraw);
+    // tri = N(N-1)/2 = (N>>1)(N-1) + (N&1)((N-1)>>1)
+    const nm1 = em.bin(.sub, nvN, c1);
+    const h1 = em.bin(.ushr, nvN, c1);
+    const t2 = em.bin(.mul, h1, nm1);
+    const odd = em.bin(.bit_and, nvN, c1);
+    const h2 = em.bin(.ushr, nm1, c1);
+    const t5 = em.bin(.mul, odd, h2);
+    const tri = em.bin(.add, t2, t5);
+    // base = N*ivinit + tri  (ivinit == 0 -> base = tri)
+    var base = tri;
+    if (!(const_known[ivinit] and const_val[ivinit] == 0)) {
+        const ni0 = em.bin(.mul, nvN, ivinit);
+        base = em.bin(.add, ni0, tri);
+    }
+
+    var acc_final: [8]u16 = undefined;
+    for (0..nacc) |ai| {
+        const aff = acc_aff[ai];
+        // aterm = a * base
+        var aterm: u16 = 0;
+        if (aff.a != 0) {
+            if (aff.a == 1) {
+                aterm = base;
+            } else {
+                const ca = em.konst(aff.a);
+                aterm = em.bin(.mul, base, ca);
+            }
+        }
+        // Bv = c + sum vc*vv  (loop-invariant), then BN = Bv * N
+        var bv: u16 = 0;
+        if (aff.c != 0) bv = em.konst(aff.c);
+        for (0..aff.nv) |t| {
+            if (aff.vc[t] == 0) continue;
+            var tv = aff.vv[t];
+            if (aff.vc[t] != 1) {
+                const cvc = em.konst(aff.vc[t]);
+                tv = em.bin(.mul, aff.vv[t], cvc);
+            }
+            bv = if (bv == 0) tv else em.bin(.add, bv, tv);
+        }
+        var bn: u16 = 0;
+        if (bv != 0) bn = em.bin(.mul, bv, nvN);
+        // sum = aterm + bn
+        var sum: u16 = 0;
+        if (aterm != 0 and bn != 0) {
+            sum = em.bin(.add, aterm, bn);
+        } else if (aterm != 0) {
+            sum = aterm;
+        } else if (bn != 0) {
+            sum = bn;
+        }
+        // acc_final = acc_init ± sum
+        if (sum == 0) {
+            acc_final[ai] = acc_init[ai];
+        } else if (acc_is_sub[ai]) {
+            acc_final[ai] = em.bin(.sub, acc_init[ai], sum);
+        } else {
+            acc_final[ai] = em.bin(.add, acc_init[ai], sum);
+        }
+    }
+
+    // Splice the buffer into the front of the exit block.
+    const eb = &f.blocks[exit_b];
+    if (eb.inst_count + em.n > MAX_INSTS_PER_BLOCK) return false;
+    var s: usize = eb.inst_count;
+    while (s > 0) {
+        s -= 1;
+        eb.insts[s + em.n] = eb.insts[s];
+    }
+    for (0..em.n) |k| eb.insts[k] = em.buf[k];
+    eb.inst_count += @intCast(em.n);
+
+    // Replace uses of each accumulator phi outside the loop with its closed
+    // form, then nop the phi and its in-loop update.
+    for (0..nacc) |ai| {
+        const acc = acc_phi[ai];
+        const fin = acc_final[ai];
+        for (0..f.block_count) |bj| {
+            if ((in_loop & (@as(u128, 1) << @intCast(bj))) != 0) continue;
+            for (0..f.blocks[bj].inst_count) |kk| {
+                var o = &f.blocks[bj].insts[kk];
+                if (o.src1 == acc) o.src1 = fin;
+                if (o.src2 == acc) o.src2 = fin;
+                for (0..@min(o.arg_count, o.args.len)) |aq| {
+                    if (o.args[aq] == acc) o.args[aq] = fin;
+                }
+            }
+        }
+        hb.insts[acc_phi_idx[ai]].op = .nop;
+        const nblk = &f.blocks[acc_next_blk[ai]];
+        for (0..nblk.inst_count) |kk| {
+            if (nblk.insts[kk].dest == acc_next[ai]) nblk.insts[kk].op = .nop;
+        }
+    }
+    return true;
 }
 
 fn unrollCountedLoops(f: *IRFn) bool {
