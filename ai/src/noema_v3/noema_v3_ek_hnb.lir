@@ -109,6 +109,15 @@ fn nv3_ek_hnb_arch_hash(cfg: Nv3EkHnbConfig) -> i64 {
     h = @wrapping_mul(h ^ cfg.d_k, 1099511628211)
     h = @wrapping_mul(h ^ cfg.d_h, 1099511628211)
     h = @wrapping_mul(h ^ cfg.conv_k, 1099511628211)
+    // NOTE: n_levels is deliberately NOT folded into the architecture hash yet.
+    // A locked checkpoint (ai/noema_v3/checkpoints/noema_v3_locked.npg3) is
+    // committed and validated by hash; changing the value here would invalidate
+    // it. Depth mismatch is already caught fail-closed by two other checks in
+    // nv3_ckpt validate: the create() guard rejects n_levels != 3 outright, and
+    // a different depth yields a different total_params, which the validator's
+    // n_params != mv.total_params check rejects. Folding depth into the hash is
+    // deferred to the Phase C migration that lifts the guard, where the locked
+    // checkpoint is regenerated and re-verified in the same change.
     return h
 }
 
@@ -140,6 +149,14 @@ fn nv3_sl_g(m: Nv3EkHnbModel, sl: i64) -> *f64 {
 }
 
 fn nv3_ek_hnb_create(cfg: Nv3EkHnbConfig, seed: i64) -> Nv3EkHnbModel {
+    // Fail-closed depth guard. n_levels drives the parameter layout, the router
+    // width and the forward/backward level loops. A depth of 0 or less is
+    // nonsensical; the level loops below are still written for the default
+    // depth, so any other value is rejected loudly here rather than silently
+    // building a mismatched model. This guard is lifted once the forward and
+    // backward passes are generalized over n_levels (Phases B/C).
+    if cfg.n_levels < 1 { panic("nv3_ek_hnb_create: n_levels must be >= 1") }
+    if cfg.n_levels != NV3_DEFAULT_N_LEVELS { panic("nv3_ek_hnb_create: n_levels != 3 not yet supported by fwd/bwd") }
     let d = cfg.d_model
     let dk = cfg.d_k
     let dh = cfg.d_h
