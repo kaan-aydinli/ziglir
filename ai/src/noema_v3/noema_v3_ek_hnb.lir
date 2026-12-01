@@ -734,23 +734,26 @@ fn nv3_ek_hnb_top_fwd_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch,
 }
 
 struct Nv3HierBwdCtx {
+    // Depth-generic backward context. The per-level forward buffers are passed
+    // as the flat allocations the generic forward made (level j lives at
+    // gam_seq[j*t_len], eta_seq[j*t_len], r_seq[j*t_len*d], gate[j*t_len],
+    // sig_seq[j*t_len]); the backward indexes them with @ptr_add + a fresh
+    // scalar offset computed from the loop level, the same native-safe pattern
+    // the forward uses. dfuse_seq is the fusion gradient; the deepest level's
+    // HAIB backward and the descending Router/HAIB chain all run inside
+    // nv3_ek_hnb_hier_bwd over n_levels, so no per-level alias is needed here.
+    n_levels: i64
     x_seq: *f64
     conv_out: *f64
     h0_seq: *f64
     s_seq: *f64
-    r1_seq: *f64
     surprise: *f64
-    gate1: *f64
-    sig2_seq: *f64
-    gate2: *f64
-    gam0_seq: *f64
-    eta0_seq: *f64
-    gam1_seq: *f64
-    eta1_seq: *f64
-    ds_seq: *f64
-    dr1_seq: *f64
-    dgam2: *f64
-    deta2: *f64
+    gam_seq: *f64
+    eta_seq: *f64
+    r_seq: *f64
+    gate: *f64
+    sig_seq: *f64
+    dfuse_seq: *f64
 }
 
 // Exact reverse topological order: Router2 -> Level1 -> Router1 -> Level0 -> Router0 -> Embed/Conv0
@@ -758,108 +761,192 @@ fn nv3_ek_hnb_hier_bwd(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, ctx_in: Nv3HierBw
     var ctx = ctx_in
     let t_len = batch.t_len
     let d = m.cfg.d_model
-    let rs = nv3_sl_p(m, NV3_SL_ROUTER_SC)
-    let grs = nv3_sl_g(m, NV3_SL_ROUTER_SC)
-    let u1 = nv3_sl_p(m, NV3_SL_ROUTER_U1)
-    let u2 = nv3_sl_p(m, NV3_SL_ROUTER_U2)
-    let gu1 = nv3_sl_g(m, NV3_SL_ROUTER_U1)
-    let gu2 = nv3_sl_g(m, NV3_SL_ROUTER_U2)
-
-    let g0_base = nv3_sigmoid(rs[0])
-    let g1_base = nv3_sigmoid(rs[2])
-    let e1_base = nv3_sigmoid(rs[3]) * 1.5
-    let g2_base = nv3_sigmoid(rs[4])
-    let e2_base = nv3_sigmoid(rs[5]) * 1.5
-
-    let dgate1 = @malloc(t_len * 8) as *f64
-    nv3_zero(dgate1, t_len)
-
-    // 1) Router 2 backward (accumulates into ctx.dr1_seq BEFORE Level 1 HAIB backward)
-    var dg2_acc: f64 = 0.0
-    var de2_acc: f64 = 0.0
-    var t: i64 = 0
-    while t < t_len {
-        let g2_t = ctx.gate2[t]
-        let sig2_t = ctx.sig2_seq[t]
-        let g1_t = ctx.gate1[t]
-        dg2_acc = dg2_acc + ctx.dgam2[t] * g2_t
-        de2_acc = de2_acc + ctx.deta2[t] * g2_t
-        let dg2_t = ctx.dgam2[t] * (g2_base - 1.0) + ctx.deta2[t] * e2_base
-        dgate1[t] = dgate1[t] + dg2_t * sig2_t
-        let da2 = (dg2_t * g1_t) * sig2_t * (1.0 - sig2_t)
-        grs[9] = grs[9] + da2 * (ctx.surprise[t] - rs[10])
-        grs[10] = grs[10] - da2 * rs[9]
-        grs[11] = grs[11] + da2
-        var c: i64 = 0
-        while c < d {
-            gu2[c] = gu2[c] + da2 * ctx.r1_seq[t * d + c]
-            ctx.dr1_seq[t * d + c] = ctx.dr1_seq[t * d + c] + da2 * u2[c]
-            c = c + 1
-        }
-        t = t + 1
-    }
-    grs[4] = grs[4] + dg2_acc * g2_base * (1.0 - g2_base)
-    let sig_e2 = nv3_sigmoid(rs[5])
-    grs[5] = grs[5] + de2_acc * 1.5 * sig_e2 * (1.0 - sig_e2)
-
-    // 2) Level 1 HAIB backward -> accumulates into ctx.ds_seq
+    let n = ctx.n_levels
+    let rs = nv3_sl_p(m, nv3_sl_router_sc(n))
+    let grs = nv3_sl_g(m, nv3_sl_router_sc(n))
+    let td = t_len * d
     let dummy_r = @malloc(t_len * d * 8) as *f64
-    let dgam1 = @malloc(t_len * 8) as *f64
-    let deta1 = @malloc(t_len * 8) as *f64
-    let sp1 = Nv3LevelSpec { sl_wk: NV3_SL_L1_WK, sl_wv: NV3_SL_L1_WV, sl_wq: NV3_SL_L1_WQ, gam_seq: ctx.gam1_seq, eta_seq: ctx.eta1_seq, reset_seq: batch.reset_seq, r_out: dummy_r }
-    let gs1 = Nv3LevelGradSpec { dr_seq: ctx.dr1_seq, dx_acc: ctx.ds_seq, dgam_out: dgam1, deta_out: deta1 }
-    nv3_ek_hnb_level_run(m, ctx.s_seq, t_len, sp1, gs1, 1)
 
-    // 3) Router 1 backward -> accumulates into ctx.ds_seq
-    var dg1_acc: f64 = 0.0
-    var de1_acc: f64 = 0.0
-    t = 0
-    while t < t_len {
-        let g1_t = ctx.gate1[t]
-        dg1_acc = dg1_acc + dgam1[t] * g1_t
-        de1_acc = de1_acc + deta1[t] * g1_t
-        let dg1_tot = dgate1[t] + dgam1[t] * (g1_base - 1.0) + deta1[t] * e1_base
-        let da1 = dg1_tot * g1_t * (1.0 - g1_t)
-        grs[6] = grs[6] + da1 * (ctx.surprise[t] - rs[7])
-        grs[7] = grs[7] - da1 * rs[6]
-        grs[8] = grs[8] + da1
-        var c: i64 = 0
-        while c < d {
-            gu1[c] = gu1[c] + da1 * ctx.s_seq[t * d + c]
-            ctx.ds_seq[t * d + c] = ctx.ds_seq[t * d + c] + da1 * u1[c]
-            c = c + 1
-        }
-        t = t + 1
-    }
-    grs[2] = grs[2] + dg1_acc * g1_base * (1.0 - g1_base)
-    let sig_e1 = nv3_sigmoid(rs[3])
-    grs[3] = grs[3] + de1_acc * 1.5 * sig_e1 * (1.0 - sig_e1)
-
-    // 4) Level 0 HAIB + Router 0 backward -> accumulates into dh0_seq
+    // Reverse topological order over the depth: the deepest level's HAIB backward
+    // runs first, then for j = n-1 .. 1 Router j followed by HAIB (j-1), then
+    // Router 0 and the embed/conv backward. At n=3 this is exactly the old
+    // Router2 -> Level1 -> Router1 -> Level0 -> Router0 -> Embed/Conv order.
+    //
+    // Gradient buffers (all indexed with @ptr_add + a fresh scalar offset, the
+    // native-safe pattern; the regalloc mul+add fusion fix makes the non-pow2
+    // level stride correct on native -O1/-O2 too):
+    //   dxacc[j-1] = grad w.r.t. r_j (j = 1..n-1), each seeded with dfuse since
+    //                every r_j feeds the fusion; HAIB_{j+1}'s dx and Router_{j+1}
+    //                accumulate into it before HAIB_j consumes it.
+    //   ds_seq     = dxacc[0], grad w.r.t. s_seq (level 1's input).
+    //   dh0_seq    = grad w.r.t. h0_seq (level 0's input).
+    //   dgam/deta[j] = grad w.r.t. gam_j/eta_j, produced by HAIB_j and consumed
+    //                by Router j (the deepest level's are produced first).
+    //   dgate[j-1]   = the dg_j*sig_j term Router (j+1) hands to Router j.
+    // dxacc[j-1] holds G_j = grad w.r.t. r_j (j = 1..n-1); ds_seq holds G_0 =
+    // grad w.r.t. s_seq (level 1's input, a DISTINCT buffer from grad r_1);
+    // dh0_seq holds grad h0. Each r_j and s_seq feeds the fusion, so each is
+    // seeded with dfuse; the levels' HAIB dx and the routers accumulate in.
+    let dxacc = @malloc((n - 1) * t_len * d * 8) as *f64
+    let ds_seq = @malloc(t_len * d * 8) as *f64
     let dh0_seq = @malloc(t_len * d * 8) as *f64
-    let dr0_seq = @malloc(t_len * d * 8) as *f64
-    let dgam0 = @malloc(t_len * 8) as *f64
-    let deta0 = @malloc(t_len * 8) as *f64
-    nv3_copy(dh0_seq, ctx.ds_seq, t_len * d)
-    nv3_copy(dr0_seq, ctx.ds_seq, t_len * d)
+    let dgam = @malloc(n * t_len * 8) as *f64
+    let deta = @malloc(n * t_len * 8) as *f64
+    let dgate = @malloc(n * t_len * 8) as *f64
+    nv3_zero(dgate, n * t_len)
+    var z: i64 = 0
+    while z < n - 1 {
+        let dz = @ptr_add(dxacc as *u8, z * t_len * d * 8) as *f64
+        nv3_copy(dz, ctx.dfuse_seq, t_len * d)
+        z = z + 1
+    }
+    nv3_copy(ds_seq, ctx.dfuse_seq, t_len * d)
+    // dh0_seq is NOT seeded with dfuse: the grad w.r.t. h0 reaches the fusion
+    // through s_seq (= h0 + r_0), not directly, so dh0 is seeded from the final
+    // ds (grad s_seq) right before the level-0 HAIB backward accumulates into it
+    // - exactly the reference's `nv3_copy(dh0_seq, ds_seq)` before level 0.
 
-    let sp0 = Nv3LevelSpec { sl_wk: NV3_SL_L0_WK, sl_wv: NV3_SL_L0_WV, sl_wq: NV3_SL_L0_WQ, gam_seq: ctx.gam0_seq, eta_seq: ctx.eta0_seq, reset_seq: batch.reset_seq, r_out: dummy_r }
-    let gs0 = Nv3LevelGradSpec { dr_seq: dr0_seq, dx_acc: dh0_seq, dgam_out: dgam0, deta_out: deta0 }
-    nv3_ek_hnb_level_run(m, ctx.h0_seq, t_len, sp0, gs0, 1)
+    // Deepest level (n-1): HAIB backward. Its residual is r_{n-1}, so dr is
+    // G_{n-1} = dxacc[n-2] (= dfuse). Its input is r_{n-2}, so dx accumulates
+    // into G_{n-2} = dxacc[n-3] (or ds_seq when the deepest level is 1).
+    let L = n - 1
+    var x_L = ctx.s_seq
+    if L >= 2 { x_L = @ptr_add(ctx.r_seq as *u8, (L - 1) * t_len * d * 8) as *f64 }
+    let dr_L = @ptr_add(dxacc as *u8, (L - 1) * t_len * d * 8) as *f64
+    var dxo_L = @ptr_add(dxacc as *u8, (L - 1) * t_len * d * 8) as *f64
+    if L >= 2 { dxo_L = @ptr_add(dxacc as *u8, (L - 2) * t_len * d * 8) as *f64 }
+    let gam_L = @ptr_add(ctx.gam_seq as *u8, L * t_len * 8) as *f64
+    let eta_L = @ptr_add(ctx.eta_seq as *u8, L * t_len * 8) as *f64
+    let dgam_L = @ptr_add(dgam as *u8, L * t_len * 8) as *f64
+    let deta_L = @ptr_add(deta as *u8, L * t_len * 8) as *f64
+    let spL = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(L), sl_wv: nv3_sl_lvl_wv(L), sl_wq: nv3_sl_lvl_wq(L), gam_seq: gam_L, eta_seq: eta_L, reset_seq: batch.reset_seq, r_out: dummy_r }
+    let gsL = Nv3LevelGradSpec { dr_seq: dr_L, dx_acc: dxo_L, dgam_out: dgam_L, deta_out: deta_L }
+    nv3_ek_hnb_level_run(m, x_L, t_len, spL, gsL, 1)
 
+    var j: i64 = n - 1
+    while j >= 1 {
+        // Router j backward. Reads dgam_j/deta_j (deepest level from the pre-loop,
+        // otherwise from HAIB j in the previous iteration) and dgate_j (from
+        // Router j+1). Level 1's gate is the router sigmoid itself (gate_0 == 1),
+        // so its pre-activation grad is the plain-sigmoid form; deeper levels
+        // divide the gate product back out. Router 1 accumulates into ds_seq;
+        // deeper routers into dxacc[j-2] (= grad r_{j-1}).
+        let uj = nv3_sl_p(m, nv3_sl_router_u(n, j))
+        let guj = nv3_sl_g(m, nv3_sl_router_u(n, j))
+        let bidx = 2 * j
+        let midx = 2 * n + 3 * (j - 1)
+        let gj_base = nv3_sigmoid(rs[bidx])
+        let ej_base = nv3_sigmoid(rs[bidx + 1]) * 1.5
+        // The router_sc surprise-term gradient slots are read with the multiplier
+        // at rs[midx] and the offset at rs[midx + 1], matching the reference
+        // backward exactly:
+        //   grs[midx]   += da * (surprise - rs[midx + 1])
+        //   grs[midx + 1] -= da * rs[midx]
+        // ra_j/rb_j name the values each accumulation form consumes (ra_j is the
+        // surprise-offset operand, rb_j the multiplier-slot operand); the previous
+        // ra_j = rs[midx] / rb_j = rs[midx + 1] reading put the wrong slot in each
+        // term and broke grs[midx]/grs[midx + 1] (grs[midx + 2] = sum(da) was
+        // unaffected). Verified bit-exact against the reference and by the
+        // ek_hnb_full_grad_fd finite-difference check on all three backends.
+        let ra_j = rs[midx + 1]
+        let rb_j = rs[midx]
+        let gate_j = @ptr_add(ctx.gate as *u8, j * t_len * 8) as *f64
+        let gate_prev = @ptr_add(ctx.gate as *u8, (j - 1) * t_len * 8) as *f64
+        let sig_j = @ptr_add(ctx.sig_seq as *u8, j * t_len * 8) as *f64
+        let dgam_j = @ptr_add(dgam as *u8, j * t_len * 8) as *f64
+        let deta_j = @ptr_add(deta as *u8, j * t_len * 8) as *f64
+        let dgate_j = @ptr_add(dgate as *u8, j * t_len * 8) as *f64
+        let dgate_prev = @ptr_add(dgate as *u8, (j - 1) * t_len * 8) as *f64
+        var xj = ctx.s_seq
+        var dxacc_jm1 = ds_seq
+        if j >= 2 {
+            xj = @ptr_add(ctx.r_seq as *u8, (j - 1) * t_len * d * 8) as *f64
+            dxacc_jm1 = @ptr_add(dxacc as *u8, (j - 2) * t_len * d * 8) as *f64
+        }
+        var dg_acc: f64 = 0.0
+        var de_acc: f64 = 0.0
+        var t: i64 = 0
+        while t < t_len {
+            let gatej_t = gate_j[t]
+            let dgam_t = dgam_j[t]
+            let deta_t = deta_j[t]
+            dg_acc = dg_acc + dgam_t * gatej_t
+            de_acc = de_acc + deta_t * gatej_t
+            var da_j: f64 = 0.0
+            if j == 1 {
+                let dg_tot = dgate_j[t] + dgam_t * (gj_base - 1.0) + deta_t * ej_base
+                da_j = dg_tot * gatej_t * (1.0 - gatej_t)
+            } else {
+                let sigj_t = sig_j[t]
+                let gatep_t = gate_prev[t]
+                let dg_t = dgam_t * (gj_base - 1.0) + deta_t * ej_base
+                dgate_prev[t] = dgate_prev[t] + dg_t * sigj_t
+                da_j = (dg_t * gatep_t) * sigj_t * (1.0 - sigj_t)
+            }
+            grs[midx] = grs[midx] + da_j * (ctx.surprise[t] - ra_j)
+            grs[midx + 1] = grs[midx + 1] - da_j * rb_j
+            grs[midx + 2] = grs[midx + 2] + da_j
+            var c: i64 = 0
+            while c < d {
+                guj[c] = guj[c] + da_j * xj[t * d + c]
+                dxacc_jm1[t * d + c] = dxacc_jm1[t * d + c] + da_j * uj[c]
+                c = c + 1
+            }
+            t = t + 1
+        }
+        grs[bidx] = grs[bidx] + dg_acc * gj_base * (1.0 - gj_base)
+        let sig_e = nv3_sigmoid(rs[bidx + 1])
+        grs[bidx + 1] = grs[bidx + 1] + de_acc * 1.5 * sig_e * (1.0 - sig_e)
+
+        // HAIB Lx backward (Lx = j-1). Its residual is r_Lx, so dr is G_Lx
+        // (dxacc[Lx-1] for Lx>=1; ds_seq for Lx==0). Its input is x_Lx = r_{Lx-1}
+        // (h0 at Lx==0), so dx_acc is G_{Lx-1} (dxacc[Lx-2] for Lx>=2, ds_seq for
+        // Lx==1, dh0_seq for Lx==0). Produces dgam_Lx/deta_Lx for Router Lx (next
+        // iteration, or Router 0 after the loop).
+        let Lx = j - 1
+        var x_in = ctx.h0_seq
+        var dx_out = dh0_seq
+        var dr_Lx = ds_seq
+        if Lx >= 1 {
+            // Level 1's forward input is s_seq (= h0 + r_0), NOT r_0; deeper
+            // levels fold the previous residual r_{Lx-1}. Projecting the wrong
+            // input here corrupts dgam/deta/dx and every weight grad downstream.
+            if Lx == 1 { x_in = ctx.s_seq }
+            if Lx >= 2 { x_in = @ptr_add(ctx.r_seq as *u8, (Lx - 1) * t_len * d * 8) as *f64 }
+            dr_Lx = @ptr_add(dxacc as *u8, (Lx - 1) * t_len * d * 8) as *f64
+            if Lx >= 2 { dx_out = @ptr_add(dxacc as *u8, (Lx - 2) * t_len * d * 8) as *f64 }
+            if Lx == 1 { dx_out = ds_seq }
+        }
+        let gam_Lx = @ptr_add(ctx.gam_seq as *u8, Lx * t_len * 8) as *f64
+        let eta_Lx = @ptr_add(ctx.eta_seq as *u8, Lx * t_len * 8) as *f64
+        let dgam_Lx = @ptr_add(dgam as *u8, Lx * t_len * 8) as *f64
+        let deta_Lx = @ptr_add(deta as *u8, Lx * t_len * 8) as *f64
+        let spx = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(Lx), sl_wv: nv3_sl_lvl_wv(Lx), sl_wq: nv3_sl_lvl_wq(Lx), gam_seq: gam_Lx, eta_seq: eta_Lx, reset_seq: batch.reset_seq, r_out: dummy_r }
+        let gsx = Nv3LevelGradSpec { dr_seq: dr_Lx, dx_acc: dx_out, dgam_out: dgam_Lx, deta_out: deta_Lx }
+        // Level 0's input is h0; seed dh0 from the final ds (grad s_seq) before
+        // the level-0 HAIB backward accumulates the h0 grad into it.
+        if Lx == 0 { nv3_copy(dh0_seq, ds_seq, t_len * d) }
+        nv3_ek_hnb_level_run(m, x_in, t_len, spx, gsx, 1)
+        j = j - 1
+    }
+
+    // Router 0 backward. gate_0 is identically 1 (no surprise modulation), so
+    // there is no sigmoid term - only the base gam0/eta0 grads, which HAIB 0
+    // produced in the last loop iteration.
+    let g0_base = nv3_sigmoid(rs[0])
+    let e0_base = nv3_sigmoid(rs[1]) * 1.5
     var dg0_acc: f64 = 0.0
     var de0_acc: f64 = 0.0
-    t = 0
-    while t < t_len { dg0_acc = dg0_acc + dgam0[t] de0_acc = de0_acc + deta0[t] t = t + 1 }
+    var t0: i64 = 0
+    while t0 < t_len { dg0_acc = dg0_acc + dgam[t0] de0_acc = de0_acc + deta[t0] t0 = t0 + 1 }
     grs[0] = grs[0] + dg0_acc * g0_base * (1.0 - g0_base)
     let sig_e0 = nv3_sigmoid(rs[1])
     grs[1] = grs[1] + de0_acc * 1.5 * sig_e0 * (1.0 - sig_e0)
 
-    // 5) RMSNorm0 + Reset-Aware Conv1D + Byte/Provenance Embeddings backward
+    // RMSNorm0 + Reset-Aware Conv1D + Byte/Provenance Embeddings backward.
     nv3_ek_hnb_embed_conv_bwd(m, batch, ctx.x_seq, ctx.conv_out, dh0_seq)
 
-    @free(dgate1 as *u8) @free(dummy_r as *u8) @free(dgam1 as *u8) @free(deta1 as *u8)
-    @free(dh0_seq as *u8) @free(dr0_seq as *u8) @free(dgam0 as *u8) @free(deta0 as *u8)
+    @free(dxacc as *u8) @free(ds_seq as *u8) @free(dh0_seq as *u8) @free(dgam as *u8) @free(deta as *u8) @free(dgate as *u8) @free(dummy_r as *u8)
 }
 
 // Backward-compatible entry point: every historical caller gets zero_grads = 1,
@@ -1038,23 +1125,6 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
         t = t + 1
     }
 
-    // Aliases into the flat per-level buffers for the depth-3 backward section
-    // and hier_bwd below. At n=3 (the only depth the create() guard currently
-    // allows) these are exactly the old per-level buffers; generalizing the
-    // backward over n_levels is Phase C, which will replace these aliases.
-    let gam0_seq = gam_seq
-    let eta0_seq = eta_seq
-    let gam1_seq = @ptr_add(gam_seq as *u8, t_len * 8) as *f64
-    let eta1_seq = @ptr_add(eta_seq as *u8, t_len * 8) as *f64
-    let gam2_seq = @ptr_add(gam_seq as *u8, 2 * t_len * 8) as *f64
-    let eta2_seq = @ptr_add(eta_seq as *u8, 2 * t_len * 8) as *f64
-    let r1_seq = @ptr_add(r_seq as *u8, t_len * d * 8) as *f64
-    let r2_seq = @ptr_add(r_seq as *u8, 2 * t_len * d * 8) as *f64
-    let gate1 = @ptr_add(gate as *u8, t_len * 8) as *f64
-    let gate2 = @ptr_add(gate as *u8, 2 * t_len * 8) as *f64
-    let sig2_seq = @ptr_add(sig_seq as *u8, 2 * t_len * 8) as *f64
-    let sp2 = Nv3LevelSpec { sl_wk: nv3_sl_lvl_wk(2), sl_wv: nv3_sl_lvl_wv(2), sl_wq: nv3_sl_lvl_wq(2), gam_seq: gam2_seq, eta_seq: eta2_seq, reset_seq: batch.reset_seq, r_out: r2_seq }
-
     if do_backward != 0 {
         // zero_grads = 0 keeps whatever the previous chunk of this shard left in
         // m.grads, so the slices of one shard sum into one optimizer step.
@@ -1085,29 +1155,16 @@ fn nv3_ek_hnb_fwd_bwd_acc(m: Nv3EkHnbModel, batch: Nv3EkHnbBatch, do_backward: i
             @free(drev_cond as *u8) @free(drev_sum as *u8) @free(dummy_rb as *u8)
         }
 
-        let ds_seq = @malloc(t_len * d * 8) as *f64
-        let dr1_seq = @malloc(t_len * d * 8) as *f64
-        let dr2_seq = @malloc(t_len * d * 8) as *f64
-        nv3_copy(ds_seq, dfuse_seq, t_len * d)
-        nv3_copy(dr1_seq, dfuse_seq, t_len * d)
-        nv3_copy(dr2_seq, dfuse_seq, t_len * d)
-
-        let dgam2 = @malloc(t_len * 8) as *f64
-        let deta2 = @malloc(t_len * 8) as *f64
-
-        let gs2 = Nv3LevelGradSpec { dr_seq: dr2_seq, dx_acc: dr1_seq, dgam_out: dgam2, deta_out: deta2 }
-        nv3_ek_hnb_level_run(m, r1_seq, t_len, sp2, gs2, 1)
-
+        // hier_bwd runs the whole depth-generic descending backward (deepest
+        // level HAIB, then Router j / HAIB (j-1) for j = n-1..1, then Router 0
+        // and the embed/conv backward) from the flat per-level forward buffers
+        // and the fusion gradient. It allocates its own grad buffers.
         let hctx = Nv3HierBwdCtx {
-            x_seq: x_seq, conv_out: conv_out, h0_seq: h0_seq, s_seq: s_seq, r1_seq: r1_seq,
-            surprise: surprise, gate1: gate1, sig2_seq: sig2_seq, gate2: gate2,
-            gam0_seq: gam0_seq, eta0_seq: eta0_seq, gam1_seq: gam1_seq, eta1_seq: eta1_seq,
-            ds_seq: ds_seq, dr1_seq: dr1_seq, dgam2: dgam2, deta2: deta2
+            n_levels: n, x_seq: x_seq, conv_out: conv_out, h0_seq: h0_seq, s_seq: s_seq,
+            surprise: surprise, gam_seq: gam_seq, eta_seq: eta_seq, r_seq: r_seq,
+            gate: gate, sig_seq: sig_seq, dfuse_seq: dfuse_seq
         }
         nv3_ek_hnb_hier_bwd(m, batch, hctx)
-
-        @free(ds_seq as *u8) @free(dr1_seq as *u8) @free(dr2_seq as *u8)
-        @free(dgam2 as *u8) @free(deta2 as *u8)
     }
 
     // The per-level names (gam0_seq .. r2_seq, gate1/2, sig2_seq) are interior
