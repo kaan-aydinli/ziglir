@@ -21,6 +21,20 @@
 // displacement are NOT affected; only `const + non_pow2 * loop_var` (and the
 // related multi-use loop register pressure) miscompile.
 //
+// LOCALIZATION + WORKAROUND (verified native -O2):
+//   * The scalar value `5 + 3*k` computed in a loop is CORRECT (no memory).
+//   * `arr[5 + 3*k]` (direct array-index syntax) is WRONG.
+//   * `let off = (5+3*k)*8; let p = @ptr_add(arr as *u8, off) as *T; p[0] = v`
+//     is CORRECT - computing the byte offset as a scalar and indexing the
+//     resulting pointer with the constant 0 bypasses the broken address fold.
+//   * A single contiguous stride-1 index (`arr[sl]` with `sl += 1`) is also
+//     CORRECT (used to make the depth-generic create() layout native-safe).
+// So the miscompile is in the direct `arr[const + non_pow2*loop_var]` address
+// fold, not in scalar codegen. The forward/backward level loops still diverged
+// with ~13 loop-carried additive index/offset variables, so a deeper regalloc
+// issue (spill/reload of loop-carried values) is also implicated; a proper fix
+// belongs in the register allocator.
+//
 // This blocks data-driven depth loops in noema_v3 (the per-level slice index is
 // 5 + 3*k). It needs a register-allocator fix; until then the depth work keeps
 // the fully-unrolled depth-3 forward/backward behind a fail-closed n_levels
