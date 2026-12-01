@@ -3151,7 +3151,7 @@ pub const IRCodegen = struct {
     /// Does this op produce an f64 value the cache is allowed to hold?
     fn isFpArithOp(op: IROp) bool {
         return switch (op) {
-            .fadd, .fsub, .fmul, .fdiv => true,
+            .fadd, .fsub, .fmul, .fdiv, .itof => true,
             else => false,
         };
     }
@@ -6681,19 +6681,45 @@ pub const IRCodegen = struct {
             },
             .itof => {
                 self.loadVregToReg(inst.src1, 0);
-                // cvtsi2sd xmm0, rax
-                self.emit8(0xF2);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x2A);
-                self.emit8(0xC0);
-                // movq rax, xmm0
-                self.emit8(0x66);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x7E);
-                self.emit8(0xC0);
-                self.storeRegToVreg(0, inst.dest);
+                var cached = false;
+                if (self.fp_xmm_cache_on and inst.dest != 0 and inst.dest < MAX_VREGS and self.fp_vreg[inst.dest]) {
+                    if (self.fpCacheAcquire(inst.dest, 0)) |xr| {
+                        // cvtsi2sd writes only the low 64 bits of xr and leaves
+                        // the upper half untouched, so the instruction keeps a
+                        // false dependency on whatever wrote xr last. A loop that
+                        // reuses xr for the converted value then serialises every
+                        // iteration on the previous one's arithmetic. The zeroing
+                        // idiom is resolved at rename with no latency and breaks
+                        // that edge, so the conversion only waits for its integer
+                        // source - which is what the GPR round-trip's full-width
+                        // movq achieved, without the three extra moves.
+                        self.emitRexSse(false, xr, xr);
+                        self.emit8(0x0F);
+                        self.emit8(0x57);
+                        self.emitModRM(3, xr, xr); // xorps xr, xr
+                        // cvtsi2sd xr, rax
+                        self.emit8(0xF2);
+                        self.emitRexSse(true, xr, 0);
+                        self.emit8(0x0F);
+                        self.emit8(0x2A);
+                        self.emitModRM(3, xr, 0);
+                        self.fpPublish(inst.dest, xr);
+                        cached = true;
+                    }
+                }
+                if (!cached) {
+                    self.emit8(0xF2);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x2A);
+                    self.emit8(0xC0);
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x7E);
+                    self.emit8(0xC0);
+                    self.storeRegToVreg(0, inst.dest);
+                }
             },
             .uitof => {
                 self.loadVregToReg(inst.src1, 0);
