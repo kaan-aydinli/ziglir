@@ -1,0 +1,44 @@
+// MINIMAL REPRO - native backend (SSA/regalloc) miscompile, present at -O1 and
+// -O2, absent at -O0. Discovered while making noema_v3 model depth dynamic
+// (the generic level loop indexes parameter slices as offs[5 + 3*k]).
+//
+// Symptom: an array access whose index is `CONST + NON_POW2_SCALE * loop_var`
+// silently drops the multiplied term on the native backend. Every iteration
+// reads/writes the SAME slot (offset CONST), so the loop produces wrong results
+// with NO trap and NO diagnostic - a silent miscompile.
+//
+//   expected (vm, c, native -O0):  o5=1 o8=2 o11=3
+//   actual   (native -O1, -O2):    o5=3 o8=0 o11=0   (all stores land on offs[5])
+//
+// Root cause (from the emitted asm): `v11 = mul v57, v9` (3*k) is computed into
+// a scratch register (lea (%rax,%rax,2),%rax) but that result is DEAD; both
+// consumers (the address `v12 = add v11, v8` and the bounds check
+// `v18 = add v11, v56`) materialize v11 as the constant 0 (xor %r9d,%r9d). The
+// register allocator does not connect the multiply's destination to the
+// registers its consumers read, and v57 is loop-carried (const 0 in the
+// preheader, `copy` on the back edge), so the value is live across the latch.
+// Power-of-two scales (1,2,4,8) and a bare `scale*loop_var` with no constant
+// displacement are NOT affected; only `const + non_pow2 * loop_var` (and the
+// related multi-use loop register pressure) miscompile.
+//
+// This blocks data-driven depth loops in noema_v3 (the per-level slice index is
+// 5 + 3*k). It needs a register-allocator fix; until then the depth work keeps
+// the fully-unrolled depth-3 forward/backward behind a fail-closed n_levels
+// guard. Run with each backend to confirm:
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=vm      -> o5=1 o8=2 o11=3
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=c       -> o5=1 o8=2 o11=3
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O0 -o /tmp/r && /tmp/r  -> o5=1 o8=2 o11=3
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O2 -o /tmp/r && /tmp/r  -> o5=3 o8=0 o11=0  (BUG)
+fn main() -> i64 {
+    let offs = @malloc(40 * 8) as *i64
+    var k: i64 = 0
+    while k < 3 {
+        offs[5 + 3 * k] = k + 1
+        k = k + 1
+    }
+    print("o5=") printInt(offs[5])
+    print(" o8=") printInt(offs[8])
+    print(" o11=") printInt(offs[11])
+    print("\n")
+    return 0
+}
