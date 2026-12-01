@@ -13,6 +13,7 @@ struct Nv3TrainerCfg {
     fine_ckpt: i64
     use_fp32_ckpt: i64
     seed: i64
+    n_levels: i64
 }
 
 struct Nv3EkHnbTrainer {
@@ -23,6 +24,7 @@ struct Nv3EkHnbTrainer {
     coarse_ckpt: i64
     fine_ckpt: i64
     use_fp32_ckpt: i64
+    n_levels: i64
     total_params: i64
     step_box: *i64
     params: *f64
@@ -49,7 +51,8 @@ struct Nv3TrainerMetrics {
 fn nv3_trainer_create(tcfg: Nv3TrainerCfg) -> Nv3EkHnbTrainer {
     let cfg = Nv3EkHnbConfig {
         d_model: tcfg.d_model, d_k: tcfg.d_k, d_h: tcfg.d_h, conv_k: tcfg.conv_k,
-        coarse_ckpt: tcfg.coarse_ckpt, fine_ckpt: tcfg.fine_ckpt, use_fp32_ckpt: tcfg.use_fp32_ckpt
+        coarse_ckpt: tcfg.coarse_ckpt, fine_ckpt: tcfg.fine_ckpt, use_fp32_ckpt: tcfg.use_fp32_ckpt,
+        n_levels: tcfg.n_levels
     }
     let m = nv3_ek_hnb_create(cfg, tcfg.seed)
     let step_box = @malloc(8) as *i64
@@ -64,7 +67,8 @@ fn nv3_trainer_create(tcfg: Nv3TrainerCfg) -> Nv3EkHnbTrainer {
         conv_k: tcfg.conv_k, coarse_ckpt: tcfg.coarse_ckpt, fine_ckpt: tcfg.fine_ckpt,
         use_fp32_ckpt: tcfg.use_fp32_ckpt, total_params: m.total_params,
         step_box: step_box, params: m.params, grads: m.grads, offs: m.offs,
-        m_buf: m_buf, v_buf: v_buf
+        m_buf: m_buf, v_buf: v_buf,
+        n_levels: tcfg.n_levels
     }
 }
 
@@ -242,7 +246,8 @@ fn nv3_trainer_run_soa(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
 
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
     let m = Nv3EkHnbModel {
         cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
@@ -363,7 +368,8 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
 
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
 
     // Allocated once for the largest slice and reused, because allocation inside a
@@ -578,7 +584,8 @@ fn nv3_trainer_generate_utf8(tr: Nv3EkHnbTrainer, prompt_u8: *u8, prompt_provs: 
 
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
     let m = Nv3EkHnbModel {
         cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
@@ -656,7 +663,8 @@ fn nv3_trainer_eval_soa_ece(tr: Nv3EkHnbTrainer, soa_dir: string, num_bins: i64,
 
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
     let m = Nv3EkHnbModel {
         cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],
@@ -802,7 +810,8 @@ fn nv3_trainer_generate_utf8_khg(
 
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
     let m = Nv3EkHnbModel {
         cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],

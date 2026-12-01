@@ -396,7 +396,8 @@ fn nv3_selfplay_curriculum_step(
 
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
-        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: seed
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: seed,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let eval_pre = nv3_trainer_run_soa(tr, soa_out_dir, 0, 0.0, 1.0)
     let ho_pre = nv3_trainer_run_soa(tr, heldout_soa_dir, 0, 0.0, 1.0)
@@ -434,7 +435,8 @@ fn nv3_infer_from_npg_with_khg(
 ) -> Nv3InferEnvelope {
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
-        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 101
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 101,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let loaded = nv3_trainer_load_npg(tr, npg_path)
     if loaded != 1 {

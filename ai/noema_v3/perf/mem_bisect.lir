@@ -86,12 +86,14 @@ fn main() -> i64 {
 
     let tcfg = Nv3TrainerCfg {
         d_model: 12, d_k: 8, d_h: 20, conv_k: 3,
-        coarse_ckpt: coarse, fine_ckpt: fine, use_fp32_ckpt: fp32ck, seed: 20261125
+        coarse_ckpt: coarse, fine_ckpt: fine, use_fp32_ckpt: fp32ck, seed: 20261125,
+        n_levels: NV3_DEFAULT_N_LEVELS
     }
     let tr = nv3_trainer_create(tcfg)
     let mcfg = Nv3EkHnbConfig {
         d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+        coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
     }
 
     // Synthetic batch, allocated once: allocation inside a loop is LIR-E3004.

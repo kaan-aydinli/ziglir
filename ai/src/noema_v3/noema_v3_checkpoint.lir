@@ -65,7 +65,8 @@ fn nv3_npg_v3_save(path: string, mv: Nv3NpgModelView, step_count: i64, dtype_cod
     }
 
     let cksum = nv3_fnv1a64(payload_ptr, payload_bytes)
-    let cfg = Nv3EkHnbConfig { d_model: mv.d_model, d_k: mv.d_k, d_h: mv.d_h, conv_k: mv.conv_k, coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: mv.d_model, d_k: mv.d_k, d_h: mv.d_h, conv_k: mv.conv_k, coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let arch_h = nv3_ek_hnb_arch_hash(cfg)
 
     @write_u32(buf, NV3_NPG_MAGIC0_LE as u32)
@@ -130,7 +131,8 @@ fn nv3_npg_v3_load_into(path: string, mv: Nv3NpgModelView) -> Nv3CheckpointLoadR
     let n_params = @read_u64(@ptr_add(raw, 72))
     let expected_cksum = @read_u64(@ptr_add(raw, 80))
 
-    let cfg = Nv3EkHnbConfig { d_model: mv.d_model, d_k: mv.d_k, d_h: mv.d_h, conv_k: mv.conv_k, coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: mv.d_model, d_k: mv.d_k, d_h: mv.d_h, conv_k: mv.conv_k, coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     if schema_v != NOEMA_V3_SCHEMA_VERSION {
         @free(raw)
         return nv3_npg_fail(3)

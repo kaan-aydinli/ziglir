@@ -19,7 +19,8 @@ fn main() -> i64 {
 
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: 16, d_k: 8, d_h: 28, conv_k: 4,
-        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 1
+        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 1,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let load_ok = nv3_trainer_load_npg(tr, ckpt)
     let meta_ok = if load_ok == 1 and tr.total_params == 12404 and tr.step_box[0] == 20 { 1 } else { 0 }

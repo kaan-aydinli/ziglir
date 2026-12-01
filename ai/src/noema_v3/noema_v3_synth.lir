@@ -1314,7 +1314,8 @@ fn nv3_syn_infer_production(
 
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: d_model, d_k: d_k, d_h: d_h, conv_k: conv_k,
-        coarse_ckpt: 16, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 1
+        coarse_ckpt: 16, fine_ckpt: 4, use_fp32_ckpt: 1, seed: 1,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     if nv3_trainer_load_npg(tr, ckpt_path) != 1 {
         nv3_trainer_free(tr)

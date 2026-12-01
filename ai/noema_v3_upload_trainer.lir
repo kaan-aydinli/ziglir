@@ -405,7 +405,8 @@ fn main() -> i64 {
     if @string_len(out_npg) > 0 and @string_eq(out_npg, "-") == false {
         let tr = nv3_trainer_create(Nv3TrainerCfg {
             d_model: NV3_P6_D_MODEL, d_k: NV3_P6_D_K, d_h: NV3_P6_D_H, conv_k: NV3_P6_CONV_K,
-            coarse_ckpt: NV3_P6_COARSE_CKPT, fine_ckpt: NV3_P6_FINE_CKPT, use_fp32_ckpt: 1, seed: 42
+            coarse_ckpt: NV3_P6_COARSE_CKPT, fine_ckpt: NV3_P6_FINE_CKPT, use_fp32_ckpt: 1, seed: 42,
+        n_levels: NV3_DEFAULT_N_LEVELS
         })
         let _warm = nv3_trainer_load_npg(tr, "ai/noema_v3/checkpoints/noema_v3_promoted.npg3")
 
@@ -547,7 +548,8 @@ fn main() -> i64 {
                 }
                 let mcfg = Nv3EkHnbConfig {
                     d_model: tr.d_model, d_k: tr.d_k, d_h: tr.d_h, conv_k: tr.conv_k,
-                    coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt
+                    coarse_ckpt: tr.coarse_ckpt, fine_ckpt: tr.fine_ckpt, use_fp32_ckpt: tr.use_fp32_ckpt,
+        n_levels: tr.n_levels
                 }
                 let m = Nv3EkHnbModel {
                     cfg: mcfg, total_params: tr.total_params, step_count: tr.step_box[0],

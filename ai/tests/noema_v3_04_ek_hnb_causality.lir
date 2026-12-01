@@ -13,7 +13,8 @@ import "../src/noema_v3/noema_v3_ek_hnb.lir"
 fn test_ek_hnb_full_fd() -> i64 {
     let cfg = Nv3EkHnbConfig {
         d_model: 4, d_k: 3, d_h: 5, conv_k: 3,
-        coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 0
+        coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 0,
+        n_levels: NV3_DEFAULT_N_LEVELS
     }
     let m = nv3_ek_hnb_create(cfg, 20261125)
     // Amplify initial weights slightly so every nonlinear path has well-conditioned curvature
@@ -102,8 +103,10 @@ fn test_ek_hnb_full_fd() -> i64 {
 
 // Check 2: Entropy-folding 3-timescale invariant & fp32 two-level checkpointing consistency
 fn test_hierarchy_and_fp32_ckpt() -> i64 {
-    let cfg_f64 = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 0 }
-    let cfg_f32 = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg_f64 = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 0 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
+    let cfg_f32 = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m64 = nv3_ek_hnb_create(cfg_f64, 777)
     let m32 = nv3_ek_hnb_create(cfg_f32, 777)
 
@@ -167,7 +170,8 @@ fn test_hierarchy_and_fp32_ckpt() -> i64 {
 // The config is rebuilt inside rather than passed in: an imported struct type name
 // works in a literal but is rejected as a parameter type (LIR-E2005).
 fn test_fwd_only_level_reads(use_fp32: i64) -> i64 {
-    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: use_fp32 }
+    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: use_fp32 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m = nv3_ek_hnb_create(cfg, 4242)
     let d = cfg.d_model
     let t_len: i64 = 23
@@ -247,7 +251,8 @@ fn fill_from_string(s: string, out_i64: *i64, out_u8: *u8) -> i64 {
 
 // Check 3: future_leakage_negative.json case leak_001 (reverse prompt head invariance to response)
 fn test_leak_001_prompt_only_reverse() -> i64 {
-    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m = nv3_ek_hnb_create(cfg, 1001)
 
     let prompt_s = "Soru: 17 * 23 kaçtır?\nYanıt: "
@@ -315,7 +320,8 @@ fn test_leak_001_prompt_only_reverse() -> i64 {
 
 // Check 4: future_leakage_negative.json case leak_002 (response prefix causal invariance)
 fn test_leak_002_future_response_mask() -> i64 {
-    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m = nv3_ek_hnb_create(cfg, 1002)
 
     let resp_a = "Kanıt: A -> B ve B -> C ise A -> C."
@@ -368,7 +374,8 @@ fn test_leak_002_future_response_mask() -> i64 {
 
 // Check 5: future_leakage_negative.json case leak_003 (cross-document reset isolation: forward + grad)
 fn test_leak_003_cross_document_reset() -> i64 {
-    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m = nv3_ek_hnb_create(cfg, 1003)
 
     let doc1_a = "Belge 1 gizli anahtar: 847291."
@@ -443,7 +450,8 @@ fn test_provenance_isolation() -> i64 {
     if nv3_provenance_can_grant_authority(NOEMA_V3_PROV_SYSTEM_POLICY, NOEMA_V3_PROV_SYSTEM_POLICY, 0) != 1 { return 0 }
 
     // Out-of-range provenance tag in batch must fail closed (ok == 0)
-    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 }
+    let cfg = Nv3EkHnbConfig { d_model: 4, d_k: 3, d_h: 5, conv_k: 3, coarse_ckpt: 4, fine_ckpt: 2, use_fp32_ckpt: 1 ,
+        n_levels: NV3_DEFAULT_N_LEVELS}
     let m = nv3_ek_hnb_create(cfg, 99)
     let ib = @malloc(16) as *i64
     let pv = @malloc(16) as *i64

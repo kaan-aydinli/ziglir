@@ -122,7 +122,8 @@ fn test_lexicographic_q_non_masking() -> i64 {
 fn test_end_to_end_infer_modes() -> i64 {
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
-        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 777
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 777,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let ckpt = "/tmp/nv3_phase4_infer.npg3"
     let sv = nv3_trainer_save_npg(tr, ckpt, NV3_NPG_DTYPE_F32)
