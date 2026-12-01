@@ -2339,6 +2339,11 @@ pub const IRCodegen = struct {
         var pos: u32 = 0;
         var vreg_weight: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
         var vreg_fused_skip: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        // Use counts for the mul(3,5,9)+add fusion guard below. The fusion may
+        // only suppress a multiply's live range when the multiply has a single
+        // reader (the add it fuses into); see the guard at the fusion site.
+        var mul_fuse_use_cnt: [MAX_VREGS]u16 = undefined;
+        countVregUses(ir_fn, &mul_fuse_use_cnt);
 
         // `t = x OP c` immediately followed by `x = copy t` is what destructSSA
         // leaves behind for an in-place update: SSA names the new value `t`
@@ -2528,7 +2533,27 @@ pub const IRCodegen = struct {
                     if (is_mc and is_ac) {
                         const mval = self.vreg_const_imm[inst.src2];
                         if (mval == 3 or mval == 5 or mval == 9) {
-                            if (fitsI32NonMin(self.vreg_const_imm[other_v])) {
+                            // Suppressing the multiply's live range is only sound
+                            // when the fused lea is actually emitted. The emitter
+                            // (compileIRInst, "Fused mul(3,5,9) + add imm") fuses
+                            // only when the add is the multiply's LAST use - it
+                            // additionally requires next.dest == mul.dest or
+                            // vreg_last_use[mul.dest] == cur_pos + 1. If anything
+                            // else also reads the multiply (an overflow/bounds
+                            // guard `add v11, big` is the common case), that guard
+                            // fails, the emitter falls back to a separate mul+add,
+                            // and a suppressed live range leaves the multiply with
+                            // no register: the lea parks the product in a scratch
+                            // register that is then dead, while every consumer
+                            // reads the never-initialised home as zero. This is a
+                            // silent miscompile (see
+                            // ai/noema_v3/native_addr_miscompile_repro.lir:
+                            // offs[5 + 3*k] collapses to offs[5] every iteration).
+                            // Requiring a single use makes the skip fire exactly
+                            // when the fusion does: with use_cnt == 1 the add is
+                            // the only reader, so vreg_last_use[mul.dest] is the
+                            // add's position (cur_pos + 1) and the emitter fuses.
+                            if (fitsI32NonMin(self.vreg_const_imm[other_v]) and mul_fuse_use_cnt[inst.dest] == 1) {
                                 vreg_fused_skip[inst.dest] = true;
                             }
                         }

@@ -1,48 +1,52 @@
-// MINIMAL REPRO - native backend (SSA/regalloc) miscompile, present at -O1 and
-// -O2, absent at -O0. Discovered while making noema_v3 model depth dynamic
-// (the generic level loop indexes parameter slices as offs[5 + 3*k]).
+// REGRESSION GUARD (was: minimal repro of a native -O1/-O2 miscompile). FIXED
+// 2026-11-26 in src/bootstrap/ir_codegen.zig; this file now passes on every
+// backend and optimization level and is kept so a future change to the
+// mul+add -> lea fusion cannot silently reintroduce the bug.
 //
-// Symptom: an array access whose index is `CONST + NON_POW2_SCALE * loop_var`
-// silently drops the multiplied term on the native backend. Every iteration
-// reads/writes the SAME slot (offset CONST), so the loop produces wrong results
-// with NO trap and NO diagnostic - a silent miscompile.
+// Original symptom: an array access whose index is `CONST + NON_POW2_SCALE *
+// loop_var` (here offs[5 + 3*k]) silently dropped the multiplied term on the
+// native backend at -O1/-O2. Every iteration wrote the SAME slot (offset
+// CONST), with NO trap and NO diagnostic - a silent miscompile.
 //
-//   expected (vm, c, native -O0):  o5=1 o8=2 o11=3
-//   actual   (native -O1, -O2):    o5=3 o8=0 o11=0   (all stores land on offs[5])
+//   before fix (native -O1, -O2):  o5=3 o8=0 o11=0   (all stores land on offs[5])
+//   correct (vm, c, native -O0, and native -O1/-O2 AFTER the fix): o5=1 o8=2 o11=3
 //
-// Root cause (from the emitted asm): `v11 = mul v57, v9` (3*k) is computed into
-// a scratch register (lea (%rax,%rax,2),%rax) but that result is DEAD; both
-// consumers (the address `v12 = add v11, v8` and the bounds check
-// `v18 = add v11, v56`) materialize v11 as the constant 0 (xor %r9d,%r9d). The
-// register allocator does not connect the multiply's destination to the
-// registers its consumers read, and v57 is loop-carried (const 0 in the
-// preheader, `copy` on the back edge), so the value is live across the latch.
-// Power-of-two scales (1,2,4,8) and a bare `scale*loop_var` with no constant
-// displacement are NOT affected; only `const + non_pow2 * loop_var` (and the
-// related multi-use loop register pressure) miscompile.
+// ROOT CAUSE (confirmed from the emitted asm and the IR): NOT a general
+// "loop-carried multiply address binding" fault but an inconsistency between
+// the PLAN and the EMISSION of the `mul(3,5,9) + add imm -> lea` fusion in
+// ir_codegen.zig.
+//   * Planning (allocRegsForFn live-range scan) marked vreg_fused_skip[mul.dest]
+//     whenever a mul-by-{3,5,9} was followed by an add-immediate, checking ONLY
+//     def_cnt[mul.dest] == 1 - it never checked whether anything ELSE read the
+//     multiply. That suppressed the multiply's live range, so it got no register.
+//   * Emission (compileIRInst) fired the lea fusion ONLY when the add was the
+//     multiply's LAST use (next.dest == mul.dest, or vreg_last_use[mul.dest] ==
+//     cur_pos + 1).
+//   * Here v11 = mul v57, v5 (=3*k) has TWO readers: v12 = add v11, v8 (the
+//     address) AND v18 = add v11, v56 (an overflow/bounds guard). Planning
+//     skipped v11's live range (def_cnt==1); emission refused the fusion (last
+//     use is v18 at cur_pos+3, not the add at cur_pos+1) and fell back to a
+//     separate mul+add - but v11 had no home register. asm:
+//         mov rax,r8 ; lea rax,[rax+rax*2]   ; 3*k into scratch rax, then DEAD
+//         xor r9d,r9d ; add r9,0x5           ; v12 = 0 + 5  (3*k LOST)
+//     so the address collapsed to offs[5] every iteration.
 //
-// LOCALIZATION + WORKAROUND (verified native -O2):
-//   * The scalar value `5 + 3*k` computed in a loop is CORRECT (no memory).
-//   * `arr[5 + 3*k]` (direct array-index syntax) is WRONG.
-//   * `let off = (5+3*k)*8; let p = @ptr_add(arr as *u8, off) as *T; p[0] = v`
-//     is CORRECT - computing the byte offset as a scalar and indexing the
-//     resulting pointer with the constant 0 bypasses the broken address fold.
-//   * A single contiguous stride-1 index (`arr[sl]` with `sl += 1`) is also
-//     CORRECT (used to make the depth-generic create() layout native-safe).
-// So the miscompile is in the direct `arr[const + non_pow2*loop_var]` address
-// fold, not in scalar codegen. The forward/backward level loops still diverged
-// with ~13 loop-carried additive index/offset variables, so a deeper regalloc
-// issue (spill/reload of loop-carried values) is also implicated; a proper fix
-// belongs in the register allocator.
+// FIX: the planning skip now requires mul_fuse_use_cnt[mul.dest] == 1 (counted
+// once per function via countVregUses), i.e. the fused add is the multiply's
+// ONLY reader. With a single use, vreg_last_use[mul.dest] is the add's position
+// (cur_pos+1) and emission fuses, so suppressing the live range is sound; with
+// more than one use the skip is NOT taken, the multiply gets a register, and the
+// separate mul+add is emitted correctly. This is a general correctness fix: it
+// removes a silent miscompile affecting ANY native -O1/-O2 array access of the
+// form `arr[const + {3,5,9} * loop_var]`, not just the noema_v3 depth loops.
 //
-// This blocks data-driven depth loops in noema_v3 (the per-level slice index is
-// 5 + 3*k). It needs a register-allocator fix; until then the depth work keeps
-// the fully-unrolled depth-3 forward/backward behind a fail-closed n_levels
-// guard. Run with each backend to confirm:
-//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=vm      -> o5=1 o8=2 o11=3
-//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=c       -> o5=1 o8=2 o11=3
-//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O0 -o /tmp/r && /tmp/r  -> o5=1 o8=2 o11=3
-//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O2 -o /tmp/r && /tmp/r  -> o5=3 o8=0 o11=0  (BUG)
+// Run on each backend to confirm (all must print o5=1 o8=2 o11=3):
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=vm
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=c
+//   lir run ai/noema_v3/native_addr_miscompile_repro.lir --backend=native
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O0 -o /tmp/r && /tmp/r
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O1 -o /tmp/r && /tmp/r
+//   lir build ai/noema_v3/native_addr_miscompile_repro.lir -O2 -o /tmp/r && /tmp/r
 fn main() -> i64 {
     let offs = @malloc(40 * 8) as *i64
     var k: i64 = 0
