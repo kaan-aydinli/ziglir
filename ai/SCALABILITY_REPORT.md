@@ -891,3 +891,136 @@ lir build -O2 ai/noema_v3_train_cli.lir --backend=native -o /tmp/vw/train_cli
 zig build test
 python3 ai/run_tests.py                              # 222 / 0
 ```
+
+---
+
+## 9. 96 MB tek-koşu pretraining (2026-11-26)
+
+Bölüm 6'daki 600 MB corpus **tek parçada** OOM-kill oluyordu (`read_file_whole` tüm
+corpus'u RAM'e okur; peak VmHWM 3066 MB → `exit=-9`) ve `--parts 8` ile parçalı
+koşmak gerekiyordu. Doğal soru: **96 MB tek-koşu zarfının içinde mi?** Ölçülü cevap:
+**evet, kayıpsız.** Bu bölüm tek bir 96 MB corpus'un **tek koşuda** (parçalama yok)
+kayıpsız ingest edilip production deep-pass bütçesiyle eğitilmesini belgeler. Koşu,
+`440a8f2` ağacında (depth-generic EK-HNB create/forward/backward + guard `n_levels>=3`)
+yapıldı; trainer varsayılan `n_levels=3`'ü kullanır ve generic router-scalar init n=3'te
+eski literallerle **bit-exact** olduğundan deep-pass davranışı değişmez — bu koşu o
+commit'in üretim trainer'ında 96 MB üzerinde temiz çalıştığının aynı zamanda gerçek
+bir doğrulamasıdır.
+
+### 9.1 Veri: 96 MB corpus (dürüst tanım)
+
+`build_pretrain_corpus_at_scale.py`, sabitlenmiş havuz
+(`pretrain_pool_snapshot.txt`, **2034 benzersiz cümle / 180.369 B**) ile deterministik
+üretildi. Çıktı **doc düzeyinde benzersiz, cümle düzeyinde tamamen tekrarlı** (Bölüm 6.1
+ile aynı yöntem): atom/n-gram istatistikleri **havuzla** sınırlı kalır, ingest/streaming/
+shard/bellek davranışı **bayt miktarıyla** ölçeklenir.
+
+| özellik | değer |
+|---|---|
+| havuz | 2034 benzersiz cümle, 180.369 B (sabit snapshot) |
+| hedef | 96.000.000 B (96,0 MB) = havuzun **532 katı** |
+| üretilen | **96.000.691 B, 163.465 doc**, tekrar eden doc **0**, üretim 2,2 s |
+| ort. doc boyutu | 587 B |
+| corpus sha256 (ilk 16) | `736c464b01e75197` |
+
+### 9.2 Ölçülen sonuçlar (tek koşu, parçalama yok)
+
+`./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ut96`
+ile derlenen production trainer, 6 satırlık stdin protokolüyle (in_txt `-` out_npg3
+out_nv3g `-` out_soa; line 7/8 yok → **varsayılan corpus-orantılı ama kırpılmış** deep
+bütçesi) koşuldu. Peak RSS `/proc VmHWM` (100 ms polling, high-water-mark) ile ölçüldü.
+
+| gösterge | değer | not |
+|---|---|---|
+| **wall** | **167,1 s** | tek koşu, ingest+graf+NPG+deep+checkpoint |
+| **peak RSS (VmHWM)** | **626,0 MB** | **6,5× corpus** (75 MB part01: 489 MB = 6,5×; 600 MB tek: 3066 MB = 5,1× OOM) |
+| exit / ok | **0 / 1** | fail-closed reload + anti-verbatim audit geçti |
+| corpus_bytes | **96.000.691** | **tam** — kırpma yok (eski 4 MiB cap kalktı) |
+| soa_docs / topics | **163.465 / 163.465** | **sıfır doc kaybı** (corpus doc = topics = soa_docs) |
+| ingest_loss / ingest_flags | **0 / 24** | kayıpsız ingest |
+| SoA shard | **92 shard, 581.288.077 B (581 MB)** | disk-resident, 1 MiB chunk |
+| checkpoint `.npg3` | 70.712 B | reload edildi (ok=1) |
+| generative graph `.nv3g` | 60.577.394 B (60,6 MB) | NV3G1 Kneser-Ney anti-verbatim graf |
+
+**Graf/NPG modeli (havuzla sınırlı, baytla DEĞİL):**
+
+| alan | değer | 600 MB koşusu (Bölüm 6) |
+|---|---|---|
+| atoms | **7419** | 7318 (aynı havuz ailesi — byte'dan bağımsız) |
+| bigrams | 173.609 | — |
+| trigrams | 730.664 | — |
+| forbidden_4grams | 1.473.688 | — |
+| forbidden_sentences | 222.518 | — |
+| npg_steps | 6272 | — |
+| anti_verbatim_audit_ok | **1** | 1 |
+
+**Deep pass (ağırlık eğitimi — production bütçesi, dürüst sınır):**
+
+| alan | değer | yorum |
+|---|---|---|
+| deep_budget / deep_bytes | **196.608 (192 KiB)** | corpus/16 = 6 MB **192 KiB'e kırpılmış** (Bölüm 6.4 tavanı) |
+| deep_chunk_rows / deep_logits_bytes | 32 / **65.536 (64 KiB)** | **dilimli logits** (Bölüm 7 düzeltmesi) — full-t_len 2,1 GB DEĞİL |
+| deep_optimizer_steps / deep_slices | 6144 / 6144 | bütçe içinde tam adım |
+| deep_clipped_steps | 6144 | hepsi global L2 grad-clip (max_norm=2.0), clip_scale 0,016051 |
+| deep_skipped_nonfinite_steps | **0** | NaN/Inf yok |
+| deep_bpb_first → **deep_bpb_last** | 5,96118 → **4,278277** | **gerçek öğrenme: −%28,2 bits-per-byte** |
+| deep_grad_norm_sq | 15.525,9 | — |
+| **deep_rows_untrained** | **830.266** | dürüst: ingest edilmiş ama deep-eğitilmemiş satır |
+| deep_deadline_ms / deep_deadline_stop | 420.000 / **0** | deadline'a **takılmadı** (167 s « 420 s) |
+
+### 9.3 Yorum: ne ölçeklendi, ne sınırlandı
+
+1. **96 MB tek koşuda OOM yok.** Peak 626 MB (6,5× corpus), 75 MB part01 veri
+   noktasıyla birebir uyumlu; 600 MB'ın tek-koşu OOM eşiği (~5× mevcut RAM) çok yukarıda.
+   Graf modeli corpus metnini + sözlüğü + kenar listelerini RAM'de tuttuğu için **RAM
+   ~corpus boyutuyla lineer** (Bölüm 4.2) — 96 MB bu lineer zarfın rahat içinde.
+2. **İngest kayıpsız ölçeklendi.** `corpus_bytes` tam (96.000.691), `soa_docs == topics
+   == 163.465`, `ingest_loss=0`. Sessiz kırpma/fallback yok; 92 SoA shard'ı (581 MB)
+   diskte, `shard_meta.json` sha256-committed (version 3).
+3. **Graf istatistikleri havuzla sınırlı kaldı** (`atoms=7419` ≈ 600 MB'ın 7318'i):
+   beklenen davranış — cümle düzeyinde tekrarlı corpus'ta n-gram çeşitliliği baytla değil
+   havuzla ölçeklenir. `anti_verbatim_audit_ok=1`.
+4. **Asıl sınır hâlâ derin eğitim (Bölüm 6.4 değişmedi).** Deep bütçe 192 KiB'e kırpılmış;
+   96 MB'ın yalnız bu dilimi derin eğitildi, **830.266 satır untrained** (dürüstçe raporlandı,
+   "eğitildi" diye ima edilmedi). Ama bütçe içinde **gerçek öğrenme** var: bpb 5,96 → 4,28
+   (−%28,2), 6144 optimizer adımı, hepsi grad-clipped, 0 non-finite.
+5. **Dilimli logits production'da doğrulandı.** `deep_chunk_rows=32 → deep_logits_bytes=65536`
+   (64 KiB); full-t_len tahsisi (1 MiB shard için ~2,1 GB) **değil**. Bağımsız prob
+   `soa_deep_step.lir` chunk_rows **verilmeden** koşulduğunda tam da bu full-t_len logits'i
+   ister ve **OOM-kill olur (ölçüldü: `exit=137`)**; `chunk_rows=32` ile OOM olmaz ama 1 MiB
+   shard'da 4 adım **>120 s** sürer — deep-adım maliyet tavanını (Bölüm 6.4) bağımsız olarak
+   doğrular.
+6. **Production zaman zarfı içinde.** `deep_deadline_stop=0`, toplam wall 167 s « 420 s deep
+   deadline ve server'ın 600 s `TRAIN_TIMEOUT_MS`'i. Kırpılmış bütçe timeout'a takılmadan biter.
+
+**Özet:** 96 MB, 600 MB'ın aksine **tek koşuda kayıpsız** işlenir (626 MB peak, 167 s);
+ingest ve graf deposu baytla ölçeklenir, graf *çeşitliliği* havuzla sınırlıdır, derin
+ağırlık eğitimi ise 192 KiB production bütçesiyle sınırlı kalır (830.266 satır untrained)
+— ama o bütçe içinde ölçülü, gerçek bir öğrenme (bpb −%28,2) gerçekleşir.
+
+### 9.4 Tekrar üretim
+
+```
+# 1. corpus (deterministik; sabit havuz, tek parça — 96 MB tek koşuda OOM olmaz)
+python3 ai/noema_v3/build_pretrain_corpus_at_scale.py \
+    --pool-file ai/noema_v3/pretrain_pool_snapshot.txt \
+    --out /tmp/p96/corpus.tr.txt --target-bytes 96000000
+#   → doc=163465 byte=96000691 tekrar=0 sha256=736c464b01e75197
+
+# 2. production trainer (native -O2)
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ut96
+
+# 3. pretraining (stdin 6 satır: in_txt bridge out_npg3 out_nv3g progress out_soa)
+#    out_soa'nın ÜST dizini (/tmp/p96) önceden var olmalı (Bölüm 6.5 #10)
+mkdir -p /tmp/p96
+printf '%s\n' /tmp/p96/corpus.tr.txt - /tmp/p96/out.npg3 /tmp/p96/out.nv3g - /tmp/p96/soa \
+  | /tmp/ut96            # → NOEMA_TRAIN_V3 ok=1; peak RSS /proc VmHWM ile ayrı süreçte ölç
+#   beklenen: ok=1 soa_docs=163465 topics=163465 corpus_bytes=96000691 ingest_loss=0
+#             atoms=7419 deep_budget=196608 deep_bpb_last≈4.278 deep_rows_untrained=830266
+#             deep_deadline_stop=0  ·  wall≈167 s  ·  peak VmHWM≈626 MB
+
+# 4. (opsiyonel) deep-adım maliyeti — DİKKAT: chunk_rows verilmezse full-t_len logits
+#    (~2,1 GB) ister ve OOM-kill olur; 1 MiB shard'da dilimli bile yavaştır (>120 s / 4 adım)
+./zig-out/bin/lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/sds96
+/tmp/sds96 /tmp/p96/soa/shard_0 4 32      # steps=4 chunk_rows=32 → 64 KiB logits (OOM yok)
+```
