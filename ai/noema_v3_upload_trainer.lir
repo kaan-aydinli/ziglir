@@ -352,6 +352,13 @@ fn main() -> i64 {
     // corpus that is bounded to read back, so training on volume means training on
     // them, not on the in-RAM sample.
     var shard_count: i64 = 0
+    // Total trainable rows packed across ALL shards (sum of each shard's t_all =
+    // stream_bytes - 1). nv3_stream_pack_shards already returns the total payload
+    // bytes in bytes_box[0]; it used to be freed unread, so the deep pass could only
+    // report untrained rows for the single shard it reached and silently undercounted
+    // every shard the budget never touched. Captured here so deep_rows_untrained can
+    // be reported honestly as (total rows - rows actually trained).
+    var soa_total_rows: i64 = 0
     if @string_len(out_soa) > 0 and @string_eq(out_soa, "-") == false {
         let _mk = @mkdir(out_soa, 493)
         let shards_box = @malloc(8) as *i64
@@ -375,6 +382,10 @@ fn main() -> i64 {
             if nd > 0 { nv3_ut_write_shard_meta(sdir, nd) }
             si = si + 1
         }
+        // Total trainable rows = total packed payload bytes minus one row per shard
+        // (each shard's t_all = stream_bytes - 1). Captured before bytes_box is freed.
+        soa_total_rows = bytes_box[0] - shards_box[0]
+        if soa_total_rows < 0 { soa_total_rows = 0 }
         @free(shards_box as *u8) @free(bytes_box as *u8)
     }
     nv3_ut_write_progress(prog_path, 92, total_stages, main_len)
@@ -402,13 +413,18 @@ fn main() -> i64 {
     var deep_clip_scale: f64 = 1.0
     var win_len_used: i64 = 0
     var win_steps_used: i64 = 0
+    // Warm-start telemetry: the promoted checkpoint is loaded before training, but the
+    // load result used to be discarded (`let _warm = ...`). A missing/corrupt checkpoint
+    // would silently drop the model to its seed-42 init with no word in the transcript -
+    // the same silent-failure class this pass exists to remove. Reported as warm_start_ok.
+    var warm_ok: i64 = 0
     if @string_len(out_npg) > 0 and @string_eq(out_npg, "-") == false {
         let tr = nv3_trainer_create(Nv3TrainerCfg {
             d_model: NV3_P6_D_MODEL, d_k: NV3_P6_D_K, d_h: NV3_P6_D_H, conv_k: NV3_P6_CONV_K,
             coarse_ckpt: NV3_P6_COARSE_CKPT, fine_ckpt: NV3_P6_FINE_CKPT, use_fp32_ckpt: 1, seed: 42,
         n_levels: NV3_DEFAULT_N_LEVELS
         })
-        let _warm = nv3_trainer_load_npg(tr, "ai/noema_v3/checkpoints/noema_v3_promoted.npg3")
+        warm_ok = nv3_trainer_load_npg(tr, "ai/noema_v3/checkpoints/noema_v3_promoted.npg3")
 
         // ---- Deep pass over the packed SoA shards -------------------------------
         // Before this, the shards written above were never read back: the only
@@ -419,29 +435,38 @@ fn main() -> i64 {
         // logits block that OOM-killed a 1 MiB shard is gone.
         //
         // The budget is corpus-proportional and bounded: corpus / 16 rows, clamped to
-        // [2 KiB, 192 KiB]. The ceiling is a TIME budget sized against the server's
-        // 600 s default TRAIN_TIMEOUT_MS, and it is calibrated to the WORST per-row
-        // cost measured, not the best: 0.78 ms/row on a 19 KiB corpus, but 2.10
-        // ms/row on an 8 MiB corpus whose 717 MB graph stays resident while training.
-        // 192 KiB rows therefore costs ~400 s in the slow case and ~150 s in the fast
-        // one, which leaves ingest inside the timeout. An earlier 512 KiB ceiling
-        // measured 1104 s end to end on 8 MiB - a production job would have been
-        // killed by its own timeout while reporting nothing, which is exactly the
-        // silent-failure class this pass exists to remove.
-        // A full deep pass over 600 MB measured ~147 hours, so the ceiling is not a
+        // [2 KiB, 768 KiB]. The ceiling is a TIME budget sized against the server's
+        // 600 s default TRAIN_TIMEOUT_MS and the NV3_UT_DEEP_DEADLINE_MS (420 s)
+        // wall-clock guard below. It was originally 192 KiB, calibrated to a per-row
+        // cost of 2.10 ms/row measured BEFORE the section 8 freeProvenLocalStructs fix
+        // (192 KiB then cost ~400 s). That fix removed the ~1.08 KB/row heap retention
+        // in the backward path and made the deep pass ~4x faster: re-measured on a 96 MB
+        // corpus (the largest that runs single-pass without OOM) the marginal cost is
+        // 0.534 ms/row, so 192 KiB now spends only ~105 s and wastes 315 s of the 420 s
+        // deadline. 768 KiB at 0.534 ms/row is ~420 s - it uses the deadline the way it
+        // was sized, and measured bpb falls 5.96 -> 3.24 (vs 5.96 -> 4.28 at 192 KiB).
+        // Raising the ceiling is only safe because the budget is now SPREAD across shards
+        // (per_shard below), so the deadline guard fires between short per-shard calls
+        // (~4.5 s each at 96 MB) instead of after one shard that already ran the whole
+        // budget; the guard therefore caps the deep pass at ~420 s even if the per-row
+        // cost drifts with host load or corpus size, keeping ingest+deep inside 600 s.
+        // A full deep pass over 600 MB still measured ~147 hours, so the ceiling is not a
         // claim about the data; stdin line 7 raises or removes it, and an explicit
-        // override also disables the wall-clock guard below. Whatever the budget
-        // leaves untrained is reported in deep_rows_untrained, never implied trained.
-        // The floor is small on purpose: a 19 KiB note should not pay for 16 KiB of
-        // training it does not have.
+        // override also disables the wall-clock guard below. Whatever the budget leaves
+        // untrained is reported in deep_rows_untrained (now over ALL shards), never
+        // implied trained. The floor is small on purpose: a 19 KiB note should not pay
+        // for 16 KiB of training it does not have.
         deep_budget = main_len / 16
         if deep_budget < 2048 { deep_budget = 2048 }
-        if deep_budget > 196608 { deep_budget = 196608 }
+        if deep_budget > 786432 { deep_budget = 786432 }
         if req_deep_budget > 0 { deep_budget = req_deep_budget }
-        // Per-shard wall-clock guard. It cannot interrupt a slice already running, so
-        // it only refuses to START another shard once the deadline has passed; with the
-        // default ceiling the budget is spent inside the first shard anyway. It exists
-        // for the operator who raises the budget by hand and then walks away.
+        // Per-shard wall-clock guard. It cannot interrupt a slice already running, so it
+        // only refuses to START another shard once the deadline has passed. Because the
+        // budget is spread (per_shard below), each shard call is short (~4.5 s at 96 MB),
+        // so this guard now fires often enough to cap the raised 768 KiB budget at ~420 s
+        // rather than letting one shard run the whole budget unchecked. It is the real
+        // time bound; the row budget bounds total work, and stdin line 7 (an explicit
+        // override) disables this guard for an operator who asks for a bigger pass.
         var deep_deadline_ns: i64 = NV3_UT_DEEP_DEADLINE_MS * 1000000
         if req_deep_budget > 0 { deep_deadline_ns = 0 }
         // 32 rows per slice = a 65536-byte readout, the top of the 32-64 KiB range.
@@ -452,6 +477,20 @@ fn main() -> i64 {
         // peak RSS flat (22.6 MB vs 118.4 MB for the same shard unsliced).
         deep_chunk = 32
         if req_chunk_rows > 0 { deep_chunk = req_chunk_rows }
+        // Spread the budget across shards: each shard trains at most per_shard rows. This
+        // (a) makes the deep pass sample the WHOLE corpus - the head of every shard -
+        // instead of spending the entire budget on shard_0's head (at 96 MB the old loop
+        // trained 192 KiB of shard_0 and never opened shards 1..91), and (b) makes the
+        // per-shard deadline guard effective: it now fires between short calls (~per_shard
+        // rows each, ~4.5 s at 96 MB) rather than after one shard that already consumed the
+        // whole budget, so the 420 s ceiling robustly bounds the pass even though the
+        // raised 768 KiB budget would otherwise run ~420 s inside a single shard with no
+        // opportunity to stop. per_shard floors at deep_chunk so every shard gets >= 1 slice.
+        var per_shard: i64 = deep_budget
+        if shard_count > 0 {
+            per_shard = deep_budget / shard_count
+            if per_shard < deep_chunk { per_shard = deep_chunk }
+        }
 
         if shard_count > 0 {
             let deep_stats = @malloc(16 * 8) as *i64
@@ -461,6 +500,7 @@ fn main() -> i64 {
             while di < shard_count {
                 var rows_left: i64 = 0
                 if deep_budget > deep_bytes { rows_left = deep_budget - deep_bytes }
+                if rows_left > per_shard { rows_left = per_shard }
                 if deep_deadline_ns > 0 {
                     // @time_ns() is u64, so the elapsed span is cast before it meets
                     // the i64 deadline (LIR-E3004 rejects the mixed comparison).
@@ -485,7 +525,6 @@ fn main() -> i64 {
                         deep_clipped = deep_clipped + deep_stats[4]
                         deep_nonfinite = deep_nonfinite + deep_stats[5]
                         deep_bad = deep_bad + deep_stats[3]
-                        deep_untrained = deep_untrained + deep_stats[12]
                         if deep_bpb_first == 0 { deep_bpb_first = deep_stats[7] }
                         deep_bpb_last = deep_stats[8]
                         deep_norm_sq = deep_tele[0]
@@ -501,6 +540,14 @@ fn main() -> i64 {
             @free(deep_stats as *u8)
             @free(deep_tele as *u8)
         }
+        // Honest untrained count: total trainable rows across ALL shards minus the rows
+        // the budget actually reached. The old per-shard `+= deep_stats[12]` accumulation
+        // only counted the shard the budget touched and silently dropped every shard it
+        // never reached, understating the gap (at 96 MB it reported 830266 untrained when
+        // ~94M rows - the 91 untouched shards - were never deep-trained at all).
+        // soa_total_rows is the packed total captured from bytes_box[0] during ingest.
+        deep_untrained = soa_total_rows - deep_bytes
+        if deep_untrained < 0 { deep_untrained = 0 }
         npg_steps = npg_steps + deep_steps
         nv3_ut_write_progress(prog_path, 50, total_stages, main_len)
 
@@ -532,7 +579,17 @@ fn main() -> i64 {
         var st: i64 = 0
         while st < target_steps {
             var w_off: i64 = 0
-            if main_len > (win_len + 4) { w_off = (st * 97) % (main_len - win_len - 1) }
+            // Spread the sample windows evenly across the WHOLE corpus. The old
+            // `(st * 97) % (main_len - win_len - 1)` only wraps when target_steps*97
+            // exceeds the corpus, i.e. for small corpora; at 96 MB st*97 (st<128) tops
+            // out at 12319, so every window landed in the first ~12.8 KB and this "cheap
+            // in-RAM sample of the graph text" never saw the other 99.99% of the corpus.
+            // Even spacing (st * span / target_steps) covers [0, span) uniformly at any
+            // corpus size and stays deterministic.
+            if main_len > (win_len + 4) {
+                let w_span = main_len - win_len - 1
+                w_off = (st * w_span) / target_steps
+            }
             let cur_w = if main_len > (w_off + 2) {
                 if (main_len - w_off - 1) < win_len { main_len - w_off - 1 } else { win_len }
             } else { 0 }
@@ -634,6 +691,9 @@ fn main() -> i64 {
     // first slice scored at the incoming weights, deep_bpb_last the last slice scored
     // after every earlier slice's update, so a falling pair is the run showing that it
     // learned rather than asserting it. window_* is the cheap in-RAM sample loop.
+    print("warm_start_ok=") printInt(warm_ok)
+    print("deep_total_rows=") printInt(soa_total_rows)
+    print("soa_shard_count=") printInt(shard_count)
     print("deep_shards=") printInt(deep_shards)
     print("deep_bytes=") printInt(deep_bytes)
     print("deep_budget=") printInt(deep_budget)

@@ -1024,3 +1024,116 @@ printf '%s\n' /tmp/p96/corpus.tr.txt - /tmp/p96/out.npg3 /tmp/p96/out.nv3g - /tm
 ./zig-out/bin/lir build -O2 ai/noema_v3/perf/soa_deep_step.lir --backend=native -o /tmp/sds96
 /tmp/sds96 /tmp/p96/soa/shard_0 4 32      # steps=4 chunk_rows=32 → 64 KiB logits (OOM yok)
 ```
+
+---
+
+## 10. Derin eğitim hataları ve düzeltmeleri (2026-11-26)
+
+Bölüm 9'daki 96 MB koşusunun transkripti ve `ai/noema_v3_upload_trainer.lir`'in derin
+eğitim yolu incelenirken **beş hata/sorun** bulundu ve düzeltildi. Hepsi yalnız
+`upload_trainer.lir` içinde — çekirdek `noema_v3_trainer.lir` / `noema_v3_ek_hnb.lir`
+değişmedi, dolayısıyla 228-test suite'i, locked checkpoint ve bit-exact referanslar
+etkilenmez (`upload_trainer.lir`'i hiçbir `ai/tests/*.lir` import etmez; suite testi
+`noema_v3_13_prod_non_verbatim` committed checkpoint kullanır, taze eğitim yapmaz).
+
+### 10.1 Bulunan hatalar/sorunlar (kod kanıtlı)
+
+| # | sorun | kök neden | düzeltme öncesi etki (96 MB) |
+|---|---|---|---|
+| 1 | **`deep_rows_untrained` yanlış sayıyordu** (dürüstlük hatası) | deep loop yalnız `if rows_left > 0` bloğunda `+= deep_stats[12]` (shard'ın `t_all - row_budget`'ı) biriktiriyordu; bütçe bitince **hiç açılmayan shard'lar sayılmıyordu**. `nv3_stream_pack_shards`'ın döndürdüğü toplam satır (`bytes_box[0]`) **okunmadan `@free` ediliyordu** | `deep_rows_untrained=830266` raporlandı; gerçekte **~93,25M satır** (91 dokunulmamış shard) eğitilmemişti — boşluk ~112× eksik raporlandı |
+| 2 | **Window-sample coverage hatası** | `w_off = (st * 97) % (main_len - win_len - 1)` yalnız `target_steps*97 > corpus` ise sarar (küçük corpus); 96 MB'da `st*97` (st<128) ≤ 12319 → modulo identity | 128 pencerenin **hepsi ilk ~12,8 KB'da**; "graph text'in in-RAM örneği" corpus'un %99,99'unu hiç görmedi |
+| 3 | **Bütçe tavanı bayattı** (az-eğitim) | 192 KiB tavanı, **Bölüm 8 `freeProvenLocalStructs` düzeltmesinden ÖNCE** ölçülen 2,10 ms/satır'a kalibreydi (192 KiB ≈ 400 s). Bölüm 8 geri-yoldaki ~1,08 KB/satır tutulmasını kaldırdı ve deep pass'i **~4× hızlandırdı** | yeniden ölçüldü: **0,534 ms/satır** (96 MB, resident graf). 192 KiB artık yalnız **~105 s** harcıyor, 420 s deadline'ın **315 s'i boşa** gidiyordu |
+| 4 | **Bütçe tek shard'da harcanıyordu** (coverage) | loop `max_rows = rows_left` (tüm kalan bütçe) veriyordu → shard_0 tüm bütçeyi alıyor, shard 1..91 **hiç açılmıyordu** | `deep_shards=1`; tüm eğitim shard_0'ın head'inde, corpus çeşitliliği yok |
+| 5 | **Warm-start sonucu atılıyordu** (sessiz-başarısızlık telemetry boşluğu) | `let _warm = nv3_trainer_load_npg(...)` dönüşü kullanılmıyordu | promoted checkpoint eksik/bozuk olsa model **sessizce** seed-42 init'e düşer, transkriptte tek kelime yok |
+
+### 10.2 Düzeltmeler
+
+1. **`deep_rows_untrained` artık dürüst:** `bytes_box[0]` (tüm shard'lara paketlenen toplam
+   payload = toplam eğitilebilir satır) ingest sırasında `soa_total_rows`'a yakalanıyor ve
+   `deep_rows_untrained = soa_total_rows - deep_bytes` olarak raporlanıyor (tüm shard'lar
+   üzerinden, yalnız dokunulanlar değil). Yeni anahtar `deep_total_rows` paydayı veriyor.
+2. **Window örnekleri tüm corpus'a eşit yayılıyor:** `w_off = (st * (main_len - win_len - 1))
+   / target_steps` — her corpus boyutunda `[0, span)` üzerinde düzgün, deterministik.
+3. **Bütçe tavanı 192 KiB → 768 KiB** (yeniden kalibre): 0,534 ms/satır × 768 KiB ≈ 420 s,
+   yani `NV3_UT_DEEP_DEADLINE_MS` deadline'ı tasarlandığı gibi kullanılıyor.
+4. **Bütçe shard'lara yayılıyor:** `per_shard = deep_budget / shard_count` (taban `deep_chunk`),
+   loop'ta `rows_left` buna cap'leniyor. İki kazanç: (a) deep pass artık **her shard'ın
+   head'ini** örnekliyor (tüm corpus), (b) **per-shard deadline guard etkili** — artık ~4,5 s'lik
+   kısa çağrılar arasında ateşleniyor (bütçenin tamamını koşan tek bir shard'dan sonra değil),
+   böylece yükseltilmiş 768 KiB tavanı per-satır maliyeti host yükü/corpus boyutuyla kaysa bile
+   deep pass'i ~420 s'de robust şekilde sınırlıyor.
+5. **`warm_start_ok` raporlanıyor:** load sonucu artık yakalanıp transkripte yazılıyor.
+
+### 10.3 Ölçülen sonuçlar (96 MB corpus, önce / sonra)
+
+İkisi de tek koşu, native -O2, varsayılan bütçe yolu (stdin line 7 yok). "Önce" = Bölüm 9
+(eski 192 KiB tavan, yayma yok); "Sonra" = düzeltilmiş binary.
+
+| gösterge | önce (Bölüm 9) | **sonra (düzeltilmiş)** |
+|---|---|---|
+| deep_shards | 1 | **92** (tüm shard'lar) |
+| deep_bytes (eğitilen satır) | 196.608 | **786.416** (4×) |
+| deep_optimizer_steps | 6.144 | **24.656** |
+| **deep_bpb_first → last** | 5,96118 → 4,278277 | 5,96118 → **2,209998** |
+| deep_rows_untrained | 830.266 **(eksik sayım)** | **93.252.615 (dürüst)** |
+| deep_total_rows | (raporlanmıyordu) | **94.039.031** |
+| warm_start_ok | (raporlanmıyordu) | **1** |
+| deep_deadline_stop / deep_bad_shards | 0 / 0 | **0 / 0** |
+| deep_skipped_nonfinite_steps | 0 | 0 |
+| ok / anti_verbatim_audit_ok | 1 / 1 | **1 / 1** |
+| ingest_loss / soa_docs / corpus_bytes | 0 / 163.465 / 96.000.691 | **0 / 163.465 / 96.000.691** (kayıpsız, değişmedi) |
+| wall / peak RSS (VmHWM) | 167,1 s / 626 MB | **526,0 s / 626 MB** (< 600 s timeout) |
+
+**Ana bulgu — yayma öğrenmeyi ölçülebilir şekilde iyileştiriyor.** Aynı 768 KiB bütçede:
+shard_0'ın head'ine harcanınca `bpb_last=3,242` (Bölüm 9-ölçüm koşusu), 92 shard'a yayılınca
+**`bpb_last=2,210`**. Eşit satır sayısı, daha çeşitli coverage → belirgin daha düşük bpb.
+`deep_bad_shards=0`: 92 shard'ın hepsi yüklendi (Bölüm 6.5 #11 doc-taşması kırılganlığı
+tetiklenmedi; corpus ~587 B/doc, taşma « 21 KB pay).
+
+**Zaman zarfı:** deep pass ~414 s (768 KiB / 0,534 ms/satır), `deep_deadline_stop=0` (bütçe
+420 s deadline'ın hemen altında bağladı); overhead (ingest+graf+NPG+window+checkpoint+probe)
+~112 s; toplam **526 s < 600 s** server `TRAIN_TIMEOUT_MS`. Maliyet host yüküyle yükselirse
+deadline guard (yayma sayesinde ~4,5 s'de bir ateşlenir) deep pass'i 420 s'de keser → toplam
+≤ ~532 s kalır. Yani tavan yükseltmesi timeout güvenliği pahasına değil.
+
+### 10.4 Production yolu bozulmadı (phase10-proxy)
+
+`phase10_prod_audit.py` trainer'ı **5 satır stdin** ile (out_soa YOK) çağırır → shard pack ve
+deep pass atlanır (yukarıdaki düzeltmeler 1-4 bu yolda no-op), yalnız window-sample loop koşar
+(düzeltme 2 burada aktif). Prod corpus (`corpus_prod_foundation.tr.txt`, 19.620 B) ile proxy koşu:
+
+```
+ok=1  anti_verbatim_audit_ok=1  topics=48  corpus_bytes=19620  warm_start_ok=1
+soa_shard_count=0  deep_shards=0  deep_rows_untrained=0  window_len=48 window_steps=16 window_bytes=768
+artifacts: out.npg3=70712 B  out.nv3g=211321 B  (ikisi de non-empty)
+```
+
+phase10'un trainer assert'lerinin hepsi (`ok==1`, `anti_verbatim_audit_ok==1`,
+`topics >= len(upload_lines)`, non-empty `.npg3`/`.nv3g`) geçiyor. Anti-verbatim garantisi
+graf-taraflı (`.nv3g` forbidden listeleri ingest'ten, değişmedi), dolayısıyla window-sample
+ağırlık değişikliği onu etkilemez; `anti_verbatim_audit_ok=1` bunu doğruluyor.
+
+### 10.5 Tekrar üretim
+
+```
+# corpus (Bölüm 9.4 ile aynı, deterministik 96 MB)
+python3 ai/noema_v3/build_pretrain_corpus_at_scale.py \
+    --pool-file ai/noema_v3/pretrain_pool_snapshot.txt \
+    --out /tmp/p96/corpus.tr.txt --target-bytes 96000000
+
+# trainer (düzeltilmiş kaynak) + 96 MB koşusu (varsayılan bütçe = 768 KiB + yayma)
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ut96c
+mkdir -p /tmp/p96v
+printf '%s\n' /tmp/p96/corpus.tr.txt - /tmp/p96v/out.npg3 /tmp/p96v/out.nv3g - /tmp/p96v/soa \
+  | /tmp/ut96c        # peak RSS /proc VmHWM ile ayrı süreçte ölçülür
+#   beklenen: ok=1 anti_verbatim_audit_ok=1 warm_start_ok=1 deep_shards=92 soa_shard_count=92
+#             deep_bytes≈786416 deep_total_rows=94039031 deep_rows_untrained≈93252615
+#             deep_bpb_last≈2.21 deep_deadline_stop=0 deep_bad_shards=0 · wall≈526 s · peak≈626 MB
+
+# phase10-proxy (küçük prod corpus, 5 satır stdin, out_soa yok → deep pass no-op)
+printf '%s\n' ai/noema_v3/corpus_prod_foundation.tr.txt - /tmp/p10.npg3 /tmp/p10.nv3g - \
+  | /tmp/ut96c        # beklenen: ok=1 anti_verbatim_audit_ok=1 topics=48 warm_start_ok=1
+
+# per-satır maliyeti ölçümü (Bölüm 9-sonrası yeniden kalibrasyon; line 7 = açık bütçe, deadline off)
+#   192 KiB → 167,1 s ; 768 KiB → 482,0 s  ⇒  marginal (482-167)/(786432-196608) = 0,534 ms/satır
+```
