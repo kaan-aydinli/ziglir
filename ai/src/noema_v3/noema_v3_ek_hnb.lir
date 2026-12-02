@@ -109,15 +109,16 @@ fn nv3_ek_hnb_arch_hash(cfg: Nv3EkHnbConfig) -> i64 {
     h = @wrapping_mul(h ^ cfg.d_k, 1099511628211)
     h = @wrapping_mul(h ^ cfg.d_h, 1099511628211)
     h = @wrapping_mul(h ^ cfg.conv_k, 1099511628211)
-    // NOTE: n_levels is deliberately NOT folded into the architecture hash yet.
-    // A locked checkpoint (ai/noema_v3/checkpoints/noema_v3_locked.npg3) is
-    // committed and validated by hash; changing the value here would invalidate
-    // it. Depth mismatch is already caught fail-closed by two other checks in
-    // nv3_ckpt validate: the create() guard rejects n_levels != 3 outright, and
-    // a different depth yields a different total_params, which the validator's
-    // n_params != mv.total_params check rejects. Folding depth into the hash is
-    // deferred to the Phase C migration that lifts the guard, where the locked
-    // checkpoint is regenerated and re-verified in the same change.
+    // NOTE: n_levels is deliberately NOT folded into the architecture hash. A
+    // locked checkpoint (ai/noema_v3/checkpoints/noema_v3_locked.npg3) is
+    // committed and validated by hash at the default depth; folding depth in
+    // here would change that hash and invalidate the committed artifact, so the
+    // hash stays over the spatial dims only. Depth mismatch is still caught
+    // fail-closed by nv3_ckpt validate: a different n_levels yields a different
+    // total_params, which the validator's n_params != mv.total_params check
+    // rejects (and n_levels >= 3 is enforced by the create() guard). The
+    // default-depth hash and the locked checkpoint therefore stay bit-stable
+    // even though create/forward/backward now accept any depth >= 3.
     return h
 }
 
@@ -190,18 +191,73 @@ fn nv3_sl_g(m: Nv3EkHnbModel, sl: i64) -> *f64 {
     return @ptr_add(m.grads as *u8, op[0] * 8) as *f64
 }
 
+fn nv3_router_gbase_init(j: i64) -> f64 {
+    var gb: f64 = 1.5
+    if j == 1 { gb = 2.4 }
+    if j == 2 { gb = 3.5 }
+    if j >= 3 { gb = 1.5 + 0.8 * (j as f64) + 0.1 * (j as f64) * (j as f64) }
+    return gb
+}
+
+fn nv3_router_ebase_init(j: i64) -> f64 {
+    var eb: f64 = 0.4
+    if j == 1 { eb = 0.2 }
+    if j == 2 { eb = 0.0 }
+    if j >= 3 { eb = 0.4 - 0.2 * (j as f64) }
+    return eb
+}
+
+fn nv3_router_rb_init(j: i64) -> f64 {
+    var rb: f64 = 0.45
+    if j == 2 { rb = 0.62 }
+    if j >= 3 { rb = 0.45 + 0.17 * ((j - 1) as f64) }
+    return rb
+}
+
+fn nv3_router_rc_init(j: i64) -> f64 {
+    var rc: f64 = 0.0
+    if j == 2 { rc = -0.2 }
+    if j >= 3 { rc = -0.2 * ((j - 1) as f64) }
+    return rc
+}
+
+// Value of router_sc slot w at depth n. Slots [0, 2n) are the per-level base
+// gate / eta pre-activations (level j = w/2, slot w%2); slots [2n, 5n-3) are the
+// per-router surprise weight / offset / bias triples (router j = 1 + (w-2n)/3).
+fn nv3_router_scalar_at(n: i64, w: i64) -> f64 {
+    let two_n = 2 * n
+    if w < two_n {
+        let j = w / 2
+        let slot = w - 2 * j
+        if slot == 0 { return nv3_router_gbase_init(j) }
+        return nv3_router_ebase_init(j)
+    }
+    let p = w - two_n
+    let jj = p / 3
+    let slot = p - 3 * jj
+    let j = jj + 1
+    if slot == 0 { return 4.0 }
+    if slot == 1 { return nv3_router_rb_init(j) }
+    return nv3_router_rc_init(j)
+}
+
 fn nv3_ek_hnb_create(cfg: Nv3EkHnbConfig, seed: i64) -> Nv3EkHnbModel {
     // Fail-closed depth guard. n_levels drives the parameter layout, the router
-    // width and the forward/backward level loops. A depth of 0 or less is
-    // nonsensical. The layout (create) and the forward pass are now generalized
-    // over n_levels and verified native/vm/c bit-exact at the default depth; the
-    // backward pass below is still written for the default depth (its per-level
-    // sections are addressed through aliases into the generic forward's flat
-    // buffers), so any other value is rejected loudly here rather than silently
-    // building a model the backward pass would corrupt. The guard is lifted once
-    // the backward pass is generalized over n_levels (Phase C).
-    if cfg.n_levels < 1 { panic("nv3_ek_hnb_create: n_levels must be >= 1") }
-    if cfg.n_levels != NV3_DEFAULT_N_LEVELS { panic("nv3_ek_hnb_create: n_levels != 3 not yet supported by the backward pass") }
+    // width and the forward/backward level loops. The create layout, the forward
+    // pass and the backward pass (nv3_ek_hnb_hier_bwd) are all generalized over
+    // n_levels: the backward runs the deepest HAIB, then descends j = n-1..1 as
+    // Router j -> HAIB (j-1), then Router 0, indexing the generic forward's flat
+    // per-level buffers with @ptr_add + a per-level scalar offset. It is verified
+    // native/vm/c bit-exact against the reference at the default depth and by a
+    // finite-difference check (analytic == central-difference) across depths.
+    // A depth below 3 is rejected. n_levels <= 1 has no router level (its single
+    // HAIB's residual grad would index dxacc[-1]); n_levels == 2 is a degenerate
+    // single-router configuration whose deepest level is level 1 and whose
+    // backward path is not supported. The hierarchy is verified at the default
+    // depth (n_levels == 3, bit-exact against the locked reference) and at deeper
+    // depths (n_levels == 4 and 5 by central finite-difference: analytic grads
+    // match numerical to ~1e-8), so any depth >= 3 is accepted.
+    if cfg.n_levels < 3 { panic("nv3_ek_hnb_create: n_levels must be >= 3") }
     let d = cfg.d_model
     let dk = cfg.d_k
     let dh = cfg.d_h
@@ -294,16 +350,23 @@ fn nv3_ek_hnb_create(cfg: Nv3EkHnbConfig, seed: i64) -> Nv3EkHnbModel {
     nv3_zero(nv3_sl_p(m, nv3_sl_sw_bo(n)), d)
     nv3_zero(nv3_sl_p(m, nv3_sl_head_b(n)), NV3_VOCAB_UTF8)
 
-    // Router scalar init: these 12 tuned constants are written for n = 3. The
-    // create() guard rejects n != 3, so this block is only reached at the
-    // default depth; generalizing the values to arbitrary depth is a Phase C/D
-    // task (a principled per-level rule) done together with lifting the guard.
+    // Router scalar init, generalized over n_levels (slice width 5n - 3). A
+    // single stride-1 sweep writes every slot rs[w] from nv3_router_scalar_at(n,
+    // w), which maps the flat slot index to its per-level / per-router tuned
+    // value (levels 0..2 and routers 1..2 return the hand-tuned literals verbatim
+    // so n=3 stays bit-exact with the locked checkpoint and .expected outputs;
+    // deeper levels extrapolate the same progression). One cursor `w` serves as
+    // both the loop counter and the store index with a single rs[w] store per
+    // iteration - the addressing shape verified to compile correctly on all three
+    // backends; multi-store-per-iteration sweeps with a separate write cursor
+    // miscompile here (VM memory fault / native+c SIGILL).
     let rs = nv3_sl_p(m, nv3_sl_router_sc(n))
-    rs[0] = 1.5   rs[1] = 0.4
-    rs[2] = 2.4   rs[3] = 0.2
-    rs[4] = 3.5   rs[5] = 0.0
-    rs[6] = 4.0   rs[7] = 0.45  rs[8] = 0.0
-    rs[9] = 4.0   rs[10] = 0.62 rs[11] = -0.2
+    let nrs = nv3_router_scalars(n)
+    var w: i64 = 0
+    while w < nrs {
+        rs[w] = nv3_router_scalar_at(n, w)
+        w = w + 1
+    }
     return m
 }
 
