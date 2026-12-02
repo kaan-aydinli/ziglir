@@ -1387,3 +1387,33 @@ bilinen gürültüsü içinde: üç koşunun spread'i 2.055-2.125 (~±%3), merge
 < 465 s), nonfinite=0, descent 5.96118 -> 2.125, ingest_loss=0, anti_verbatim=1, peak 626 MB.
 Not: host varyansı wall'ı 530.6 -> 552.3 -> 571.4 s taşıdı; 465 s deadline'ı deep-pass'i
 (~451 s) hâlâ güvenli marjla kapsıyor.
+
+### 12.11 Gerçek inference: prompt→response harness (production şekli)
+
+`ai/noema_v3/perf/prompt_response.lir`: eğitimli production checkpoint'i (8828 parametre,
+NV3_P6 şekli d_model=12/d_k=8/d_h=20/conv_k=3 — 96 MB production koşusunun `out.npg3`'ü)
+yükleyip gerçek ağırlık-güdümlü üretim yolunu (`nv3_trainer_generate_utf8_valid`, phase-9
+bench'in pinlediği fonksiyon) çalıştırır; yanıt baytları + üretici metrikleri (nll nats/byte,
+normalize entropi, seçilen-bayt olasılığı) basar. Not: `noema_v3_infer_cli.lir` küçük TEST
+şeklini (d_model=6) sabit-kodladığı için production checkpoint'lerinde fail-closed düşer
+(n_params uyuşmazlığı); bu harness production şeklinin karşılığıdır.
+
+Clip-256 koşusunun checkpoint'iyle (bpb_first 5.96118 → bpb_last 2.125247, merged 3.169150,
+24656 adım) ölçülen gerçek çıktılar (gen_len=96, prov=USER_INPUT):
+
+| prompt | yanıt (ilk ~60 B) | nll | prob |
+|---|---|---|---|
+| `Türkiye'de bugün hava` | `kğğrekindeni kçrakkalını dölççrelerilde birçeklemeliğindeni...` | 1.035 | 0.436 |
+| `Merhaba nasılsın?` | `yümçeklendelinde kçrakkğğreki birildeninedik dönçreseli sayrı...` | 1.086 | 0.436 |
+| `Deniz kenarında bir ev` | `rilendekinde kçrakkğğreli birçekleridiriniyneliği döndeğilde...` | 1.125 | 0.415 |
+| `The meaning of life is` | `aktını kçrarkalırdağlendeklerini döndeliriniylççreki birßçemeliğik...` | 1.170 | 0.391 |
+
+Dürüst değerlendirme: (1) Model Türkçe ortografi + morfolojiyi öğrenmiş — geçerli UTF-8,
+gerçek ek zincirleri (-lerilde, -meliği, -ndekinde), boşluklu kelime yapısı, Türkçe karakter
+dağılımı (ğ/ç/ö/ı); nadir ß sızıntısı var. (2) Anlamsal prompt-koşulluluk YOK: yanıtlar
+prompt'tan büyük ölçüde bağımsız, model kendi yüksek-olasılıklı fragman吸引cısına düşüyor
+("kçrakkğğre...", "yümçekleme..."); İngilizce prompt da Türkçe-benzeri yanıt üretiyor.
+(3) Ölçülebilir prompt duyarlılığı mevcut: İngilizce bağlam nll'i yükseltip (1.035→1.170)
+prob'u düşürüyor (0.436→0.391) — model İngilizce bağlamı "beklenmedik" buluyor. Bu, 8828
+parametrelik byte-düzeyi bir modelin 768 KiB eğitim bütçesiyle (24656 adım) ulaşabileceği
+dürüst seviyedir: ortografi/morfoloji gerçek, dilbilgisi-ötesi kompozisyon yok.
