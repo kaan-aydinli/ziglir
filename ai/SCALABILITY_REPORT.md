@@ -1417,3 +1417,18 @@ prompt'tan büyük ölçüde bağımsız, model kendi yüksek-olasılıklı frag
 prob'u düşürüyor (0.436→0.391) — model İngilizce bağlamı "beklenmedik" buluyor. Bu, 8828
 parametrelik byte-düzeyi bir modelin 768 KiB eğitim bütçesiyle (24656 adım) ulaşabileceği
 dürüst seviyedir: ortografi/morfoloji gerçek, dilbilgisi-ötesi kompozisyon yok.
+
+### 12.12 Taze koşu: uçtan uca deterministik reproduksiyon (ölçüldü)
+
+`e7527a4` koduyla sıfırdan koşulan 96 MB production eğitimi (fresh sandbox: corpus sha256
+`736c464b01e75197` bit-exact yeniden üretildi), clip-256 A/B koşusunun **tüm deep metriklerini
+bit-bit reproduce etti**: bpb_first=5.96118, bpb_last=2.125247, merged=3.169150,
+gnorm_max=1825.777725, clipped=1004/24656, nonfinite=0, 92/92 shard, deadline_stop=0.
+Checkpoint sha256(ilk 16)=`1f53dba8c03fb10c`; wall 566.1 s (host varyansı bandı 530.6-571.4 s —
+sayılar varyanstan etkilenmiyor, yalnız wall etkileniyor). Inference da deterministik: aynı
+prompt kümesi `prompt_response` harness'ıyla **bit-identical yanıtlar + 6 ondalık aynı
+metrikler** verdi. İki ek dürüst gözlem: (1) attractör kanıtı — `Su hayattır çünkü` ile
+`Bir zamanlar uzak bir köyde` promptları **bayt-özdeş yanıt** üretti (model prompt'tan
+bağımsız kendi yüksek-olasılık fragmanına yakınsıyor; §12.11'in somut doğrulaması);
+(2) 192-bayt uzun üretimde ilk cümle-sonu noktası göründü (noktalama da öğrenilmiş),
+nll 1.228'e yükseldi (uzayan kuyrukta kendi seçtiği baytlar dışında daha "şaşırtıcı" bölge).
