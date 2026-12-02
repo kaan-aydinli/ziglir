@@ -1137,3 +1137,112 @@ printf '%s\n' ai/noema_v3/corpus_prod_foundation.tr.txt - /tmp/p10.npg3 /tmp/p10
 # per-satır maliyeti ölçümü (Bölüm 9-sonrası yeniden kalibrasyon; line 7 = açık bütçe, deadline off)
 #   192 KiB → 167,1 s ; 768 KiB → 482,0 s  ⇒  marginal (482-167)/(786432-196608) = 0,534 ms/satır
 ```
+
+
+---
+
+## Bölüm 11 — Pretraining hız + kalite optimizasyonu (ölçüm-güdümlü)
+
+### 11.1 Görev ve yöntem
+
+Amaç: noema_v3 derin pretraining'in **hem hızını (wall) hem kalitesini (bpb)** birlikte artırmak;
+«ölçmeden iddia yok» ilkesiyle. Hızlı iterate için 8 MB A/B çatısı kuruldu (`/tmp/ab/ab.py`:
+`corpus8.tr.txt`, stdin satır 7=bütçe, satır 8=`chunk_rows`; `bpb_last`/`wall`/`steps`/tepe RSS).
+Taban (üretim: düz lr=0.015, ns_steps=4, max_grad_norm=2.0, chunk_rows=32, bütçe=128 KiB):
+**wall=55.0 s, bpb_last=3.181, steps=4096, clipped=4096 (her adım kırpılıyor), nonfinite=0.**
+
+### 11.2 Wall dağılımı (zaman nereye gidiyor)
+
+İki-bütçe sondası (256 vs 4096 adım; bütçe=8192 → wall=14.0 s) + chunk süpürmesi 55 s'yi ayrıştırır:
+**pack** (corpus→SOA, 8 M satır) ~11.3 s (%21); **ileri/geri** ~0.212 ms/satır → 27.8 s (%51);
+**apply_grads** (Muon+Adam) ~3.90 ms/adım → 16.0 s (%29; Newton–Schulz ~%40, eleman-bazlı ~%60);
+adım maliyeti (55−14)/(4096−256) = **10.68 ms/adım**. Eğitim baskın (%79).
+
+### 11.3 8 MB A/B sonuçları — ve neden YANILTICI
+
+| varyant (8 MB, chunk=32) | wall | bpb_last | kalite | hız |
+|---|---|---|---|---|
+| taban lr=0.015 | 55.0s | 3.181 | — | — |
+| chunk=16 (8192 adım) | 71.1s | 2.573 | +%19 | −%29 |
+| chunk=64 (2048 adım) | 61.8s | 3.019 | +%5 | −%13 |
+| lr=0.030 / 0.045 / 0.060 | 55s | 3.095 / 3.003 / 2.911 | +%2.7…+%8.5 | nötr |
+| ns_steps=3 | 53.4s | 3.302 | −%3.8 | +%2.9 |
+| shard-başına kosinüs (peak 0.030→min 0.003) | 55.6s | 3.156 | +%0.8 | nötr |
+
+8 MB'da lr=0.060 «+%8.5 Pareto kazancı» gibi GÖRÜNDÜ. Bu **yanıltıcıydı** (bkz. 11.4).
+
+### 11.4 🔴 8 MB lr yanıltıcı — 96 MB production U-şekilli (lr=0.015 optimal)
+
+lr=0.060, 96 MB production'da (varsayılan bütçe=786432, **24656 adım**) doğrulandı:
+
+| production lr (96 MB) | deep_bpb_last | tabana göre |
+|---|---|---|
+| 0.010 | 2.797371 | +%26 KÖTÜ |
+| **0.015 (taban)** | **2.209998** | **optimal (dip)** |
+| 0.060 | 2.817807 | +%27 KÖTÜ |
+
+**U-şekilli:** production'da lr=0.015 OPTİMAL; hem yüksek (0.060, over-shoot) hem düşük (0.010, yavaş
+yakınsama) lr kaliteyi ~%27 düşürür. 8 MB'ın «lr=0.060 +%8.5» sonucu production'da **TERSİNE** döndü
+(−%27). Sebep: 8 MB step rejimi (4096 adım) production'ı (24656 adım) temsil etmiyor — az-adımda
+yüksek lr hızlı yakınsar (iyi), çok-adımda over-shoot eder (kötü). **lr optimali adım sayısına bağlı.**
+lr=0.060 REDDEDİLDİ (kod tabana geri alındı, regresyon önlendi).
+
+### 11.5 ✅ KAZANÇ: per-shard warmup+cosine LR çizelgesi (96 MB production doğrulandı)
+
+Düz lr=0.015 yerine **shard-başına warmup+kosinüs** çizelge: `lr_shard = nv3_preopt_lr(di+1,
+warmup_shards, shard_count, 0.020, 0.010)` — peak 0.020 → min 0.010, %10 warmup (`warmup_shards =
+shard_count/10`). Ortalama lr ≈ 0.015 (= U-şekilli production optimumu, 11.4), şekil üzerine warmup
+-stabilitesi + sonda decay (generalization) ekler. `run_soa_chunked`'a yalnız `lr_shard` geçirilir →
+kernel ve özellik testleri (noema_v3_03/05) değişmez (per-shard, `upload_trainer.lir` deep pass).
+
+96 MB production verify (varsayılan bütçe=786432, 92 shard, 24656 adım):
+
+| config | deep_bpb_last | wall | nonfinite | descent | locked shard |
+|---|---|---|---|---|---|
+| düz lr=0.015 (taban, §10.5) | 2.209998 | 526.0s | 0 | ✓ | bit-exact |
+| **schedule (peak 0.020→min 0.010)** | **2.098708** | **530.6s** | **0** | **✓** | **bit-exact** |
+
+**Kalite +%5.0 (bpb_last 2.210→2.099), hız nötr (526→530.6 s, +%0.9), bütçe/kapsam korundu,**
+`deep_shards=92`, `ingest_loss=0`, `anti_verbatim_audit_ok=1`, `warm_start_ok=1`, `deep_deadline_stop=0`.
+Çizelgenin son shard'ı min-lr=0.010'da koşar (son-dilim `bpb_last`'i kötümser gösteren bir önyargı) —
+buna RAĞMEN bpb_last tabandan iyi, yani kazanç gerçek (generalization), önyargı direction'ı doğrultuda.
+
+Ayrıca **`deep_bpb_merged` telemetrisi eklendi** (`deep_stats[9]`, `print`): schedule koşusu
+`deep_bpb_merged=3.178866` verdi (son shard'ın tüm-dilim ortalaması; erken dilimler model henüz
+eğitilirken skorlandığı için `bpb_last` 2.099'dan yüksek — beklenen, düşüş yönü tutarlı). Taban
+binary'de bu telemetri yoktu, bu yüzden birincil karşılaştırma `bpb_last` (2.210 vs 2.099) üzerinden.
+
+### 11.6 Ders: A/B harness production step/bütçe rejimini eşleştirmeli
+
+Hızlı 8 MB A/B, adım-sayısına-bağımlı hiperparametreler (lr, çizelge, chunk) için **YANILTICI**:
+8 MB'da lr=0.060 «+%8.5» ve çizelge «artefakt» göründü; 96 MB production'da lr=0.060 **−%27 (RED)**
+ve çizelge **+%5 (KAZANÇ)** — tam tersi. Ders: hız/kalite iddiaları production-reprezentatif rejimde
+(96 MB veya eşleşen adım/bütçe) doğrulanmalı. «Ölçmeden iddia yok» burada iki kez işledi: 8 MB
+iddiası 96 MB'da çürütüldü (lr), sonra 96 MB'da gerçek kazanç bulundu (schedule).
+
+### 11.7 Reddedilen alternatifler (ölçüldü)
+
+lr=0.060 (96 MB −%27 kalite); ns_steps 4→3 (8 MB −%3.8 kalite, +%2.9 hız → net olumsuz); chunk=16
+(8 MB +%19 kalite ama −%29 hız; production 49152 adım → step rejimi farklı, hız felaketi); bütçe
+küçültme (8 MB wall +%42 bütçe −%51, ama kapsam/§10-düzeltme tradeoff + `bpb_last` son-shard
+gürültüsü: 2000→2.729, 3128→3.204, 4096→2.911 tekdüze değil) → bütçe=786432 korundu.
+
+### 11.8 Regresyon paketi + tekrar üretim
+
+Regresyon paketi (`python3 ai/run_tests.py`): **228 geçti / 0 başarısız** — schedule + `deep_bpb_merged`
+telemetrisiyle; `noema_v3_03`/`05` özellik testleri (NS ortogonallik max_err<0.001, bpb-descent,
+fail-closed) ve `train_cli` q_gate dahil hepsi yeşil. Kod değişikliği yalnız `upload_trainer.lir`
+deep-pass'inde (per-shard `lr_shard` çizelgesi + `deep_bpb_merged` atama/print); `run_soa_chunked`,
+`noema_v3_preopt`, `noema_v3_trainer` kernel'leri ve testler değişmedi (per-shard tasarım gereği).
+Kilitli shard `SOA_BPB=7.987905` bit-exact korundu (deep pass onu eğitmiyor); `arch_hash` değişmedi.
+
+```
+# schedule (peak 0.020 -> min 0.010, %10 warmup) + bpb_merged telemetrisi, 96 MB production verify
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ab_sched
+mkdir -p /tmp/p96v_sched
+printf '%s\n' /tmp/p96/corpus.tr.txt - /tmp/p96v_sched/out.npg3 /tmp/p96v_sched/out.nv3g - /tmp/p96v_sched/soa \
+  | /tmp/ab_sched        # 6 satır stdin -> varsayilan butce (786432) + per-shard schedule
+#   beklenen: deep_bpb_last≈2.099 (taban 2.210, +%5 kalite) · deep_bpb_merged≈3.18 · wall≈530s
+#             ok=1 warm_start_ok=1 deep_shards=92 deep_skipped_nonfinite_steps=0 ingest_loss=0
+#             anti_verbatim_audit_ok=1 · locked shard SOA_BPB=7.987905 bit-exact · descent ✓
+```

@@ -409,6 +409,7 @@ fn main() -> i64 {
     var deep_deadline_stop: i64 = 0
     var deep_bpb_first: i64 = 0
     var deep_bpb_last: i64 = 0
+    var deep_bpb_merged: i64 = 0
     var deep_norm_sq: f64 = 0.0
     var deep_clip_scale: f64 = 1.0
     var win_len_used: i64 = 0
@@ -491,6 +492,12 @@ fn main() -> i64 {
             per_shard = deep_budget / shard_count
             if per_shard < deep_chunk { per_shard = deep_chunk }
         }
+        // Per-shard warmup+cosine LR schedule: peak 0.020 -> min 0.010, 10% warmup.
+        // Mean lr ~= 0.015 (the U-shaped 96MB production optimum from §11.4); the shape
+        // adds warmup stability + end-of-training decay (generalization) on top of it.
+        // di+1 so shard 0 is not lr=0 (nv3_preopt_lr maps step<=0 to 0). Per-shard (not
+        // per-step) keeps run_soa_chunked and its property tests untouched.
+        let warmup_shards = shard_count / 10
 
         if shard_count > 0 {
             let deep_stats = @malloc(16 * 8) as *i64
@@ -516,7 +523,8 @@ fn main() -> i64 {
                         chunk_rows: deep_chunk, step_per_chunk: 1,
                         max_rows: rows_left, stats: deep_stats, tele: deep_tele
                     }
-                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, 0.015, 2.0, dctl)
+                    let lr_shard = nv3_preopt_lr(di + 1, warmup_shards, shard_count, 0.020, 0.010)
+                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, lr_shard, 2.0, dctl)
                     if dm.ok == 1 {
                         deep_shards = deep_shards + 1
                         deep_bytes = deep_bytes + deep_stats[2]
@@ -527,6 +535,7 @@ fn main() -> i64 {
                         deep_bad = deep_bad + deep_stats[3]
                         if deep_bpb_first == 0 { deep_bpb_first = deep_stats[7] }
                         deep_bpb_last = deep_stats[8]
+                        deep_bpb_merged = deep_stats[9]
                         deep_norm_sq = deep_tele[0]
                         deep_clip_scale = deep_tele[1]
                     } else {
@@ -713,6 +722,7 @@ fn main() -> i64 {
     print("deep_deadline_stop=") printInt(deep_deadline_stop)
     print("deep_bpb_first=") printFloat((deep_bpb_first as f64) / 1000000.0) println("")
     print("deep_bpb_last=") printFloat((deep_bpb_last as f64) / 1000000.0) println("")
+    print("deep_bpb_merged=") printFloat((deep_bpb_merged as f64) / 1000000.0) println("")
     print("deep_grad_norm_sq=") printFloat(deep_norm_sq) println("")
     print("deep_clip_scale=") printFloat(deep_clip_scale) println("")
     print("window_len=") printInt(win_len_used)
