@@ -82,7 +82,13 @@ fn nv3_trainer_free(tr: Nv3EkHnbTrainer) {
 }
 
 fn nv3_apply_mat_slice(tr: Nv3EkHnbTrainer, sl: i64, rows: i64, cols: i64, prev_step: i64, lr: f64, cscale: f64) {
-    let off = tr.offs[sl]
+    // Native-safe offs read, same shape as nv3_sl_p: @ptr_add + the constant index
+    // [0]. Depth-generic callers pass loop-derived slice indices (5 + 3*k and
+    // friends); a direct tr.offs[const + non_pow2 * loop_var] is the miscompiled
+    // shape documented in ai/noema_v3/native_addr_miscompile_repro.lir, and the
+    // value loaded through this form is bit-identical to offs[sl].
+    let op = @ptr_add(tr.offs as *u8, sl * 8) as *i64
+    let off = op[0]
     let w = @ptr_add(tr.params as *u8, off * 8) as *f64
     let g = @ptr_add(tr.grads as *u8, off * 8) as *f64
     let opt = Nv3PreOptMatrix {
@@ -95,7 +101,9 @@ fn nv3_apply_mat_slice(tr: Nv3EkHnbTrainer, sl: i64, rows: i64, cols: i64, prev_
 }
 
 fn nv3_apply_diag_slice(tr: Nv3EkHnbTrainer, sl: i64, len_n: i64, prev_step: i64, lr: f64, wd: f64, cscale: f64) {
-    let off = tr.offs[sl]
+    // Native-safe offs read; see the comment in nv3_apply_mat_slice.
+    let op = @ptr_add(tr.offs as *u8, sl * 8) as *i64
+    let off = op[0]
     let w = @ptr_add(tr.params as *u8, off * 8) as *f64
     let g = @ptr_add(tr.grads as *u8, off * 8) as *f64
     let opt = Nv3PreOptDiag {
@@ -108,7 +116,8 @@ fn nv3_apply_diag_slice(tr: Nv3EkHnbTrainer, sl: i64, len_n: i64, prev_step: i64
     let _ok = nv3_preopt_diag_step(opt, g, lr, cscale)
 }
 
-// Apply LIR-PreOpt across all 30 model slices after fail-closed global norm clipping.
+// Apply LIR-PreOpt across all model slices (30 at the default depth, 18 + 4n at
+// depth n) after fail-closed global norm clipping.
 // Historical entry point: unchanged behaviour, no telemetry sink.
 fn nv3_trainer_apply_grads(tr: Nv3EkHnbTrainer, lr: f64, max_grad_norm: f64) -> i64 {
     return nv3_trainer_apply_grads_tele(tr, lr, max_grad_norm, 0 as *f64)
@@ -129,6 +138,11 @@ fn nv3_trainer_apply_grads_tele(tr: Nv3EkHnbTrainer, lr: f64, max_grad_norm: f64
         tele[2] = 0.0
         tele[3] = 0.0
     }
+    // Fail-closed depth guard, mirroring nv3_ek_hnb_create: the slice walk below is
+    // only defined for n_levels >= 3. create() already rejects lower depths, so a
+    // trainer carrying n_levels < 3 cannot exist; this keeps the invariant local
+    // and loud instead of letting a hand-built struct walk an undefined layout.
+    if tr.n_levels < 3 { panic("nv3_trainer_apply_grads: n_levels must be >= 3") }
     if nv3_all_finite(tr.grads, tr.total_params) == 0 {
         nv3_zero(tr.grads, tr.total_params)
         if tele != (0 as *f64) {
@@ -164,39 +178,59 @@ fn nv3_trainer_apply_grads_tele(tr: Nv3EkHnbTrainer, lr: f64, max_grad_norm: f64
     let dh = tr.d_h
     let ck = tr.conv_k
 
+    // Depth-generic slice walk. At n_levels == 3 the helpers reproduce the NV3_SL_*
+    // constants exactly (nv3_sl_lvl_wk(0) == 5 ... nv3_sl_head_b(3) == 29, router
+    // width 5n-3 == 12, u-vectors j == 1..n-1 == U1,U2) and every slice receives the
+    // identical (w, g, m, v, lr, wd, cscale, prev_step) step it always received, so
+    // the default-depth numerics - and every locked pin such as SOA_BPB=7.987905 -
+    // stay bit-exact. Slice updates are independent (disjoint w/m/v regions), so the
+    // walk order does not affect the result.
+    //
+    // Why this matters: create/forward/backward accept any n_levels >= 3, but this
+    // optimizer walk used to be hardcoded to the 30-slice depth-3 layout. At depth 4
+    // the level-3 WK/WV/WQ triples were never updated (silently frozen), the router
+    // got 12 of its 17 scalars, and NV3_SL_REV_WK (17) landed on the router-scalar
+    // slice - a d x dk matrix step writing past a 17-wide slice into its neighbours.
+    // The loops below scale the optimizer the same way the rest of the architecture
+    // already scales.
+    let n = tr.n_levels
+
     // 1D / embedding / router slices via diagonal second-moment LIR-PreOpt
     nv3_apply_diag_slice(tr, NV3_SL_EMB_BYTE, NV3_VOCAB_UTF8 * d, prev_step, lr, 0.001, cscale)
     nv3_apply_diag_slice(tr, NV3_SL_EMB_PROV, NV3_NUM_PROV * d, prev_step, lr, 0.001, cscale)
     nv3_apply_diag_slice(tr, NV3_SL_CONV_W, d * ck, prev_step, lr, 0.001, cscale)
     nv3_apply_diag_slice(tr, NV3_SL_CONV_B, d, prev_step, lr, 0.0, cscale)
     nv3_apply_diag_slice(tr, NV3_SL_RMS0_G, d, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_ROUTER_SC, 12, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_ROUTER_U1, d, prev_step, lr, 0.001, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_ROUTER_U2, d, prev_step, lr, 0.001, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_RMS1_G, d, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_SW_BG, dh, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_SW_BU, dh, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_SW_BO, d, prev_step, lr, 0.0, cscale)
-    nv3_apply_diag_slice(tr, NV3_SL_HEAD_B, NV3_VOCAB_UTF8, prev_step, lr, 0.0, cscale)
+    nv3_apply_diag_slice(tr, nv3_sl_router_sc(n), nv3_router_scalars(n), prev_step, lr, 0.0, cscale)
+    var uj: i64 = 1
+    while uj < n {
+        nv3_apply_diag_slice(tr, nv3_sl_router_u(n, uj), d, prev_step, lr, 0.001, cscale)
+        uj = uj + 1
+    }
+    nv3_apply_diag_slice(tr, nv3_sl_rms1_g(n), d, prev_step, lr, 0.0, cscale)
+    nv3_apply_diag_slice(tr, nv3_sl_sw_bg(n), dh, prev_step, lr, 0.0, cscale)
+    nv3_apply_diag_slice(tr, nv3_sl_sw_bu(n), dh, prev_step, lr, 0.0, cscale)
+    nv3_apply_diag_slice(tr, nv3_sl_sw_bo(n), d, prev_step, lr, 0.0, cscale)
+    nv3_apply_diag_slice(tr, nv3_sl_head_b(n), NV3_VOCAB_UTF8, prev_step, lr, 0.0, cscale)
 
-    // 2D projection matrices via Newton-Schulz orthogonalized LIR-PreOpt
-    nv3_apply_mat_slice(tr, NV3_SL_L0_WK, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L0_WV, d, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L0_WQ, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L1_WK, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L1_WV, d, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L1_WQ, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L2_WK, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L2_WV, d, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_L2_WQ, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_REV_WK, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_REV_WV, d, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_REV_WQ, d, dk, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_REV_WOUT, d, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_SW_WG, d, dh, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_SW_WU, d, dh, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_SW_WO, dh, d, prev_step, lr, cscale)
-    nv3_apply_mat_slice(tr, NV3_SL_HEAD_W, d, NV3_VOCAB_UTF8, prev_step, lr, cscale)
+    // 2D projection matrices via Newton-Schulz orthogonalized LIR-PreOpt:
+    // one WK/WV/WQ triple per folding level, then the reverse-prompt head,
+    // the SwiGLU block and the output head.
+    var k: i64 = 0
+    while k < n {
+        nv3_apply_mat_slice(tr, nv3_sl_lvl_wk(k), d, dk, prev_step, lr, cscale)
+        nv3_apply_mat_slice(tr, nv3_sl_lvl_wv(k), d, d, prev_step, lr, cscale)
+        nv3_apply_mat_slice(tr, nv3_sl_lvl_wq(k), d, dk, prev_step, lr, cscale)
+        k = k + 1
+    }
+    nv3_apply_mat_slice(tr, nv3_sl_rev_wk(n), d, dk, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_rev_wv(n), d, d, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_rev_wq(n), d, dk, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_rev_wout(n), d, d, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_sw_wg(n), d, dh, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_sw_wu(n), d, dh, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_sw_wo(n), dh, d, prev_step, lr, cscale)
+    nv3_apply_mat_slice(tr, nv3_sl_head_w(n), d, NV3_VOCAB_UTF8, prev_step, lr, cscale)
     return 1
 }
 
@@ -328,7 +362,8 @@ struct Nv3ChunkCtl {
 //   [6] optimizer steps applied [7] first slice bpb * 1e6  [8] last slice bpb * 1e6
 //   [9] merged bpb * 1e6        [10] mean surprise * 1e6   [11] logits bytes per slice
 //   [12] shard rows the max_rows budget left UNTRAINED (0 = whole shard trained)
-//   [13] shard rows available   [14] step_per_chunk mode   [15] reserved, always 0
+//   [13] shard rows available   [14] step_per_chunk mode   [15] max pre-clip grad-norm^2
+//       (x 1e6) over the shard's optimizer steps; 0 when no tele sink was passed
 // `tele` is the nullable 4 x f64 clipping sink of nv3_trainer_apply_grads_tele and is
 // left holding the values of the final optimizer step.
 fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train: i64,
@@ -397,6 +432,7 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
     var surp_sum: f64 = 0.0
     var bpb_first: f64 = 0.0
     var bpb_last: f64 = 0.0
+    var gnorm_sq_max: f64 = 0.0
 
     while base < row_budget {
         var clen = row_budget - base
@@ -464,6 +500,12 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
                     }
                     if tele != (0 as *f64) {
                         if tele[3] > 0.0 { clipped = clipped + 1 }
+                        // Clipping observability: tele[0] holds this step's pre-clip
+                        // grad-norm^2. Track the shard maximum so the caller can tell a
+                        // clip threshold that only catches outliers from one that rescales
+                        // every step (a 100% clip rate means max_grad_norm is mis-tuned,
+                        // not that the run had 24k spikes). Non-finite sentinels skipped.
+                        if nv3_is_finite(tele[0]) == 1 and tele[0] > gnorm_sq_max { gnorm_sq_max = tele[0] }
                     }
                 }
             }
@@ -487,6 +529,7 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
             }
             if tele != (0 as *f64) {
                 if tele[3] > 0.0 { clipped = clipped + 1 }
+                if nv3_is_finite(tele[0]) == 1 and tele[0] > gnorm_sq_max { gnorm_sq_max = tele[0] }
             }
         }
     }
@@ -512,7 +555,7 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
         stats[12] = t_all - row_budget
         stats[13] = t_all
         stats[14] = step_per_chunk
-        stats[15] = 0
+        stats[15] = (gnorm_sq_max * 1000000.0) as i64
     }
 
     let r_docs = shard.read_docs
@@ -823,7 +866,11 @@ fn nv3_trainer_generate_utf8_khg(
     if khg_vec != 0 as *f64 {
         let zero_b = @malloc(NV3_VOCAB_UTF8 * 8) as *f64
         nv3_zero(zero_b, NV3_VOCAB_UTF8)
-        let head_w = @ptr_add(tr.params as *u8, tr.offs[NV3_SL_HEAD_W] * 8) as *f64
+        // Depth-generic head slice (nv3_sl_head_w(3) == NV3_SL_HEAD_W == 28, so the
+        // default depth reads the identical offset) through the native-safe
+        // @ptr_add + [0] offs shape documented in nv3_sl_p.
+        let hw_op = @ptr_add(tr.offs as *u8, nv3_sl_head_w(tr.n_levels) * 8) as *i64
+        let head_w = @ptr_add(tr.params as *u8, hw_op[0] * 8) as *f64
         nv3_linear_forward(khg_vec, head_w, zero_b, khg_logits, tr.d_model, NV3_VOCAB_UTF8)
         @free(zero_b as *u8)
     }

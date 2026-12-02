@@ -1246,3 +1246,110 @@ printf '%s\n' /tmp/p96/corpus.tr.txt - /tmp/p96v_sched/out.npg3 /tmp/p96v_sched/
 #             ok=1 warm_start_ok=1 deep_shards=92 deep_skipped_nonfinite_steps=0 ingest_loss=0
 #             anti_verbatim_audit_ok=1 · locked shard SOA_BPB=7.987905 bit-exact · descent ✓
 ```
+
+---
+
+## Bölüm 12 — Model derinliği sistemi + kırpma (clipping) düzeltmeleri
+
+### 12.1 Görev
+
+(a) Model derinliği sistemini iyileştir, (b) model eğitimindeki kırpma sorunlarını düzelt.
+İkisi de ölçümle doğrulandı: derinlik bug'ı yeni test 16 ile (pre-fix FAIL → post-fix PASS),
+kırpma düzeltmesi 96 MB production A/B ile.
+
+### 12.2 🔴 Derinlik bug'ı: optimizer depth-3 sabit-kodluydu
+
+`nv3_ek_hnb_create/forward/backward` herhangi bir `n_levels >= 3` için genelleşmişti (layout
+`18+4n` slice, `nv3_sl_*` yardımcılar, fail-closed create guard, depth 4/5'te sonlu-fark
+doğrulaması). Ama **`nv3_trainer_apply_grads_tele` 30-slice'lık depth-3 layoutuna sabit-kodluydu**
+(`NV3_SL_L0..L2` tripletleri, `ROUTER_SC` genişliği 12, yalnız `U1/U2`, `REV_* = 17..20`).
+Sonuçlar (n_levels > 3'te):
+- Level >= 3 WK/WV/WQ matrisleri **hiç güncellenmiyordu** (sessizce donmuş derin seviyeler).
+- Router scalars `5n-3` yerine 12 genişlikle güncelleniyordu (n=4'te 17'nin 12'si).
+- `NV3_SL_REV_WK = 17`, n=4'te router-scalar slice'ına denk gelip **d x dk matris adımıyla
+  17-genişliğindeki slotun ötesine yazıyordu** (komşu slice'lara heap taşması).
+- n=5'te slice 30..37 (SwiGLU + head) **hiç ziyaret edilmiyordu**.
+- Üreteç yolunda aynı sınıf bug: `tr.offs[NV3_SL_HEAD_W]` (28) — n>3'te yanlış slice.
+Yani "derinlik sistemi" yarımdı: fwd/bwd her derinliği desteklerken optimizer yalnız depth-3'te
+doğruydu; deeper modeller sessiz bozulma + bellek taşması üretirdi.
+
+### 12.3 Düzeltme: depth-generic optimizer yürüyüşü
+
+`apply_grads_tele` artık `tr.n_levels` + `nv3_sl_*` yardımcılarla yürüyor: sabit prefix (0..4)
+aynı, level tripletleri `k = 0..n-1` döngüsü, router scalars `nv3_router_scalars(n)` genişlikle,
+u-vektörleri `j = 1..n-1` döngüsü, REV/RMS1/SW/HEAD `n`-türetili indekslerle. Üreteçteki head_w
+okuması `nv3_sl_head_w(tr.n_levels)` oldu. `nv3_apply_mat/diag_slice` offs okumaları native-safe
+`@ptr_add + [0]` şekline geçti (depth-türetili loop indeksleri için; bkz. `nv3_sl_p` notu —
+`arr[const + non_pow2*loop_var]` miscompile şekli). Fail-closed guard: `n_levels < 3` optimizer'da
+da panic (create guard'ının aynası). Slice güncellemeleri bağımsız (ayrık w/m/v bölgeleri) ve her
+slice n=3'te birebir aynı `(w, g, m, v, lr, wd, cscale, prev_step)` adımını alıyor → **default
+derinlikte sayılar bit-exact**: locked shard `SOA_BPB=7.987905` her iki modda (legacy + single-slice)
+korundu, suite yeşil.
+
+### 12.4 Kanıt: test 16 (depth-generic optimizer pin) + çürütme
+
+`ai/tests/noema_v3_16_depth_generic_opt.lir` (3 kontrol): (1) n=3'te yardımcılar `NV3_SL_*`
+sabitlerini birebir üretiyor (30 slice, 12 router scalar); (2) n=4'te level-3 WK/WV **son
+elemanlarına kadar** güncelleniyor (Muon matris adımı) ve zero-grad wd=0 kanaryalar (router
+scalars, head bias) **bit-exact değişmiyor** — pre-fix'te bu kanaryalar REV_WK matris adımının
+çöpüyle mutasyona uğruyordu; (3) n=5'te 38 slice'ın **hepsi** eğitiliyor (slice-başına en az bir
+parametre hareket ediyor). **Çürütme ölçüldü:** test, pre-fix trainer'a karşı (git HEAD sürümü)
+`check2 pass=0, check3 pass=0 → SOME_FAIL`; düzeltilmiş trainer'la `ALL_PASS` (native/vm/c üçünde).
+
+### 12.5 🔴 Kırpma sorunu: %100 clip = kalıcı rescaler, outlier koruması değil
+
+96 MB production telemetrisi (deep_grad_norm_sq/clip_scale + yeni gnorm-max izleme): tipik gradyan
+normu **70-95**, tüm-run maksimumu **1811** (`deep_gnorm_sq_max=3280662`, 24388 adım) — ama
+`max_grad_norm = 2.0`. Sonuç: **her adım kırpıldı** (`deep_clipped_steps == deep_optimizer_steps`,
+24656/24656), `clip_scale ≈ 2/gnorm ≈ 0.021-0.028` → gradyanlar her adımda ~35-45x küçültüldü.
+Bu, outlier koruması değil **kalıcı, adım-adım değişen bir yeniden ölçekleme**: Adam'ın ölçek
+-değişmezliğini değişken cscale ile bozar, Muon'da momentum EMA'sının karışım oranlarını çarpıtır
+(NS ortogonalizasyonu ölçeği zaten sildiği için matrislerde asıl etki momentum karışımında) ve
+`deep_clipped_steps` telemetrisini anlamsızlaştırır (hep %100).
+
+### 12.6 Düzeltme: eşik 128.0 + kırpma gözlemlenebilirliği
+
+- Deep-pass çağrısında `max_grad_norm: 2.0 → 128.0`: tipik normun (70-95) ~1.4-1.8x üstü →
+  kırpma yalnız gerçek spike'larda devreye girer; 1811'lik tepe hâlâ 14x kırpılıyor (koruma duruyor).
+  Quick/window yolu (2.0) ve train_cli/locked pinler değişmedi (deep-pass-dışı sayılar bit-exact).
+- Gözlemlenebilirlik: `run_soa_chunked` `stats[15]` (eski reserved slot) artık **shard'ın adım-max
+  pre-clip grad-norm² (x1e6)** değerini taşıyor (tele sink yoksa 0); upload_trainer shard'lar arası
+  max'i `deep_gnorm_sq_max` / `deep_gnorm_max` olarak basıyor. Sayısal yol değişmedi (telemetri-only).
+
+### 12.7 96 MB production A/B (schedule korunarak)
+
+Kontrol (schedule, max_norm=2.0, 92/92 shard, deadline_stop=0, wall 530.6 s): `deep_bpb_last=2.098708`,
+`deep_bpb_merged=3.178866`, `deep_clipped_steps=24656/24656 (%100)`, tipik son-adım gnorm 70-95.
+A/B (schedule korunarak, max_norm=128.0, deadline 465 s): wall 552.3 s, **92/92 shard,
+deadline_stop=0**, `deep_bpb_last=2.055131` (**-%2.1**), `deep_bpb_merged=3.180432` (+%0.05,
+gürültü seviyesinde nötr), **`deep_clipped_steps=8117/24656 (%32.9)`**, `deep_gnorm_max=3529.3`,
+nonfinite=0, descent 5.96118 -> 2.055, ingest_loss=0, anti_verbatim=1, peak 626 MB.
+
+Okuma: kalite nötr-hafif iyi (güvenilir merged metriği nötr, son-slice bpb_last hafif iyi),
+kırpma semantiği düzeldi (%100 kalıcı rescale -> %33 gerçek spike kırpması) ve artık gözlemlenebilir.
+Dürüst not: ham gradyan rejiminde gnorm dağılımı bastırılmış rejimin (gnorm_max 1811) göründüğünden
+geniş (3529'a kadar kuyruk); 128 eşiği dağılımın üst üçte birini kırpıyor. Eşik artık veriyle
+tartışılabilir bir noktada (telemetri mevcut) — 2.0'daki gibi yapısal olarak anlamsız değil.
+
+### 12.8 Yan bulgu: deadline guard bıçak sırtındaydı (420 s → 465 s)
+
+Telemetri koşusu (wall 547.4 s, +%3 host varyansı) deadline guard'ı tetikledi: `deep_deadline_stop=1`,
+**91/92 shard**, bpb_last shard-90'ın son-slice değerine (5.12) düştü — karşılaştırma geçersiz.
+Sebep: 768 KiB bütçe 0.534 ms/row ile ~420 s iş ve deadline tam 420 s → tipik deep-pass süresi
+(ölçülen ~405-427 s) eşiğin hemen altında/üstünde salınıyor. Düzeltme: `NV3_UT_DEEP_DEADLINE_MS
+465000` — guard'ın amacı (per-row maliyet drift ederse pass'i sınırlamak) duruyor, ölçülen ±%3-8
+varyans sığıyor; en kötü durum ingest (~90 s) + deep (465 s) = ~555 s < 600 s TRAIN_TIMEOUT_MS
+sözleşmesi korunuyor. A/B koşusu bu düzeltmeyle 92/92 shard tamamladı (deadline_stop=0, wall 552.3 s).
+
+### 12.9 Regresyon paketi + tekrar üretim
+
+Suite: **231 geçti / 0 başarısız** (228 + yeni test 16 x 3 backend). Locked shard pin:
+`/tmp/sds ai/noema_v3/corpus_locked/train_soa 1 0` ve `... 1 1024` → `SOA_BPB=7.987905` (bit-exact,
+iki mod). Özellik testleri (NS orto, bpb descent, fail-closed) yeşil; `arch_hash` değişmedi
+(n_levels zaten hash dışında, fail-closed validate total_params üzerinden).
+
+```
+./zig-out/bin/lir build -O2 ai/noema_v3_upload_trainer.lir --backend=native -o /tmp/ut96e
+# 96 MB verify: python3 /tmp/p96/run96_clip.py   (binary /tmp/ut96e, OUT /tmp/p96v_clip)
+# depth pin:   ./zig-out/bin/lir run ai/tests/noema_v3_16_depth_generic_opt.lir --backend=native
+```

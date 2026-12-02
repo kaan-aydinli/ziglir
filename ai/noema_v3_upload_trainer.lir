@@ -21,10 +21,19 @@ import "src/noema_v3/noema_v3_stream_ingest.lir"
 const NV3_UT_STREAM_CHUNK: i64 = 1048576
 // Wall-clock ceiling for the deep pass over packed shards, in milliseconds. Sized
 // against apps/noema-chat/server.mjs, whose TRAIN_TIMEOUT_MS defaults to 600000:
-// 420 s of training plus ingest and the graph/NPG stages has to fit in 600 s, and
+// 465 s of training plus ingest and the graph/NPG stages has to fit in 600 s, and
 // the measured per-row cost rises with the corpus resident in RAM (0.78 ms/row at
 // 19 KiB, 2.10 ms/row at 8 MiB), so the row budget is calibrated separately.
-const NV3_UT_DEEP_DEADLINE_MS: i64 = 420000
+// Deep-pass wall-clock cap. Sized at 420 s against the 768 KiB budget's measured
+// 0.534 ms/row cost, but that put the cap EXACTLY at the typical pass duration:
+// three 96 MB production runs measured deep-pass walls of ~405-427 s under normal
+// host variance (+-3%), and a run at 547.4 s total wall had its 92nd shard refused
+// (deep_deadline_stop=1, 91/92 shards, deep_bpb_last degraded to a mid-training
+// slice value). 465 s keeps the guard's purpose - capping the pass if the per-row
+// cost drifts with host load - while tolerating the measured variance; worst case
+// ingest (~90 s) + deep (465 s) = ~555 s stays inside the server's 600 s default
+// TRAIN_TIMEOUT_MS contract.
+const NV3_UT_DEEP_DEADLINE_MS: i64 = 465000
 
 fn nv3_ut_write_progress(path: string, cur: i64, tot: i64, bytes_done: i64) {
     if @string_len(path) == 0 or @string_eq(path, "-") { return }
@@ -412,6 +421,7 @@ fn main() -> i64 {
     var deep_bpb_merged: i64 = 0
     var deep_norm_sq: f64 = 0.0
     var deep_clip_scale: f64 = 1.0
+    var deep_gnorm_sq_max: f64 = 0.0
     var win_len_used: i64 = 0
     var win_steps_used: i64 = 0
     // Warm-start telemetry: the promoted checkpoint is loaded before training, but the
@@ -437,19 +447,19 @@ fn main() -> i64 {
         //
         // The budget is corpus-proportional and bounded: corpus / 16 rows, clamped to
         // [2 KiB, 768 KiB]. The ceiling is a TIME budget sized against the server's
-        // 600 s default TRAIN_TIMEOUT_MS and the NV3_UT_DEEP_DEADLINE_MS (420 s)
+        // 600 s default TRAIN_TIMEOUT_MS and the NV3_UT_DEEP_DEADLINE_MS (465 s)
         // wall-clock guard below. It was originally 192 KiB, calibrated to a per-row
         // cost of 2.10 ms/row measured BEFORE the section 8 freeProvenLocalStructs fix
         // (192 KiB then cost ~400 s). That fix removed the ~1.08 KB/row heap retention
         // in the backward path and made the deep pass ~4x faster: re-measured on a 96 MB
         // corpus (the largest that runs single-pass without OOM) the marginal cost is
         // 0.534 ms/row, so 192 KiB now spends only ~105 s and wastes 315 s of the 420 s
-        // deadline. 768 KiB at 0.534 ms/row is ~420 s - it uses the deadline the way it
-        // was sized, and measured bpb falls 5.96 -> 3.24 (vs 5.96 -> 4.28 at 192 KiB).
+        // deadline. 768 KiB at 0.534 ms/row is ~420 s of work - it fits the 465 s deadline with the
+        // measured +-3-8% host variance as margin, and measured bpb falls 5.96 -> 3.24 (vs 5.96 -> 4.28 at 192 KiB).
         // Raising the ceiling is only safe because the budget is now SPREAD across shards
         // (per_shard below), so the deadline guard fires between short per-shard calls
         // (~4.5 s each at 96 MB) instead of after one shard that already ran the whole
-        // budget; the guard therefore caps the deep pass at ~420 s even if the per-row
+        // budget; the guard therefore caps the deep pass at 465 s even if the per-row
         // cost drifts with host load or corpus size, keeping ingest+deep inside 600 s.
         // A full deep pass over 600 MB still measured ~147 hours, so the ceiling is not a
         // claim about the data; stdin line 7 raises or removes it, and an explicit
@@ -464,7 +474,7 @@ fn main() -> i64 {
         // Per-shard wall-clock guard. It cannot interrupt a slice already running, so it
         // only refuses to START another shard once the deadline has passed. Because the
         // budget is spread (per_shard below), each shard call is short (~4.5 s at 96 MB),
-        // so this guard now fires often enough to cap the raised 768 KiB budget at ~420 s
+        // so this guard now fires often enough to cap the deep pass at 465 s
         // rather than letting one shard run the whole budget unchecked. It is the real
         // time bound; the row budget bounds total work, and stdin line 7 (an explicit
         // override) disables this guard for an operator who asks for a bigger pass.
@@ -484,7 +494,7 @@ fn main() -> i64 {
         // trained 192 KiB of shard_0 and never opened shards 1..91), and (b) makes the
         // per-shard deadline guard effective: it now fires between short calls (~per_shard
         // rows each, ~4.5 s at 96 MB) rather than after one shard that already consumed the
-        // whole budget, so the 420 s ceiling robustly bounds the pass even though the
+        // whole budget, so the 465 s ceiling robustly bounds the pass even though the
         // raised 768 KiB budget would otherwise run ~420 s inside a single shard with no
         // opportunity to stop. per_shard floors at deep_chunk so every shard gets >= 1 slice.
         var per_shard: i64 = deep_budget
@@ -524,7 +534,16 @@ fn main() -> i64 {
                         max_rows: rows_left, stats: deep_stats, tele: deep_tele
                     }
                     let lr_shard = nv3_preopt_lr(di + 1, warmup_shards, shard_count, 0.020, 0.010)
-                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, lr_shard, 2.0, dctl)
+                    // Clip threshold 2.0 was ~40x below the measured gradient scale:
+                    // 96 MB production runs showed typical grad norms of 70-95 and a
+                    // whole-run max of 1811 (deep_gnorm_max telemetry), so EVERY step
+                    // clipped (deep_clipped_steps == deep_optimizer_steps) at scale
+                    // ~2/gnorm ~= 0.02. That is not outlier protection, it is a
+                    // permanent, step-varying rescale that distorts Adam's scale
+                    // invariance and Muon's momentum mixing. 128.0 sits ~1.4-1.8x
+                    // above the typical norm and still clips true spikes 14x down,
+                    // restoring the guard to catching outliers only.
+                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, lr_shard, 128.0, dctl)
                     if dm.ok == 1 {
                         deep_shards = deep_shards + 1
                         deep_bytes = deep_bytes + deep_stats[2]
@@ -538,6 +557,11 @@ fn main() -> i64 {
                         deep_bpb_merged = deep_stats[9]
                         deep_norm_sq = deep_tele[0]
                         deep_clip_scale = deep_tele[1]
+                        // stats[15] = max pre-clip grad-norm^2 (x1e6) over this shard's
+                        // steps; aggregated across shards it shows whether max_grad_norm
+                        // is an outlier guard (clip rate low) or a permanent rescaler.
+                        let gs15 = (deep_stats[15] as f64) / 1000000.0
+                        if gs15 > deep_gnorm_sq_max { deep_gnorm_sq_max = gs15 }
                     } else {
                         // Fail loud: a shard that could not be trained is counted, not
                         // folded into a successful-looking transcript.
@@ -725,6 +749,8 @@ fn main() -> i64 {
     print("deep_bpb_merged=") printFloat((deep_bpb_merged as f64) / 1000000.0) println("")
     print("deep_grad_norm_sq=") printFloat(deep_norm_sq) println("")
     print("deep_clip_scale=") printFloat(deep_clip_scale) println("")
+    print("deep_gnorm_sq_max=") printFloat(deep_gnorm_sq_max) println("")
+    print("deep_gnorm_max=") printFloat(@sqrt(deep_gnorm_sq_max)) println("")
     print("window_len=") printInt(win_len_used)
     print("window_steps=") printInt(win_steps_used)
     print("window_bytes=") printInt(win_len_used * win_steps_used)
