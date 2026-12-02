@@ -1353,3 +1353,37 @@ iki mod). Özellik testleri (NS orto, bpb descent, fail-closed) yeşil; `arch_ha
 # 96 MB verify: python3 /tmp/p96/run96_clip.py   (binary /tmp/ut96e, OUT /tmp/p96v_clip)
 # depth pin:   ./zig-out/bin/lir run ai/tests/noema_v3_16_depth_generic_opt.lir --backend=native
 ```
+
+### 12.10 İkinci iterasyon: depth-4 e2e öğrenme pin'i + kırpma eşiği 256 A/B
+
+**Test 16 check 4 — depth-4 end-to-end bpb descent:** n=4 model, locked SoA fixture'da
+(645 satır) 6 eğitim adımı + run_soa üzerinden initial→final bpb düşüşü pin'i (test 05'in
+depth-3 descent pin'inin derin karşılığı). Üç backend'de (native/vm/c) PASS. **Dürüst çürütme
+notu:** bu kontrol pre-fix trainer'a karşı da pass verdi — bozuk layout'ta level 0-2 + head
+eğitilmeye devam ettiği için "mangled hybrid" bile fixture'da bpb düşürebiliyor; keskin
+pre-fix çürütücüler check 2/3 (pass=0). Check 4'ün rolü entegre depth-4 hattını
+(fwd+bwd+depth-generic optimizer+descent) gelecek regresyonlara karşı kilitlemek.
+
+**Kırpma eşiği ikinci iterasyon (128 → 256):** 128 eşiğinde clip rate %32.9'da kaldı
+(8117/24656; ham-gradyan rejiminde gnorm dağılımı 3529'a kadar kuyruklu) — %100'den büyük
+iyileşme ama outlier guard hâlâ sık devrede. Standart boyutlama tipik normun ~2-3x'i:
+256.0 = tipik 70-95'in ~2.7-3.7x'i, gerçek spike'ları (3529) hâlâ ~14x'e kadar kırpıyor.
+96 MB production A/B (schedule + deadline 465 s korunarak, kontrol = 128 koşusu):
+
+| eşik | clip rate | deep_bpb_last | deep_bpb_merged | gnorm_max | wall | shards |
+|---|---|---|---|---|---|---|
+| 2.0 (§12.7 kontrol) | 24656/24656 (%100) | 2.098708 | 3.178866 | 1811 (bastırılmış rejim) | 530.6s | 92/92 |
+| 128.0 (§12.7) | 8117/24656 (%32.9) | 2.055131 | 3.180432 | 3529 | 552.3s | 92/92 |
+| **256.0 (bu A/B)** | 1004/24656 (%4.1) | **2.125247** | **3.169150** | 1826 | 571.4s | 92/92 |
+
+Karar: **256.0 benimsendi.** Birincil güvenilir metrik merged bpb üç koşunun en iyisi
+(3.169150; 128'e göre -%0.35, 2.0 kontrola göre -%0.31 - tek koşuda küçük ama yönü tutarlı bir
+kazanç); clip rate %100 -> %33 -> **%4.1** ile kırpma artık gerçek bir outlier guard (standart
+boyutlamada hedeflenen bant); spike koruması duruyor (run-max 1826, 1004 adımda kırptı, 7x'e
+kadar). bpb_last bu koşuda 2.125 (128 koşusunun 2.055'inden kötü) ama son-slice metrinin
+bilinen gürültüsü içinde: üç koşunun spread'i 2.055-2.125 (~±%3), merged spread'i 3.169-3.180
+(±%0.2). Dürüst sonuç: kalite merged'da nötr-hafif iyi, son-slice'da gürültü; semantik düzeltme
+(anlamlı clip rate + gözlemlenebilirlik) net kazanım. 92/92 shard, deadline_stop=0 (deep ~451 s
+< 465 s), nonfinite=0, descent 5.96118 -> 2.125, ingest_loss=0, anti_verbatim=1, peak 626 MB.
+Not: host varyansı wall'ı 530.6 -> 552.3 -> 571.4 s taşıdı; 465 s deadline'ı deep-pass'i
+(~451 s) hâlâ güvenli marjla kapsıyor.

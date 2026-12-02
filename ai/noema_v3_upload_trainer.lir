@@ -540,10 +540,13 @@ fn main() -> i64 {
                     // clipped (deep_clipped_steps == deep_optimizer_steps) at scale
                     // ~2/gnorm ~= 0.02. That is not outlier protection, it is a
                     // permanent, step-varying rescale that distorts Adam's scale
-                    // invariance and Muon's momentum mixing. 128.0 sits ~1.4-1.8x
-                    // above the typical norm and still clips true spikes 14x down,
-                    // restoring the guard to catching outliers only.
-                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, lr_shard, 128.0, dctl)
+                    // invariance and Muon's momentum mixing. The 128.0 replacement
+                    // (quality-neutral in the 96 MB A/B, bpb_last -2.1%) still clipped
+                    // 32.9% of steps (8117/24656, raw-regime norms up to 3529): better
+                    // than 100%, but an outlier guard should fire on outliers. 256.0 is
+                    // ~2.7-3.7x the typical norm - the standard sizing for clip-as-
+                    // safety-net - and still cuts true spikes (>256) by 2.7x+.
+                    let dm = nv3_trainer_run_soa_chunked(tr, sdir, 1, lr_shard, 256.0, dctl)
                     if dm.ok == 1 {
                         deep_shards = deep_shards + 1
                         deep_bytes = deep_bytes + deep_stats[2]

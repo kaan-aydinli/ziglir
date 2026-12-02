@@ -216,11 +216,50 @@ fn test_depth5_all_slices_train() -> i64 {
     return depth_opt_gate("depth5_all_slices_train", ok)
 }
 
+// Check 4: end-to-end pin that a DEEPER model actually learns: depth-4
+// forward+backward+depth-generic optimizer over the locked SoA fixture must
+// descend (train-step bpb evaluation drops), mirroring the depth-3 descent pin
+// in test 05. Honest measurement note: this check alone does NOT falsify the
+// pre-fix hardcoded walk - the pre-fix trainer still descended here because
+// levels 0-2 and the head trained (as a mangled hybrid, with level-3 frozen
+// and the router slice corrupted); the sharp pre-fix falsifiers are checks 2
+// and 3. This check protects the INTEGRATED depth-4 pipeline (fwd + bwd +
+// depth-generic optimizer + descent) against future regressions.
+fn test_depth4_end_to_end_bpb_descent() -> i64 {
+    let tcfg = Nv3TrainerCfg {
+        d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202614,
+        n_levels: 4
+    }
+    let tr = nv3_trainer_create(tcfg)
+    var ok: i64 = 1
+
+    let init = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 0, 0.0, 1.0)
+    if init.ok != 1 { ok = 0 }
+
+    var step: i64 = 1
+    while step <= 6 {
+        let lr = nv3_preopt_lr(step, 1, 8, 0.04, 0.005)
+        let st = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 1, lr, 128.0)
+        if st.ok != 1 { ok = 0 }
+        step = step + 1
+    }
+
+    let fin = nv3_trainer_run_soa(tr, "ai/noema_v3/fixtures/soa_shard_sample", 0, 0.0, 1.0)
+    if fin.ok != 1 { ok = 0 }
+    if nv3_is_finite(init.bpb) == 0 or nv3_is_finite(fin.bpb) == 0 { ok = 0 }
+    if fin.bpb >= init.bpb { ok = 0 }
+
+    nv3_trainer_free(tr)
+    return depth_opt_gate("depth4_end_to_end_bpb_descent", ok)
+}
+
 fn main() -> i64 {
     let ok1 = test_depth3_layout_matches_constants()
     let ok2 = test_depth4_optimizer_updates_deep_levels()
     let ok3 = test_depth5_all_slices_train()
-    if ok1 == 1 and ok2 == 1 and ok3 == 1 {
+    let ok4 = test_depth4_end_to_end_bpb_descent()
+    if ok1 == 1 and ok2 == 1 and ok3 == 1 and ok4 == 1 {
         println("ALL_PASS")
         return 0
     }
