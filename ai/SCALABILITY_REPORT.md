@@ -1411,7 +1411,7 @@ Clip-256 koşusunun checkpoint'iyle (bpb_first 5.96118 → bpb_last 2.125247, me
 Dürüst değerlendirme: (1) Model Türkçe ortografi + morfolojiyi öğrenmiş — geçerli UTF-8,
 gerçek ek zincirleri (-lerilde, -meliği, -ndekinde), boşluklu kelime yapısı, Türkçe karakter
 dağılımı (ğ/ç/ö/ı); nadir ß sızıntısı var. (2) Anlamsal prompt-koşulluluk YOK: yanıtlar
-prompt'tan büyük ölçüde bağımsız, model kendi yüksek-olasılıklı fragman吸引cısına düşüyor
+prompt'tan büyük ölçüde bağımsız, model kendi yüksek-olasılıklı kendi fragman attractörüne düşüyor
 ("kçrakkğğre...", "yümçekleme..."); İngilizce prompt da Türkçe-benzeri yanıt üretiyor.
 (3) Ölçülebilir prompt duyarlılığı mevcut: İngilizce bağlam nll'i yükseltip (1.035→1.170)
 prob'u düşürüyor (0.436→0.391) — model İngilizce bağlamı "beklenmedik" buluyor. Bu, 8828
