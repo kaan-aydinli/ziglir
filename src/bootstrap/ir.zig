@@ -436,6 +436,14 @@ pub const IRFn = struct {
     owner_struct_plus1: u32 = 0,
     param_slots: [8]u32 = .{0} ** 8,
     param_count: u32 = 0,
+    // Bit pi is set when parameter pi has a pointer-like declared type
+    // (pointer, string, struct, array, map, chan, fn, tuple, or unknown -
+    // the conservative default). fnRetainsArgs in ir_opt.zig only seeds the
+    // parameter alias set from pointer-like parameters: storing a scalar
+    // parameter into memory can never retain a caller's block. Set from
+    // sema's declared parameter types by IRGen; 0xFF (all pointer-like)
+    // whenever sema info is unavailable, preserving the old behaviour.
+    param_ptr_mask: u8 = 0xFF,
     blocks: [MAX_BLOCKS_PER_FN]IRBlock = undefined,
     block_count: u16 = 0,
     total_locals: u32 = 0,
@@ -494,6 +502,7 @@ pub const IRModule = struct {
         f.owner_struct_plus1 = owner_struct_plus1;
         @memset(&f.param_slots, 0);
         f.param_count = 0;
+        f.param_ptr_mask = 0xFF;
         f.block_count = 0;
         f.total_locals = 0;
         f.vreg_count = 1;

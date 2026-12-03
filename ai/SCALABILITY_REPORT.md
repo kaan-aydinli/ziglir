@@ -1773,3 +1773,119 @@ bit-bit aynı) ve suite runner (bellek kapısı + deterministik paralel altyapı
 dürüst varsayılan). Kalan en büyük kaldıraç LIR derleyicisinde (vektörizasyon +
 derleme önbelleği) — ikisi de kendi validasyon kampanyasını gerektiren projeler;
 "Ölçmeden İddia Yok" gereği bu denetim hiçbirini ölçüm kanıtı olmadan uygulamadı.
+
+## Bölüm 15 — Struct-literal sızıntısının giderilmesi: retention kanıtı + free yerleşimi (2026-12-03)
+
+### 15.1 Sorun
+
+Full-mod eğitiminde RSS pencere başına lineer büyüyordu (+10 MB / 2048-slice
+penceresi; 130→180 MB) ve `ms_per_step` pencere içinde 10,24→12,92 ms'e
+çıktı (adım başına ~2,5 KB canlı blok birikiyor; allocator baskısı + cache
+kirliliği). M3 yaprak probu (`perf/mem_bisect.lir`, mod 3) sızıntıyı izole
+etti: 0,33 MB/s saf lineer büyüme, duvar süresinden bağımsız.
+
+### 15.2 Kök neden — iki aşırı-muhafazakâr kanıt
+
+**A) `fnRetainsArgs` (ir_opt.zig):** "parametre-türevi değer çağrıdan
+sağ çıkabilir mi?" sorusunu 54 struct-alloc'lu fonksiyonun 41'inde RETAINS
+diye cevaplıyordu; çağıran taraf bu fonksiyonlara geçen struct literal'leri
+serbest bırakamıyordu:
+
+1. Her `store_local` escape sayılıyordu — oysa belgelenmiş
+   native-addr-miscompile workaround'ü (`var st = st_in`, alanları isimle
+   oku; `ai/noema_v3/native_addr_miscompile_repro.lir`) tam bu şekilde ve
+   bütün NOEMA kernel callee'lerinde var.
+2. Küçük skaler allowlist dışındaki her builtin escape sayılıyordu:
+   `call_read_byte`, `call_string_len`, `call_checked_*`, dosya I/O —
+   corpus okuma zincirindeki her fonksiyon RETAINS.
+3. `deref_load/load_mem/field_access` dest'leri alias setini büyütüyordu;
+   `row.W = st.W` (shard'a dış işaretçi) FIELD_STORE escape'i oluyordu.
+4. Skaler parametreler (`rows: i64`, `lr: f64`) de alias tohumluyordu;
+   `opt.rows = rows` literal içine skaler yazımı escape sayılıyordu.
+
+**B) `scanLocalStructUses`:** serbest bırakılabilir literal taraması
+`store_local`'ı OTHER_OP diye eliyordu (`var s = S{...}` biçimi hiç
+serbest bırakılamıyor) ve tanım-bloğu dışındaki her kullanım CROSS_BLOCK
+ile eliyordu (preheader'da kurulan, döngü gövdesinde tüketilen `sw_params`
+gibi wrapper'lar çağrı başına sızıyor).
+
+### 15.3 Düzeltme (derleyici; ir.zig + ir_gen.zig + sema.zig + ir_opt.zig)
+
+1. **Slot-taint fixpoint** (`fnRetainsArgs`): `store_local` artık escape
+   değil, slot'u taint'liyor; tainted slot'tan `load_local` alias setine
+   geri giriyor (`var st = st_in ... return st` RET kuralıyla yakalanıyor).
+   Taint bitmap'in göremediği tek kaçış slot ADRESİNİN çerçeveden çıkması:
+   tainted slot'a `addr_of/alloca` → RETAINS. Slot-0'a (closure env
+   konvansiyonu) store → RETAINS. Taint monoton: slot'un ilgisiz
+   değişkençe yeniden kullanımı yalnız over-taint (daha çok RETAINS,
+   asla daha az).
+2. **`param_ptr_mask`** (IRFn): sema bildirilen parametre tipini param
+   AST düğümüne yazıyor (`node_types[p]`), IRGen pointer-benzeri
+   (ptr/string/struct/array/map/chan/fn/tuple/unknown) parametreler için
+   mask bit'i set ediyor; skaler parametreler (i64/f64/bool/enum) alias
+   tohumlamıyor. Sema yoksa maske 0xFF (eski davranış).
+3. **Local-literal merge:** alias'ın fonksiyonun KENDİ struct literal'ine
+   (`call_malloc(struct_alloc)` dest'i; `S{ m = m }` wrapper'larının
+   lowering'i) field_store/deref_store/store_mem ile yazılması escape
+   değil — literal alias setine katılıyor ve kendi kaçış yolları (ret,
+   değer-olarak-store, parking builtin, retaining callee, addr-taken slot)
+   aynı kurallarla denetleniyor. Literal kaçmıyorsa içindeki referans
+   çerçeveyle/callee'nin kendi free'siyle ölüyor; kaçan-ama-erişilemeyen
+   literal serbest bloğu gözleyemez. Escape denetimleri src1 ∈ locals
+   store'larında artık ateşlemiyor. Builtin sınıflandırması: yalnız
+   park/destroy edenler (map_*, array_push/set/free, chan_send, atomic_*,
+   call_free) RETAINS; içerik-okuyanlar (read_byte, string_len, checked_*,
+   I/O, memcpy/memset, sha256, print) değil.
+4. **`growAliases` + `scanLocalStructUses` slot-flow:** `var s = S{...}`
+   park'ı ve reload'u benign kullanım (addr-taken slot guard'ıyla);
+   in-block free artık bu biçime de giriyor.
+5. **Free-at-exit fallback (`scanForExitFree`):** kullanımları bloklar
+   arası yayılan (CROSS_BLOCK) ama TÜMÜ benign olan literaller için her
+   `ret`'in hemen öncesine `call_free` — dominans filtresiyle (yalnız def
+   bloğunun domine ettiği ret'ler; def bloğunda yalnız def sonrası).
+   Çağrı başına en çok bir ret çalışır → free en çok bir kez; ret'e
+   ulaşmayan yol (tuzak, sonsuz döngü) yalnız sızdırır (güvenli). Erken
+   hata-ret'leri (def öncesi) domine edilmediği için atlanır
+   (NonDominatingDef doğrulayıcı hatası böyle önlendi).
+
+**Sağlamlık çekirdeği:** serbest bırakılan bloğun İÇİNE işaret eden bir
+pointer'ın yaratılma noktaları iki tarafta da kapalı — çağıran tarafında
+`scanLocalStructUses` literal'in değer-olarak store'unu STORE_AS_VALUE ile
+eliyor, callee tarafında `field_store src2=STRONG-alias` RETAINS işaretler.
+Bu yüzden bloktan yüklenen sözcükler (WEAK) dış işaretçi ya da skalerdir;
+bırakılan WEAK propagasyonu bloğu geri getiremez.
+
+### 15.4 Ölçümler (solo, 2-core host, Zig 0.13, ReleaseFast)
+
+| gösterge | eski | yeni | Δ |
+| --- | --- | --- | --- |
+| OPTDBG RETAINS (trainer / mb) | 41 / 20 | 3 / 3 | kalanlar gerçek: init fn'leri literal DÖNDÜRÜYOR (preopt_matrix_init, diag_init, ek_hnb_create) |
+| inserted frees (mb) | 22 | 83 | fwd_bwd_acc 7/8 · top_fwd_bwd 7/7 · run_soa_chunked 7/7+exit · hier_bwd 4/4 · apply_grads_tele 5/5 · swiglu_bwd 3/3 · main 22/23 |
+| M3 prob RSS eğimi (6000 iter) | 0,332 MB/s | 0,0785 MB/s | **−%76**; duvar 55,0 s (nötr) |
+| budget-200k (8 MB corpus) | 81,4 s / 59,9 MB | 75,1 s / 52,9 MB | **−%7,7 duvar, −%11,7 RSS**; CKPT `cf62f4d542ba0f17` bit-bit aynı |
+| 96 MB bounded (production) | 405,5 s / 625,9 MB | 396,0 s / 625,9 MB | **−%2,3**; CKPT `1f53dba8c03fb10c` bit-bit aynı |
+| suite | 231/0 | 231/0 | native+vm+c, LIR_TEST_JOBS=1 |
+
+Kalan sızıntı sınıfı (0,0785 MB/s): callee'nin YENİ allocate edip
+DÖNDÜRDÜĞÜ struct'lar (`let fb = nv3_ek_hnb_fwd_bwd_acc(...)` —
+Nv3FoldStats) çağıran tarafında hiç serbest bırakılmıyor; call-dest
+sahipliği takip işi. Follow-up: returns-fresh sınıflandırması + çağıran
+serbest bırakması.
+
+### 15.5 Teşhis kapıları (env-gated, sıfır maliyet; LIR_CG konvansiyonu)
+
+- `LIR_OPTDBG_STRUCTS=1`: fn başına `OPTDBG[fi] isim vregs=… struct_allocs=… inserted_frees=… status=…` tablosu (stderr).
+- `LIR_OPTDBG_WHY=1`: `WHY[fi] sebep op=… b/i/src/callee` (retention nedeni) + `SCANWHY[fi] v=… sebep` (free eleme nedeni).
+
+### 15.6 Tekrar üretim
+
+```
+PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
+./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -O2 --backend=native -o /tmp/ut_new
+./zig-out/bin/lir build ai/noema_v3/perf/mem_bisect.lir   -O2 --backend=native -o /tmp/mb_new
+# RSS eğimi: python3 /tmp/rss_run.py /tmp/mb_new 6000   (VmRSS /proc örneklemesi, mod 3)
+# A/B:       python3 /tmp/run_ab.py /tmp/ut_new /tmp/e1 /tmp/p8full/corpus8.tr.txt 200000
+# 96 MB:     python3 ai/noema_v3/perf/run96.py /tmp/ut_new /tmp/r96new
+# corpus:    python3 ai/noema_v3/build_pretrain_corpus_at_scale.py --pool-file \
+#              ai/noema_v3/pretrain_pool_snapshot.txt --out <yol> --target-bytes 8000000|96000000
+```

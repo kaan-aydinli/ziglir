@@ -7848,6 +7848,11 @@ fn anyArgAlias(inst: *const IRInst, a: *const AliasBits) bool {
 /// Grow `a` through the operations that produce another name for the same
 /// block rather than a new value: `copy`, `phi` and `@ptr_add`.
 fn growAliases(f: *const IRFn, a: *AliasBits) void {
+    // Slot flow: `var s = <literal>` parks the block pointer in a local slot
+    // and later `load_local`s reload the SAME block under fresh vregs. The
+    // taint bitmap is monotone; a slot reused by an unrelated variable only
+    // over-approximates, which disqualifies more frees, never fewer.
+    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
     var iter: u32 = 0;
     while (iter < 32) : (iter += 1) {
         var changed = false;
@@ -7874,6 +7879,13 @@ fn growAliases(f: *const IRFn, a: *AliasBits) void {
                             }
                         }
                     },
+                    .store_local => if (aliasHas(a, inst.src1) and !slotTainted(&taint, inst.slot)) {
+                        slotTaint(&taint, inst.slot);
+                        changed = true;
+                    },
+                    .load_local => if (inst.slot != 0 and slotTainted(&taint, inst.slot)) {
+                        from = inst.dest;
+                    },
                     else => {},
                 }
                 if (from != 0 and !aliasHas(a, from)) {
@@ -7883,6 +7895,21 @@ fn growAliases(f: *const IRFn, a: *AliasBits) void {
             }
         }
         if (!changed) return;
+    }
+}
+
+/// Slots whose address is taken anywhere in `f` (addr_of/alloca). A value
+/// parked in such a slot can leave the frame through the address, which the
+/// vreg-based alias scan cannot see.
+fn collectAddrTakenSlots(f: *const IRFn, addr_taken: *SlotTaintBits) void {
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const op = b.insts[i].op;
+            if (op == .addr_of or op == .alloca) slotTaint(addr_taken, b.insts[i].slot);
+        }
     }
 }
 
@@ -7971,53 +7998,333 @@ fn isScalarUseOp(op: IROp) bool {
     };
 }
 
+/// Slot-taint bitmaps for fnRetainsArgs. `inst.slot` is u16, so 65536 bits
+/// (8 KiB) cover every slot a function can name; no conservative cutoff is
+/// needed for in-range slots.
+const SlotTaintWords = 1024;
+const SlotTaintBits = [SlotTaintWords]u64;
+
+fn slotTainted(t: *const SlotTaintBits, s: u16) bool {
+    return (t[s >> 6] & (@as(u64, 1) << @intCast(s & 63))) != 0;
+}
+
+fn slotTaint(t: *SlotTaintBits, s: u16) void {
+    t[s >> 6] |= (@as(u64, 1) << @intCast(s & 63));
+}
+
+fn whyRetainsEnabled() bool {
+    return std.process.hasEnvVarConstant("LIR_OPTDBG_WHY");
+}
+
+fn whyRet(fi: u32, reason: []const u8, op: []const u8, callee: i32, slot: i64) void {
+    if (whyRetainsEnabled()) std.debug.print("WHY[{d}] {s} op={s} callee={d} slot={d}\n", .{ fi, reason, op, callee, slot });
+}
+
+fn whyRetInst(fi: u32, reason: []const u8, bi: u32, i: usize, inst: *const ir.IRInst) void {
+    if (whyRetainsEnabled()) std.debug.print("WHY[{d}] {s} op={s} b={d} i={d} dest={d} src1={d} src2={d} callee={d} slot={d} off={d}\n", .{ fi, reason, @tagName(inst.op), bi, i, inst.dest, inst.src1, inst.src2, inst.callee_fn_idx, inst.slot, inst.field_offset });
+}
+
+/// Builtin ops that may PARK the passed pointer/value inside a structure that
+/// outlives the call, or DESTROY it. Everything else in the builtin family
+/// copies or reads the content (file I/O, byte reads, string ops, hashing,
+/// memcpy/memset, checked arithmetic, printing) without retaining the pointer
+/// itself; the previous rule treated every builtin missing from a small
+/// scalar allowlist as retention, which flagged the corpus-loading read paths
+/// of nearly every kernel callee.
+fn isParkingBuiltin(op: ir.IROp) bool {
+    return switch (op) {
+        .call_map_set,
+        .call_map_get,
+        .call_map_del,
+        .call_map_free,
+        .call_array_push,
+        .call_array_set,
+        .call_array_free,
+        .call_chan_send,
+        .call_atomic_add,
+        .call_atomic_cas,
+        .call_free,
+        => true,
+        else => false,
+    };
+}
+
 /// True when a value derived from one of `f`'s parameters can outlive the call:
-/// it is returned, written into memory or into another aggregate, parked in a
-/// local slot, or handed to a call that itself retains arguments.
+/// it is returned, written as a VALUE into memory or into another aggregate,
+/// published through the address of a slot it was parked in, destroyed, or
+/// handed to a call that itself retains arguments.
+///
+/// Three conservatisms of the previous rule made it useless on the NOEMA
+/// training kernels (measured: 41 of 54 struct-allocating functions were
+/// "retaining", ~2.5 KB heap growth per 32-row training step, RSS and
+/// per-step wall growing linearly over long runs):
+///
+/// 1. Every `store_local` of a parameter-derived value was an escape. But the
+///    documented native-addr-miscompile workaround (`var st = st_in`, then
+///    read the fields out by name) is exactly that shape and appears in every
+///    kernel callee. Parking is now TRACKED instead: the slot is tainted and
+///    a reload re-enters the alias set, so `var st = st_in ... return st` is
+///    still caught by the ret rule and a reload handed to a retaining callee
+///    is caught by the call rule. What a taint bitmap cannot see is the
+///    ADDRESS of a slot leaving the frame, so any `addr_of`/`alloca` of a
+///    tainted slot (including the parameter home slots and the slot-0
+///    environment slot of the closure conventions) is retention. Slot 0 as a
+///    store target is publication as well. Taint is monotone: a slot reused
+///    by an unrelated variable only over-taints, which flags MORE retention,
+///    never less.
+///
+/// 2. Words loaded out of parameter-derived memory (deref_load/load_mem/
+///    field_access) grew the alias set and fed every escape check. Such a
+///    word endangers a caller's freed struct-literal block only if the block
+///    contains a pointer into itself or into another literal block, and every
+///    creation point of such a pointer is already guarded: on the caller side
+///    scanLocalStructUses disqualifies a literal that is stored as a value
+///    anywhere, and on the callee side the field_store/store_mem/deref_store
+///    src2 rule below marks the callee retaining. So loaded words are
+///    external pointers or scalars; using, passing, storing or returning them
+///    does not retain the parameter block. Using a parameter-derived pointer
+///    AS AN ADDRESS is a use for the same reason.
+///
+/// 3. Every builtin outside a small scalar allowlist was retention, which
+///    caught the content-reading corpus I/O (read_byte, string_len, checked
+///    arithmetic, file read/write). Only parking/destroying builtins are
+///    retention now.
+///
+/// In addition, storing an alias INTO a local struct literal (a
+/// `call_malloc(struct_alloc)` of this function - the lowering of `S{ m = m }`
+/// wrapper builders) is not retention by itself: the literal joins the alias
+/// set instead, so every escape route of the literal (return, store as a
+/// value, parking builtin, retaining callee, published slot address) is
+/// checked by the same rules. If the literal never escapes, references parked
+/// inside it die with the callee's frame or with the callee's own
+/// freeLocalStructsInFn release, and a literal that leaks but is unreachable
+/// after return cannot observe a freed parameter block. This unwinds the
+/// wrapper-builder chains (model/batch descriptors re-wrapped per kernel
+/// level) that made the whole NOEMA forward/backward stack "retaining".
 fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]bool) bool {
     const f = &module.fns[fi];
     if (f.param_count == 0 or f.block_count == 0) return false;
-    if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return true; // too big to prove
+    if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) {
+        whyRet(fi, "OVERSIZED", "-", -1, f.vreg_count);
+        return true; // too big to prove
+    }
+
+    // Slots whose address is taken anywhere in the function.
+    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var bi_a: u32 = 0;
+    while (bi_a < f.block_count) : (bi_a += 1) {
+        const b_a = &f.blocks[bi_a];
+        var i_a: usize = 0;
+        while (i_a < b_a.inst_count) : (i_a += 1) {
+            const op_a = b_a.insts[i_a].op;
+            if (op_a == .addr_of or op_a == .alloca) slotTaint(&addr_taken, b_a.insts[i_a].slot);
+        }
+    }
+
     var a: AliasBits = [_]u64{0} ** AliasWords;
-    // Parameters arrive in local slots and enter SSA through load_local in the
-    // entry block. param_slots[0] is the environment/argument slot of the
-    // closure conventions; treating it as a parameter is the conservative side.
+    // Local struct literals of this function: the lowering of `S { ... }` is
+    // call_malloc(struct_alloc) + field_store per field. An alias stored into
+    // one of these merges the literal into the alias set instead of escaping.
+    var locals: AliasBits = [_]u64{0} ** AliasWords;
+    {
+        var bl: u32 = 0;
+        while (bl < f.block_count) : (bl += 1) {
+            const b_l = &f.blocks[bl];
+            var il: usize = 0;
+            while (il < b_l.inst_count) : (il += 1) {
+                const in_l = &b_l.insts[il];
+                if (in_l.op == .call_malloc and in_l.struct_alloc) aliasPut(&locals, in_l.dest);
+            }
+        }
+    }
+    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+
+    // Parameters arrive in local slots. Taint every parameter home slot (and
+    // slot 0, the environment/argument slot of the closure conventions, which
+    // the seeding below treats as a parameter source: the conservative side)
+    // so a reload of the same slot ANYWHERE in the function re-enters the
+    // alias set - the entry-block-only seed of the old rule missed reloads in
+    // later blocks.
+    slotTaint(&taint, 0);
+    var pi: u32 = 0;
+    const lim = @min(f.param_count + 1, 8);
+    while (pi < lim) : (pi += 1) {
+        // Scalar parameters (mask bit clear) cannot retain caller memory.
+        // Mask bits index param_slots directly; the closure convention's
+        // environment slot (param_slots[0]) is covered by bit 0, which IRGen
+        // leaves set.
+        if (pi < 8 and (f.param_ptr_mask & (@as(u8, 1) << @intCast(pi))) == 0) continue;
+        const s = f.param_slots[pi];
+        if (s == 0) continue; // slot 0 already tainted above
+        if (s > 65535) {
+            whyRet(fi, "SLOT_RANGE", "-", -1, @intCast(s));
+            return true; // slot the u16 taint bitmap cannot name
+        }
+        slotTaint(&taint, @intCast(s));
+    }
+
+    // Seed the alias set from the entry block's loads of parameter slots.
     const b0 = &f.blocks[0];
     var ie: usize = 0;
     while (ie < b0.inst_count) : (ie += 1) {
         const inst = &b0.insts[ie];
         if (inst.op != .load_local or inst.slot == 0) continue;
-        var pi: u32 = 0;
-        const lim = @min(f.param_count + 1, 8);
-        while (pi < lim) : (pi += 1) {
-            if (f.param_slots[pi] == inst.slot) {
+        var pj: u32 = 0;
+        while (pj < lim) : (pj += 1) {
+            if (pj < 8 and (f.param_ptr_mask & (@as(u8, 1) << @intCast(pj))) == 0) continue;
+            if (f.param_slots[pj] == inst.slot) {
                 aliasPut(&a, inst.dest);
                 break;
             }
         }
     }
-    if (aliasEmpty(&a)) return false;
-    growAliases(f, &a);
 
-    var bi: u32 = 0;
-    while (bi < f.block_count) : (bi += 1) {
-        const b = &f.blocks[bi];
+    // Fused fixpoint: alias names grow through copy/phi/@ptr_add (as
+    // growAliases did), slots taint through store_local of an alias, and
+    // aliases grow through load_local of a tainted slot. All three are
+    // monotone, so iterating to a fixed point is safe.
+    var iter: u32 = 0;
+    while (iter < 32) : (iter += 1) {
+        var changed = false;
+        var bi: u32 = 0;
+        while (bi < f.block_count) : (bi += 1) {
+            const b = &f.blocks[bi];
+            var i: usize = 0;
+            while (i < b.inst_count) : (i += 1) {
+                const inst = &b.insts[i];
+                switch (inst.op) {
+                    .copy => {
+                        if (aliasHas(&a, inst.src1) and !aliasHas(&a, inst.dest)) {
+                            aliasPut(&a, inst.dest);
+                            changed = true;
+                        }
+                        if (aliasHas(&locals, inst.src1) and !aliasHas(&locals, inst.dest)) {
+                            aliasPut(&locals, inst.dest);
+                            changed = true;
+                        }
+                    },
+                    .call_ptr_add => if (inst.arg_count >= 1) {
+                        if (aliasHas(&a, inst.args[0]) and !aliasHas(&a, inst.dest)) {
+                            aliasPut(&a, inst.dest);
+                            changed = true;
+                        }
+                        if (aliasHas(&locals, inst.args[0]) and !aliasHas(&locals, inst.dest)) {
+                            aliasPut(&locals, inst.dest);
+                            changed = true;
+                        }
+                    },
+                    .phi => {
+                        var k: u8 = 0;
+                        while (k < inst.arg_count) : (k += 1) {
+                            if (aliasHas(&a, inst.args[k]) and !aliasHas(&a, inst.dest)) {
+                                aliasPut(&a, inst.dest);
+                                changed = true;
+                            }
+                            if (aliasHas(&locals, inst.args[k]) and !aliasHas(&locals, inst.dest)) {
+                                aliasPut(&locals, inst.dest);
+                                changed = true;
+                            }
+                        }
+                    },
+                    // An alias (or another local literal already carrying an
+                    // alias) stored into a local literal merges the literal
+                    // into the alias set: the reference is parked inside a
+                    // block whose own escape routes are checked below.
+                    .field_store, .deref_store, .store_mem => {
+                        const base = inst.src1;
+                        const val = inst.src2;
+                        if (aliasHas(&locals, base) and aliasHas(&a, val) and !aliasHas(&a, base)) {
+                            aliasPut(&a, base);
+                            changed = true;
+                        }
+                    },
+                    .store_local => if (aliasHas(&a, inst.src1)) {
+                        // Slot 0 is the environment slot of the calling
+                        // conventions; parking a parameter-derived value there
+                        // is publication, not a local copy.
+                        if (inst.slot == 0) {
+                            whyRet(fi, "STORE_SLOT0", "store_local", -1, 0);
+                            return true;
+                        }
+                        if (!slotTainted(&taint, inst.slot)) {
+                            slotTaint(&taint, inst.slot);
+                            changed = true;
+                        }
+                    },
+                    .load_local => if (inst.slot != 0 and slotTainted(&taint, inst.slot) and !aliasHas(&a, inst.dest)) {
+                        aliasPut(&a, inst.dest);
+                        changed = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    // A tainted slot whose address was taken publishes everything parked in
+    // it (including the parameter homes and the environment slot).
+    var w: usize = 0;
+    while (w < SlotTaintWords) : (w += 1) {
+        if ((addr_taken[w] & taint[w]) != 0) {
+            whyRet(fi, "ADDR_TAKEN", "-", -1, @intCast(w));
+            return true;
+        }
+    }
+
+    if (aliasEmpty(&a)) return false;
+
+    var bi2: u32 = 0;
+    while (bi2 < f.block_count) : (bi2 += 1) {
+        const b = &f.blocks[bi2];
         var i: usize = 0;
         while (i < b.inst_count) : (i += 1) {
             const inst = &b.insts[i];
             switch (inst.op) {
-                .ret => if (aliasHas(&a, inst.src1)) return true,
-                .store_mem => if (aliasHas(&a, inst.src2)) return true,
-                .field_store => if (aliasHas(&a, inst.src2)) return true,
-                .store_local => if (aliasHas(&a, inst.src1)) return true,
+                .ret => if (aliasHas(&a, inst.src1)) {
+                    whyRetInst(fi, "RET", bi2, i, inst);
+                    return true;
+                },
+                // Storing the pointer AS A VALUE. The address operand (src1)
+                // is a use, not retention. A store whose base is a local
+                // struct literal was already merged into the alias set by the
+                // fixpoint: the reference dies with the literal, whose own
+                // escape routes are checked here, so the store itself must
+                // not fire.
+                .store_mem => if (aliasHas(&a, inst.src2) and !aliasHas(&locals, inst.src1)) {
+                    whyRetInst(fi, "STORE_MEM", bi2, i, inst);
+                    return true;
+                },
+                .field_store => if (aliasHas(&a, inst.src2) and !aliasHas(&locals, inst.src1)) {
+                    whyRetInst(fi, "FIELD_STORE", bi2, i, inst);
+                    return true;
+                },
+                .deref_store => if (aliasHas(&a, inst.src2) and !aliasHas(&locals, inst.src1)) {
+                    whyRetInst(fi, "DEREF_STORE_VALUE", bi2, i, inst);
+                    return true;
+                },
+                // Parking is tracked through the taint fixpoint above; the
+                // addr_of/alloca publication case is the intersection check.
+                .store_local, .addr_of, .alloca, .load_local => {},
                 .call => {
                     if (!anyArgAlias(inst, &a)) continue;
                     const c = inst.callee_fn_idx;
-                    if (c < 0 or c >= ir.MAX_FNS) return true;
-                    if (retains[@intCast(c)]) return true;
+                    if (c < 0 or c >= ir.MAX_FNS) {
+                        whyRet(fi, "CALL_UNRESOLVED", "call", c, -1);
+                        return true;
+                    }
+                    if (retains[@intCast(c)]) {
+                        whyRetInst(fi, "CALL_RETAINING", bi2, i, inst);
+                        return true;
+                    }
                 },
                 else => {
-                    if (!isScalarUseOp(inst.op) and instTouchesAlias(inst, &a)) return true;
+                    if (isParkingBuiltin(inst.op) and (instTouchesAlias(inst, &a) or
+                        aliasHas(&a, inst.src1) or aliasHas(&a, inst.src2)))
+                    {
+                        whyRetInst(fi, "PARKING_BUILTIN", bi2, i, inst);
+                        return true;
+                    }
                 },
             }
         }
@@ -8029,13 +8336,19 @@ fn fnRetainsArgs(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]b
 /// the block may still be reachable after that point. `def_pos` is the floor:
 /// a block whose fields are never read is still released, right where it was
 /// built.
+fn scanWhy(fi: u32, def_v: u16, reason: []const u8, bi: u32, i: usize, inst: *const ir.IRInst) void {
+    if (whyRetainsEnabled()) std.debug.print("SCANWHY[{d}] v={d} {s} op={s} b={d} i={d} src1={d} src2={d} callee={d}\n", .{ fi, def_v, reason, @tagName(inst.op), bi, i, inst.src1, inst.src2, inst.callee_fn_idx });
+}
+
 fn scanLocalStructUses(
     f: *const IRFn,
+    fi: u32,
     def_block: u32,
     def_pos: usize,
     def_v: u16,
     a: *const AliasBits,
     retains: *const [ir.MAX_FNS]bool,
+    addr_taken: *const SlotTaintBits,
 ) ?i32 {
     var last: i32 = @intCast(def_pos);
     var bi: u32 = 0;
@@ -8049,22 +8362,61 @@ fn scanLocalStructUses(
             if (inst.op == .call_malloc and inst.dest == def_v) continue;
             // A use in any other block makes the value live-out, and then there
             // is no single point that runs exactly once after the last use.
-            if (bi != def_block) return null;
+            if (bi != def_block) {
+                scanWhy(fi, def_v, "CROSS_BLOCK", bi, i, inst);
+                return null;
+            }
             switch (inst.op) {
                 .copy, .phi, .call_ptr_add => {},
-                .field_access, .load_mem => if (!aliasHas(a, inst.src1)) return null,
+                .field_access, .load_mem => if (!aliasHas(a, inst.src1)) {
+                    scanWhy(fi, def_v, "ACCESS_NOT_BASE", bi, i, inst);
+                    return null;
+                },
                 .field_store => {
                     // Writing the pointer into another object publishes it.
-                    if (aliasHas(a, inst.src2)) return null;
-                    if (!aliasHas(a, inst.src1)) return null;
+                    if (aliasHas(a, inst.src2)) {
+                        scanWhy(fi, def_v, "STORE_AS_VALUE", bi, i, inst);
+                        return null;
+                    }
+                    if (!aliasHas(a, inst.src1)) {
+                        scanWhy(fi, def_v, "STORE_OTHER", bi, i, inst);
+                        return null;
+                    }
                 },
                 .call => {
-                    if (!anyArgAlias(inst, a)) return null;
+                    if (!anyArgAlias(inst, a)) {
+                        scanWhy(fi, def_v, "CALL_NOT_ARG", bi, i, inst);
+                        return null;
+                    }
                     const c = inst.callee_fn_idx;
-                    if (c < 0 or c >= ir.MAX_FNS) return null;
-                    if (retains[@intCast(c)]) return null;
+                    if (c < 0 or c >= ir.MAX_FNS) {
+                        scanWhy(fi, def_v, "CALL_UNRESOLVED", bi, i, inst);
+                        return null;
+                    }
+                    if (retains[@intCast(c)]) {
+                        scanWhy(fi, def_v, "CALL_RETAINING", bi, i, inst);
+                        return null;
+                    }
                 },
-                else => return null,
+                // `var s = <literal>`: parking in a plain local slot keeps the
+                // block frame-local; growAliases already re-aliased the
+                // reloads. Parking in a slot whose address was taken could
+                // publish the block through that address.
+                .store_local => {
+                    if (!aliasHas(a, inst.src1)) {
+                        scanWhy(fi, def_v, "STORE_LOCAL_OTHER", bi, i, inst);
+                        return null;
+                    }
+                    if (slotTainted(addr_taken, inst.slot)) {
+                        scanWhy(fi, def_v, "STORE_LOCAL_ADDR_TAKEN", bi, i, inst);
+                        return null;
+                    }
+                },
+                .load_local => {}, // reload of the parked block (dest in a)
+                else => {
+                    scanWhy(fi, def_v, "OTHER_OP", bi, i, inst);
+                    return null;
+                },
             }
             const idx: i32 = @intCast(i);
             if (idx > last) last = idx;
@@ -8073,9 +8425,161 @@ fn scanLocalStructUses(
     return last;
 }
 
-fn freeLocalStructsInFn(f: *IRFn, retains: *const [ir.MAX_FNS]bool) bool {
+/// Fallback scan for literals whose uses span several blocks (built in a loop
+/// preheader, consumed in the body): no single in-block point runs exactly
+/// once after the last use, but every function return does. If EVERY use is
+/// benign - reads, field writes into the literal, benign stores, parking in
+/// plain slots, and calls that provably do not retain - the block can be
+/// released right before each `ret`. Exactly one ret executes per call, so
+/// the free runs at most once, and any path that never returns (loop, trap,
+/// panic) simply leaks, which is safe. Returning the literal, storing it as a
+/// value, or any unclassified use disqualifies.
+fn scanForExitFree(
+    f: *const IRFn,
+    fi: u32,
+    def_v: u16,
+    a: *const AliasBits,
+    retains: *const [ir.MAX_FNS]bool,
+    addr_taken: *const SlotTaintBits,
+) bool {
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const inst = &b.insts[i];
+            if (!instTouchesAlias(inst, a)) continue;
+            if (inst.op == .call_malloc and inst.dest == def_v) continue;
+            const ok = switch (inst.op) {
+                .copy, .phi, .call_ptr_add, .load_local => true,
+                .field_access, .load_mem, .deref_load => aliasHas(a, inst.src1),
+                .field_store => aliasHas(a, inst.src1) and !aliasHas(a, inst.src2),
+                .deref_store, .store_mem => aliasHas(a, inst.src1) and !aliasHas(a, inst.src2),
+                .store_local => aliasHas(a, inst.src1) and !slotTainted(addr_taken, inst.slot),
+                .call => blk: {
+                    if (!anyArgAlias(inst, a)) break :blk false;
+                    const c = inst.callee_fn_idx;
+                    if (c < 0 or c >= ir.MAX_FNS) break :blk false;
+                    break :blk !retains[@intCast(c)];
+                },
+                else => false,
+            };
+            if (!ok) {
+                scanWhy(fi, def_v, "EXITFREE_REJECT", bi, i, inst);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const DomWords = (ir.MAX_BLOCKS_PER_FN + 63) / 64;
+const DomBits = [DomWords]u64;
+
+fn domHas(d: *const DomBits, b: u32) bool {
+    return (d[b >> 6] & (@as(u64, 1) << @intCast(b & 63))) != 0;
+}
+
+fn domPut(d: *DomBits, b: u32) void {
+    d[b >> 6] |= (@as(u64, 1) << @intCast(b & 63));
+}
+
+/// Iterative block-dominator fixpoint over the explicit terminator edges.
+/// Unreachable blocks end up with dom = {self}, so they never qualify as
+/// dominated by a definition block - the conservative side for free
+/// insertion (a skipped free leaks, which is safe).
+fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
+    var preds: [ir.MAX_BLOCKS_PER_FN][8]u32 = undefined;
+    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u8 = undefined;
+    var reachable: [ir.MAX_BLOCKS_PER_FN]bool = undefined;
+    for (0..ir.MAX_BLOCKS_PER_FN) |b| {
+        pred_cnt[b] = 0;
+        reachable[b] = false;
+        dom[b] = [_]u64{0} ** DomWords;
+    }
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        if (b.inst_count == 0) continue;
+        const term = &b.insts[b.inst_count - 1];
+        var k: u8 = 0;
+        while (k < 2) : (k += 1) {
+            const t: u16 = if (k == 0) term.target_block else term.alt_block;
+            const has_t = if (k == 0) term.op == .jump or term.op == .cond_jump else term.op == .cond_jump;
+            if (!has_t or t >= f.block_count) continue;
+            if (pred_cnt[t] < 8) {
+                preds[t][pred_cnt[t]] = bi;
+                pred_cnt[t] += 1;
+            }
+        }
+    }
+    // Reachability from the entry block.
+    {
+        var stack: [ir.MAX_BLOCKS_PER_FN]u32 = undefined;
+        var sp: usize = 0;
+        reachable[0] = true;
+        stack[sp] = 0;
+        sp += 1;
+        while (sp > 0) {
+            sp -= 1;
+            const cb = stack[sp];
+            const b = &f.blocks[cb];
+            if (b.inst_count == 0) continue;
+            const term = &b.insts[b.inst_count - 1];
+            var k: u8 = 0;
+            while (k < 2) : (k += 1) {
+                const t: u16 = if (k == 0) term.target_block else term.alt_block;
+                const has_t = if (k == 0) term.op == .jump or term.op == .cond_jump else term.op == .cond_jump;
+                if (!has_t or t >= f.block_count or reachable[t]) continue;
+                reachable[t] = true;
+                stack[sp] = t;
+                sp += 1;
+            }
+        }
+    }
+    for (0..f.block_count) |b| {
+        dom[b] = [_]u64{0} ** DomWords;
+        if (b != 0 and reachable[b]) {
+            for (0..DomWords) |w| dom[b][w] = ~@as(u64, 0);
+        }
+        domPut(&dom[b], @intCast(b));
+    }
+    var iter: u32 = 0;
+    while (iter < 256) : (iter += 1) {
+        var changed = false;
+        for (1..f.block_count) |b| {
+            if (!reachable[b]) continue;
+            var inter: DomBits = [_]u64{~@as(u64, 0)} ** DomWords;
+            var any_pred = false;
+            var pi: u8 = 0;
+            while (pi < pred_cnt[b]) : (pi += 1) {
+                const p = preds[b][pi];
+                if (!reachable[p]) continue;
+                any_pred = true;
+                for (0..DomWords) |w| inter[w] &= dom[p][w];
+            }
+            if (!any_pred) continue;
+            // dom[b] = {b} | inter
+            var nb: DomBits = inter;
+            nb[b >> 6] |= (@as(u64, 1) << @intCast(b & 63));
+            for (0..DomWords) |w| {
+                if (dom[b][w] != nb[w]) {
+                    dom[b][w] = nb[w];
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+}
+
+fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) bool {
     if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
     var changed = false;
+    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var have_addr_taken = false;
+    var dom: [ir.MAX_BLOCKS_PER_FN]DomBits = undefined;
+    var have_dom = false;
     // Blocks and candidates are walked backwards: an insertion shifts only the
     // instructions after it, which have already been examined.
     var bi_i: i32 = @intCast(f.block_count);
@@ -8092,7 +8596,45 @@ fn freeLocalStructsInFn(f: *IRFn, retains: *const [ir.MAX_FNS]bool) bool {
             var a: AliasBits = [_]u64{0} ** AliasWords;
             aliasPut(&a, inst.dest);
             growAliases(f, &a);
-            const last = scanLocalStructUses(f, bi, pos, inst.dest, &a, retains) orelse continue;
+            if (!have_addr_taken) {
+                collectAddrTakenSlots(f, &addr_taken);
+                have_addr_taken = true;
+            }
+            const last = scanLocalStructUses(f, fi, bi, pos, inst.dest, &a, retains, &addr_taken) orelse {
+                // Cross-block or otherwise unplaceable literal: try the
+                // free-at-exit fallback (never for literals that escape).
+                if (!scanForExitFree(f, fi, inst.dest, &a, retains, &addr_taken)) continue;
+                if (!have_dom) {
+                    computeBlockDom(f, &dom);
+                    have_dom = true;
+                }
+                var rbi_i: i32 = @intCast(f.block_count);
+                while (rbi_i > 0) {
+                    rbi_i -= 1;
+                    const rb = &f.blocks[@intCast(rbi_i)];
+                    // The free must run only where the definition already ran:
+                    // rets in blocks not dominated by the def block (early
+                    // error returns before the allocation) would free an
+                    // undefined vreg.
+                    if (!domHas(&dom[@intCast(rbi_i)], bi)) continue;
+                    var ri_i: i32 = @intCast(rb.inst_count);
+                    while (ri_i > 0) {
+                        ri_i -= 1;
+                        const rpos: usize = @intCast(ri_i);
+                        if (rb.insts[rpos].op != .ret) continue;
+                        if (rbi_i >= 0 and @as(u32, @intCast(rbi_i)) == bi and rpos < pos) continue; // ret before the def in the def block
+                        if (@as(u32, rb.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
+                        var k: u16 = rb.inst_count;
+                        while (k > rpos) : (k -= 1) rb.insts[k] = rb.insts[k - 1];
+                        var freeargs: [8]u16 = .{0} ** 8;
+                        freeargs[0] = inst.dest;
+                        rb.insts[rpos] = .{ .op = .call_free, .args = freeargs, .arg_count = 1 };
+                        rb.inst_count += 1;
+                        changed = true;
+                    }
+                }
+                continue;
+            };
             const ins: usize = @intCast(last + 1);
             const b = &f.blocks[bi];
             if (ins >= b.inst_count) continue; // would land after the terminator
@@ -8124,10 +8666,42 @@ pub fn freeProvenLocalStructs(module: *IRModule) bool {
         }
         if (!changed) break;
     }
+    const dbg = std.process.hasEnvVarConstant("LIR_OPTDBG_STRUCTS");
     var any = false;
     var fj: u32 = 0;
     while (fj < module.fn_count) : (fj += 1) {
-        if (freeLocalStructsInFn(&module.fns[fj], &retains)) any = true;
+        const f = &module.fns[fj];
+        var n_allocs_before: u32 = 0;
+        var n_frees_before: u32 = 0;
+        if (dbg) {
+            var bi: u32 = 0;
+            while (bi < f.block_count) : (bi += 1) {
+                var i: usize = 0;
+                while (i < f.blocks[bi].inst_count) : (i += 1) {
+                    if (f.blocks[bi].insts[i].op == .call_malloc and f.blocks[bi].insts[i].struct_alloc) n_allocs_before += 1;
+                    if (f.blocks[bi].insts[i].op == .call_free) n_frees_before += 1;
+                }
+            }
+        }
+        const did = freeLocalStructsInFn(f, fj, &retains);
+        if (did) any = true;
+        if (dbg and n_allocs_before > 0) {
+            var n_frees_after: u32 = 0;
+            var bi2: u32 = 0;
+            while (bi2 < f.block_count) : (bi2 += 1) {
+                var ix2: usize = 0;
+                while (ix2 < f.blocks[bi2].inst_count) : (ix2 += 1) {
+                    if (f.blocks[bi2].insts[ix2].op == .call_free) n_frees_after += 1;
+                }
+            }
+            const reason = if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) "OVERSIZED" else if (retains[fj]) "RETAINS" else "ok";
+            var nm: []const u8 = "?";
+            if (f.source_id < module.source_count) {
+                const stext = module.sources[f.source_id];
+                if (f.name_start + f.name_len <= stext.len) nm = stext[f.name_start .. f.name_start + f.name_len];
+            }
+            std.debug.print("OPTDBG[{d}] {s} vregs={d} struct_allocs={d} inserted_frees={d} status={s}\n", .{ fj, nm, f.vreg_count, n_allocs_before, n_frees_after - n_frees_before, reason });
+        }
     }
     return any;
 }

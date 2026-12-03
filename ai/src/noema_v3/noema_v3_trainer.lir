@@ -474,6 +474,9 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
     var clipped: i64 = 0
     var nonfinite: i64 = 0
     var ran_ok: i64 = 1
+    var instr_t0 = @time_ns()
+    var instr_fwd: i64 = 0
+    var instr_app: i64 = 0
     var nats_total: f64 = 0.0
     var wsum_total: f64 = 0.0
     var bytes_total: i64 = 0
@@ -523,7 +526,9 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
         var zero_flag: i64 = 0
         if first == 1 { zero_flag = 1 }
         if step_per_chunk != 0 { zero_flag = 1 }
+        let tfb0 = @time_ns()
         let fb = nv3_ek_hnb_fwd_bwd_acc(m, batch, do_train, zero_flag)
+        instr_fwd = instr_fwd + ((@time_ns() - tfb0) as i64)
         if fb.ok == 1 {
             slices = slices + 1
             nats_total = nats_total + fb.loss_nats
@@ -539,7 +544,9 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
             bpb_last = fb.bpb
             if do_train != 0 {
                 if step_per_chunk != 0 {
+                    let tap0 = @time_ns()
                     let ap = nv3_trainer_apply_grads_tele(tr, lr, max_grad_norm, tele)
+                    instr_app = instr_app + ((@time_ns() - tap0) as i64)
                     if ap == 1 {
                         steps_applied = steps_applied + 1
                     } else {
@@ -564,6 +571,18 @@ fn nv3_trainer_run_soa_chunked(tr: Nv3EkHnbTrainer, shard_dir: string, do_train:
             ran_ok = 0
         }
         base = base + clen
+        if (slices % 2048) == 0 {
+            let now_ns = @time_ns()
+            print("SLICE_T slices=") printInt(slices)
+            print(" steps=") printInt(tr.step_box[0])
+            print(" ms_per_step=") printFloat(((now_ns - instr_t0) as f64) / 1000000.0 / 2048.0)
+            print(" fwd_ms=") printFloat((instr_fwd as f64) / 1000000.0 / 2048.0)
+            print(" app_ms=") printFloat((instr_app as f64) / 1000000.0 / 2048.0)
+            println("")
+            instr_t0 = now_ns
+            instr_fwd = 0
+            instr_app = 0
+        }
     }
 
     if do_train != 0 {

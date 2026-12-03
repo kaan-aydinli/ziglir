@@ -550,6 +550,10 @@ pub const IRGen = struct {
         self.pushScope();
         var p = fn_node.child0;
         var pi: u32 = 0;
+        // Scalar-typed parameters (i64/f64/bool/enum) never seed the
+        // retention analysis; pointer-like or unknown types do. Without sema
+        // info every parameter is conservatively pointer-like.
+        var ptr_mask: u8 = 0;
         while (p != 0) : (p = self.ast.nodes[p].child1) {
             if (pi >= 8) {
                 const pn = self.ast.nodes[p];
@@ -558,9 +562,18 @@ pub const IRGen = struct {
             }
             const slot = self.defineLocal(self.nodeText(p));
             self.curFn().param_slots[pi] = slot;
+            var is_ptr = true;
+            if (self.sema_info) |si| {
+                is_ptr = switch (si.node_types[p]) {
+                    .int, .float, .bool, .enum_t, .void, .never => false,
+                    else => true,
+                };
+            }
+            if (is_ptr) ptr_mask |= @as(u8, 1) << @intCast(pi);
             pi += 1;
         }
         self.curFn().param_count = pi;
+        self.curFn().param_ptr_mask = if (self.sema_info != null) ptr_mask else 0xFF;
 
         self.cur_block_idx = self.newBlock();
         if (self.ast.findContract(ast_idx)) |contract| {
