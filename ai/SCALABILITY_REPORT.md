@@ -1889,3 +1889,110 @@ PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
 # corpus:    python3 ai/noema_v3/build_pretrain_corpus_at_scale.py --pool-file \
 #              ai/noema_v3/pretrain_pool_snapshot.txt --out <yol> --target-bytes 8000000|96000000
 ```
+
+## Bölüm 16 — Returns-fresh sınıflandırması: çağıran tarafında döndürülen struct'ların serbest bırakılması (2026-12-03)
+
+### 16.1 Sorun (§15.4'ün bıraktığı follow-up)
+
+§15, fonksiyon-içi struct-literal sızıntısını retention kanıtı + free
+yerleşimiyle giderdi (mb inserted frees 22→83, M3 RSS eğimi −%76). Kalan
+sızıntı sınıfı (0,0785 MB/s) **sahipliğin çağrı sınırını geçtiği** durumdu:
+bir callee YENİ bir struct allocate edip DÖNDÜRÜYOR (`let fb =
+nv3_ek_hnb_fwd_bwd_acc(...)` → `Nv3FoldStats`), çağıran tarafında bu
+call-dest hiç serbest bırakılmıyordu. Mevcut kanıt yalnız `.call_malloc`
+(struct-literal) dest'lerini aday görüyor, `.call` dest'lerini atlıyordu.
+
+### 16.2 Kök neden — iki eksik kanıt
+
+1. **Aday kümesi çok dardı.** `freeLocalStructsInFn` yalnız literal
+   `@malloc`/struct-alloc dest'lerini (`is_local_lit`) tarıyordu. Bir
+   `.call`'ın dest'i, callee taze (fresh) bir struct döndürse bile aday
+   değildi.
+2. **Free yerleşimi aynı-blokla sınırlıydı.** `scanLocalStructUses` def ile
+   son kullanım farklı bloklardaysa (`CROSS_BLOCK`) adayı eliyordu — döngü
+   gövdesinin bitişik bloklara bölündüğü yaygın şekli reddediyordu.
+
+### 16.3 Düzeltme (derleyici; ir_opt.zig)
+
+- **`fnReturnsFreshOnly(module, fi, retains)`** — bir callee'yi "yalnız taze
+  struct döndürür" olarak sınıflar: (a) `retains[fi]==false` (hiçbir
+  argümanını/param-türevini tutmuyor), (b) ≥1 `call_malloc`(struct_alloc,
+  arg_count==1) literal'i var, (c) **tüm** `ret`'leri bir literal'i döndürüyor
+  (skaler/karışık ret → false), (d) `fnFreshLiteralsEscape==false`.
+- **`fnFreshLiteralsEscape`** — literal-kümesi tohumlu bir alias fixpoint'i:
+  taze literal, literal-OLMAYAN bir memory'ye `store_mem`/`field_store`/
+  `deref_store` ile yazarsa, retaining/çözümlenemeyen bir call'a geçerse,
+  parking builtin'ine girerse veya adresi alınmış (`addr_taken`) tainted bir
+  slot'a akarsa **escape=true** (serbest bırakmak use-after-free olurdu).
+  `ret` ile çıkış serbest (sahiplik çağırana geçer — zaten istediğimiz bu).
+- **`freeProvenLocalStructs`** — her fonksiyon için bir `fresh_ret[]` dizisi
+  hesaplayıp `freeLocalStructsInFn`'e geçirir. Aday kümesi genişler:
+  `is_local_lit` **VEYA** `is_fresh_call` (`.call`, dest≠0, callee
+  `fresh_ret`). Tarama/exit-free yollarında defining `.call` da `.call_malloc`
+  gibi "kullanım değil" sayılır. Çağıran tarafında bu callee'nin döndürdüğü
+  struct, çağıranın kendi lokal literal'i gibi serbest bırakılır.
+- **`buildDefChain` (same-block kısıtının kaldırılması)** — def bloğundan
+  **tek-öncüllü (single-predecessor)** kenarlarla erişilen bloklar bir
+  "zincir" oluşturur; zincir içine yerleştirilen free, def'in frekansıyla
+  birebir aynı sıklıkta koşar. Zincir bloğuna geri-kenar (backedge) girmesi
+  ona ikinci bir öncül verir ve zinciri orada bitirir — bu hem
+  yeniden-tanımsız çalışmayı (double free) hem iç-içe döngü frekans
+  uyumsuzluğunu eler. `scanLocalStructUses` artık kullanımları zincir içinde
+  takip eder, en derin zincir bloğunun son kullanımından sonrasına yerleştirir.
+  Tüm mevcut soundness filtreleri (son-kullanım, benign-use taraması,
+  dominatörlü exit-free, NonDominatingDef dominasyon şartı) aynen korunur.
+
+Kod üretimi değişmez; yalnız free yerleşimi genişler. §16.5'teki teşhis
+kapıları env-gated, varsayılan kapalı, sıfır maliyet.
+
+### 16.4 Ölçümler (solo, 2-core Xeon 2.60GHz, 3939MB RAM swap 0, Zig 0.13, ReleaseFast)
+
+| gösterge | v12 (§15) | n17 (returns-fresh + zincir) | Δ |
+| --- | --- | --- | --- |
+| inserted frees (mb, toplam) | 83 | **107** | **+24** |
+| — çağıran-tarafı kazanımlar | run_soa 2 · run_soa_chunked 0 · eval_soa_ece 2 · main 22 · load_npg 1 · gen_utf8 3 · gen_utf8_khg 3 | run_soa **8** · run_soa_chunked **4** · eval_soa_ece **7** · main **27** · load_npg **3** · gen_utf8 **4** · gen_utf8_khg **4** | +6 ·+4 ·+5 ·+5 ·+2 ·+1 ·+1 |
+| budget-200k (8 MB corpus) | 75,1 s / 52,9 MB | 76,1 s / 52,9 MB | nötr (gürültü); CKPT `cf62f4d542ba0f17` **bit-bit aynı** |
+| 96 MB bounded (production) | 396,0 s / 625,9 MB | **383,5 s** (386,9 + 380,2 ort) / 625,9 MB | **−%3,2** (eski 405,5'e göre −%5,4); CKPT `1f53dba8c03fb10c` **bit-bit aynı** |
+| 8 MB full-mod (production) | 5113,5 s (orijinal eski ref) | **3384,8 s** · RSS ~211 MB'de plato · EXIT 0 | **−%33,8** (kümülatif: v12 + returns-fresh); CKPT `d139119083852e2e` **bit-bit aynı** |
+| suite | 231/0 | **231/0** | native+vm+c, LIR_TEST_JOBS=1, solo (259 s) |
+
+Not: `nv3_ek_hnb_fwd_bwd_acc` kendi 8 literal'inden 5'ini serbest bırakır
+(kalan 3'ü döngü-taşınır liveness — `hier_bwd`'a `ctx` olarak akar, doğru
+şekilde dokunulmadı); ama onun **taze döndürdüğü** `Nv3FoldStats` artık
+çağıranlarında (`run_soa_chunked` 0→4, `run_soa` 2→8) serbest bırakılıyor —
++24'ün kaynağı tam olarak §15.4'ün işaret ettiği sahiplik-aktarımı sınıfı.
+Zincir genelleştirmesi mb üzerinde ek free getirmedi (returns-fresh tek
+başına zaten 107); same-block kısıtını kaldıran, ses, diğer IR şekillerine
+yönelik bir genişletme olarak eklendi ve tüm gate'lerden geçti.
+
+**Full-mod izolasyon uyarısı (dürüstlük):** 3384,8 s sayısı **kümülatiftir**
+(v12 §15 + bu bölümün returns-fresh katkısı birlikte). Temiz, izole bir
+v12-only full-mod baseline'ı hiç tamamlanmadı: a675d1e üzerindeki ilk doğrulama
+koşusu, ben aynı 2-core host'ta eşzamanlı derleme/ölçüm yaparken kirlendi
+(adım hızı ~31 adım/s'e boğuldu, solo n17 ~83 adım/s) ve geçersiz sayılıp
+öldürüldü. Bu yüzden full-mod'daki kazanımın ne kadarının yalnız returns-fresh'e
+ait olduğunu **ayırt edemiyoruz**; ayırt etmek ~3400 s'lik ikinci bir solo v12
+koşusu gerektirir. Kesin izole edilen production kazanımı **bounded 96 MB**'dır:
+v12 396,0 s → n17 383,5 s (iki solo koşu: 386,9 + 380,2), her ikisi de bit-exact
+`1f53dba8c03fb10c`. Full-mod için doğrulanan: tamamlanır (EXIT 0), golden
+`d139119083852e2e` ile bit-bit aynı, RSS sınırlı (~211 MB plato, sızıntı yok),
+duvar eski orijinal referansın (5113,5 s) altında.
+
+### 16.5 Teşhis kapıları (env-gated, sıfır maliyet)
+
+§15.5'tekilere ek olarak:
+- `LIR_OPTDBG_HOIST=1`: `HOISTDBG loops_considered/loops_hoisted/accesses_rewritten` (bounds-hoist özeti).
+- `LIR_OPTDBG_CHECKS=1`: fonksiyon başına `CHKDBG[fi] isim checked=N unchecked=M` (deref_load/deref_store/load_mem/store_mem/field_access/field_store sayımı).
+
+### 16.6 Tekrar üretim
+
+```
+PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
+./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -O2 --backend=native -o /tmp/ut_n17
+./zig-out/bin/lir build ai/noema_v3/perf/mem_bisect.lir   -O2 --backend=native -o /tmp/mb_n17
+# free dökümü: LIR_OPTDBG_STRUCTS=1 ./zig-out/bin/lir build <lir> -O2 --backend=native -o /tmp/x 2>/tmp/why.txt
+# suite:       LIR_TEST_JOBS=1 python3 ai/run_tests.py        (231/0)
+# budget-200k: python3 /tmp/run_ab.py /tmp/ut_n17 /tmp/e1 /tmp/p8full/corpus8.tr.txt 200000
+# 96 MB:       python3 ai/noema_v3/perf/run96.py /tmp/ut_n17 /tmp/e96n17
+# full-mod:    python3 /tmp/run_full_mon.py /tmp/ut_n17 /tmp/fulln17 /tmp/p8full/corpus8.tr.txt
+```

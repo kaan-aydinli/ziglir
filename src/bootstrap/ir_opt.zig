@@ -50,7 +50,13 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // bound by one [start, start+len) range that a runtime chunk guard
     // verifies on the loop's entry edge; everything it cannot prove keeps its
     // per-access check. See the BOUNDS-HOIST section below.
-    if (level == .O2) _ = hoistBoundsChecks(module, null);
+    if (level == .O2) {
+        if (std.process.hasEnvVarConstant("LIR_OPTDBG_HOIST")) {
+            var hs = BoundsHoistStats{};
+            _ = hoistBoundsChecks(module, &hs);
+            std.debug.print("HOISTDBG loops_considered={d} loops_hoisted={d} accesses_rewritten={d}\n", .{ hs.loops_considered, hs.loops_hoisted, hs.accesses_rewritten });
+        } else _ = hoistBoundsChecks(module, null);
+    }
 
     // One check per address, not one per access. Runs after span hoisting so it
     // only ever looks at accesses that kept their per-access check: an access
@@ -63,6 +69,37 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // final CFG, and only where the block provably cannot be reachable after
     // its last use. See PROVABLY-LOCAL STRUCT BLOCKS below.
     if (level != .O0) _ = freeProvenLocalStructs(module);
+
+    // Per-function census of the access checks that SURVIVED hoist+dedup:
+    // bulk accesses still carrying a per-access probe vs unchecked_access.
+    if (std.process.hasEnvVarConstant("LIR_OPTDBG_CHECKS")) {
+        var cf: u32 = 0;
+        while (cf < module.fn_count) : (cf += 1) {
+            const fn_c = &module.fns[cf];
+            var n_checked: u32 = 0;
+            var n_unchecked: u32 = 0;
+            var cb: u32 = 0;
+            while (cb < fn_c.block_count) : (cb += 1) {
+                var ci: usize = 0;
+                while (ci < fn_c.blocks[cb].inst_count) : (ci += 1) {
+                    const in_c = &fn_c.blocks[cb].insts[ci];
+                    const is_acc = switch (in_c.op) {
+                        .deref_load, .deref_store, .load_mem, .store_mem, .field_access, .field_store => true,
+                        else => false,
+                    };
+                    if (!is_acc) continue;
+                    if (in_c.unchecked_access) n_unchecked += 1 else n_checked += 1;
+                }
+            }
+            if (n_checked + n_unchecked == 0) continue;
+            var nm: []const u8 = "?";
+            if (fn_c.source_id < module.source_count) {
+                const stext = module.sources[fn_c.source_id];
+                if (fn_c.name_start + fn_c.name_len <= stext.len) nm = stext[fn_c.name_start .. fn_c.name_start + fn_c.name_len];
+            }
+            std.debug.print("CHKDBG[{d}] {s} checked={d} unchecked={d}\n", .{ cf, nm, n_checked, n_unchecked });
+        }
+    }
 }
 
 fn optimizeFn(module: *IRModule, fi: u32, level: OptLevel) void {
@@ -8340,6 +8377,45 @@ fn scanWhy(fi: u32, def_v: u16, reason: []const u8, bi: u32, i: usize, inst: *co
     if (whyRetainsEnabled()) std.debug.print("SCANWHY[{d}] v={d} {s} op={s} b={d} i={d} src1={d} src2={d} callee={d}\n", .{ fi, def_v, reason, @tagName(inst.op), bi, i, inst.src1, inst.src2, inst.callee_fn_idx });
 }
 
+/// Blocks reachable from `def_block` through single-predecessor edges: each
+/// executes exactly once per execution of its predecessor, so an insertion
+/// point inside the chain runs at exactly the definition's frequency - the
+/// per-iteration case the old same-block-only rule rejected (def and uses in
+/// adjacent loop-body blocks). A backedge INTO a chain block gives it a
+/// second predecessor and ends the chain there, which rules out both
+/// re-execution without redefinition (double free) and nested-loop frequency
+/// mismatch.
+fn buildDefChain(f: *const IRFn, def_block: u32, chain: *[ir.MAX_BLOCKS_PER_FN]bool, pred_cnt: *const [ir.MAX_BLOCKS_PER_FN]u8, preds: *const [ir.MAX_BLOCKS_PER_FN][8]u32) void {
+    @memset(chain[0..f.block_count], false);
+    chain[def_block] = true;
+    var cur: u32 = def_block;
+    while (true) {
+        // find the unique successor of cur
+        const b = &f.blocks[cur];
+        if (b.inst_count == 0) break;
+        const term = &b.insts[b.inst_count - 1];
+        var succ: u32 = std.math.maxInt(u32);
+        var n_succ: u8 = 0;
+        if (term.op == .jump and term.target_block < f.block_count) {
+            succ = term.target_block;
+            n_succ = 1;
+        } else if (term.op == .cond_jump) {
+            n_succ = 2; // two distinct targets: no unique successor
+            if (term.target_block == term.alt_block and term.target_block < f.block_count) {
+                succ = term.target_block;
+                n_succ = 1;
+            }
+        } else break; // ret/trap: chain ends
+        if (n_succ != 1 or succ >= f.block_count) break;
+        if (chain[succ]) break; // cycle back into the chain: stop
+        if (pred_cnt[succ] != 1 or preds[succ][0] != cur) break;
+        chain[succ] = true;
+        cur = succ;
+    }
+}
+
+const ScanHit = struct { blk: u32, pos: usize };
+
 fn scanLocalStructUses(
     f: *const IRFn,
     fi: u32,
@@ -8349,8 +8425,14 @@ fn scanLocalStructUses(
     a: *const AliasBits,
     retains: *const [ir.MAX_FNS]bool,
     addr_taken: *const SlotTaintBits,
-) ?i32 {
-    var last: i32 = @intCast(def_pos);
+    chain: *const [ir.MAX_BLOCKS_PER_FN]bool,
+) ?ScanHit {
+    // Last use, tracked per chain block; the insertion goes into the deepest
+    // chain block that holds a use, right after its last use there.
+    var last_pos: [ir.MAX_BLOCKS_PER_FN]i32 = undefined;
+    for (0..f.block_count) |k| last_pos[k] = -1;
+    last_pos[def_block] = @intCast(def_pos);
+    var deepest_use: u32 = def_block;
     var bi: u32 = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -8358,11 +8440,12 @@ fn scanLocalStructUses(
         while (i < b.inst_count) : (i += 1) {
             const inst = &b.insts[i];
             if (!instTouchesAlias(inst, a)) continue;
-            // The allocation defines the value; it is not a use of it.
-            if (inst.op == .call_malloc and inst.dest == def_v) continue;
-            // A use in any other block makes the value live-out, and then there
-            // is no single point that runs exactly once after the last use.
-            if (bi != def_block) {
+            // The allocation (or the fresh-returning call) defines the value;
+            // it is not a use of it.
+            if ((inst.op == .call_malloc or inst.op == .call) and inst.dest == def_v) continue;
+            // Uses outside the definition's single-predecessor chain make the
+            // value live-out with no insertion point at matching frequency.
+            if (!chain[bi]) {
                 scanWhy(fi, def_v, "CROSS_BLOCK", bi, i, inst);
                 return null;
             }
@@ -8419,10 +8502,27 @@ fn scanLocalStructUses(
                 },
             }
             const idx: i32 = @intCast(i);
-            if (idx > last) last = idx;
+            if (idx > last_pos[bi]) last_pos[bi] = idx;
         }
     }
-    return last;
+    // Deepest chain block holding a use: walk the chain order. Chain blocks
+    // are contiguous in the walk because each has exactly one predecessor,
+    // but block INDICES need not follow flow - recompute the chain order.
+    {
+        var cur: u32 = def_block;
+        var seen: u32 = 0;
+        while (seen < f.block_count) : (seen += 1) {
+            if (last_pos[cur] >= 0) deepest_use = cur;
+            const b = &f.blocks[cur];
+            if (b.inst_count == 0) break;
+            const term = &b.insts[b.inst_count - 1];
+            var succ: u32 = std.math.maxInt(u32);
+            if (term.op == .jump and term.target_block < f.block_count) succ = term.target_block;
+            if (succ >= f.block_count or !chain[succ]) break;
+            cur = succ;
+        }
+    }
+    return ScanHit{ .blk = deepest_use, .pos = @intCast(last_pos[deepest_use]) };
 }
 
 /// Fallback scan for literals whose uses span several blocks (built in a loop
@@ -8449,7 +8549,7 @@ fn scanForExitFree(
         while (i < b.inst_count) : (i += 1) {
             const inst = &b.insts[i];
             if (!instTouchesAlias(inst, a)) continue;
-            if (inst.op == .call_malloc and inst.dest == def_v) continue;
+            if ((inst.op == .call_malloc or inst.op == .call) and inst.dest == def_v) continue;
             const ok = switch (inst.op) {
                 .copy, .phi, .call_ptr_add, .load_local => true,
                 .field_access, .load_mem, .deref_load => aliasHas(a, inst.src1),
@@ -8488,15 +8588,8 @@ fn domPut(d: *DomBits, b: u32) void {
 /// Unreachable blocks end up with dom = {self}, so they never qualify as
 /// dominated by a definition block - the conservative side for free
 /// insertion (a skipped free leaks, which is safe).
-fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
-    var preds: [ir.MAX_BLOCKS_PER_FN][8]u32 = undefined;
-    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u8 = undefined;
-    var reachable: [ir.MAX_BLOCKS_PER_FN]bool = undefined;
-    for (0..ir.MAX_BLOCKS_PER_FN) |b| {
-        pred_cnt[b] = 0;
-        reachable[b] = false;
-        dom[b] = [_]u64{0} ** DomWords;
-    }
+fn collectPreds(f: *const IRFn, preds: *[ir.MAX_BLOCKS_PER_FN][8]u32, pred_cnt: *[ir.MAX_BLOCKS_PER_FN]u8) void {
+    for (0..ir.MAX_BLOCKS_PER_FN) |b| pred_cnt[b] = 0;
     var bi: u32 = 0;
     while (bi < f.block_count) : (bi += 1) {
         const b = &f.blocks[bi];
@@ -8513,6 +8606,17 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
             }
         }
     }
+}
+
+fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
+    var preds: [ir.MAX_BLOCKS_PER_FN][8]u32 = undefined;
+    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u8 = undefined;
+    var reachable: [ir.MAX_BLOCKS_PER_FN]bool = undefined;
+    for (0..ir.MAX_BLOCKS_PER_FN) |b| {
+        reachable[b] = false;
+        dom[b] = [_]u64{0} ** DomWords;
+    }
+    collectPreds(f, &preds, &pred_cnt);
     // Reachability from the entry block.
     {
         var stack: [ir.MAX_BLOCKS_PER_FN]u32 = undefined;
@@ -8573,13 +8677,17 @@ fn computeBlockDom(f: *const IRFn, dom: *[ir.MAX_BLOCKS_PER_FN]DomBits) void {
     }
 }
 
-fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) bool {
+fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool, fresh_ret: *const [ir.MAX_FNS]bool) bool {
     if (f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
     var changed = false;
     var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
     var have_addr_taken = false;
     var dom: [ir.MAX_BLOCKS_PER_FN]DomBits = undefined;
     var have_dom = false;
+    var preds: [ir.MAX_BLOCKS_PER_FN][8]u32 = undefined;
+    var pred_cnt: [ir.MAX_BLOCKS_PER_FN]u8 = undefined;
+    var have_preds = false;
+    var chain: [ir.MAX_BLOCKS_PER_FN]bool = undefined;
     // Blocks and candidates are walked backwards: an insertion shifts only the
     // instructions after it, which have already been examined.
     var bi_i: i32 = @intCast(f.block_count);
@@ -8591,8 +8699,12 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) boo
             ii -= 1;
             const pos: usize = @intCast(ii);
             const inst = f.blocks[bi].insts[pos];
-            if (inst.op != .call_malloc or !inst.struct_alloc) continue;
-            if (inst.dest == 0 or inst.arg_count != 1) continue; // not IRGen's shape
+            const is_local_lit = inst.op == .call_malloc and inst.struct_alloc and inst.arg_count == 1; // IRGen's shape
+            const is_fresh_call = inst.op == .call and inst.dest != 0 and
+                inst.callee_fn_idx >= 0 and inst.callee_fn_idx < ir.MAX_FNS and
+                fresh_ret[@intCast(inst.callee_fn_idx)];
+            if (!is_local_lit and !is_fresh_call) continue;
+            if (inst.dest == 0) continue;
             var a: AliasBits = [_]u64{0} ** AliasWords;
             aliasPut(&a, inst.dest);
             growAliases(f, &a);
@@ -8600,7 +8712,12 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) boo
                 collectAddrTakenSlots(f, &addr_taken);
                 have_addr_taken = true;
             }
-            const last = scanLocalStructUses(f, fi, bi, pos, inst.dest, &a, retains, &addr_taken) orelse {
+            if (!have_preds) {
+                collectPreds(f, &preds, &pred_cnt);
+                have_preds = true;
+            }
+            buildDefChain(f, bi, &chain, &pred_cnt, &preds);
+            const last = scanLocalStructUses(f, fi, bi, pos, inst.dest, &a, retains, &addr_taken, &chain) orelse {
                 // Cross-block or otherwise unplaceable literal: try the
                 // free-at-exit fallback (never for literals that escape).
                 if (!scanForExitFree(f, fi, inst.dest, &a, retains, &addr_taken)) continue;
@@ -8635,8 +8752,8 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) boo
                 }
                 continue;
             };
-            const ins: usize = @intCast(last + 1);
-            const b = &f.blocks[bi];
+            const ins: usize = last.pos + 1;
+            const b = &f.blocks[last.blk];
             if (ins >= b.inst_count) continue; // would land after the terminator
             if (@as(u32, b.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
             var k: u16 = b.inst_count;
@@ -8649,6 +8766,156 @@ fn freeLocalStructsInFn(f: *IRFn, fi: u32, retains: *const [ir.MAX_FNS]bool) boo
         }
     }
     return changed;
+}
+
+/// True when a struct literal minted inside `f` can still be referenced
+/// somewhere after `f` returns, OTHER than through the return value itself:
+/// stored as a value into memory that is not one of `f`'s own literals
+/// (`p.cached = s` into a caller-owned aggregate), handed to a retaining or
+/// unresolved callee or a parking/destroying builtin, or published through
+/// the address of a slot it was parked in. The scan mirrors fnRetainsArgs
+/// with the literal set as the seed and `ret` allowed (returning the literal
+/// is the ownership transfer this classification is about, not an escape).
+fn fnFreshLiteralsEscape(f: *const IRFn, retains: *const [ir.MAX_FNS]bool) bool {
+    var a: AliasBits = [_]u64{0} ** AliasWords;
+    var locals: AliasBits = [_]u64{0} ** AliasWords;
+    var addr_taken: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var taint: SlotTaintBits = [_]u64{0} ** SlotTaintWords;
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const inst = &b.insts[i];
+            if (inst.op == .call_malloc and inst.struct_alloc and inst.dest != 0) {
+                aliasPut(&a, inst.dest);
+                aliasPut(&locals, inst.dest);
+            }
+            if (inst.op == .addr_of or inst.op == .alloca) slotTaint(&addr_taken, inst.slot);
+        }
+    }
+    if (aliasEmpty(&a)) return false;
+    // Slot-flow fixpoint (parking a literal in a slot, reloading it).
+    var iter: u32 = 0;
+    while (iter < 32) : (iter += 1) {
+        var changed = false;
+        bi = 0;
+        while (bi < f.block_count) : (bi += 1) {
+            const b = &f.blocks[bi];
+            var i: usize = 0;
+            while (i < b.inst_count) : (i += 1) {
+                const inst = &b.insts[i];
+                var from: u16 = 0;
+                switch (inst.op) {
+                    .copy => {
+                        if (aliasHas(&a, inst.src1)) from = inst.dest;
+                    },
+                    .call_ptr_add => {
+                        if (inst.arg_count >= 1 and aliasHas(&a, inst.args[0])) from = inst.dest;
+                    },
+                    .phi => {
+                        var k: u8 = 0;
+                        while (k < inst.arg_count) : (k += 1) {
+                            if (aliasHas(&a, inst.args[k])) {
+                                from = inst.dest;
+                                break;
+                            }
+                        }
+                    },
+                    .store_local => if (aliasHas(&a, inst.src1)) {
+                        if (inst.slot == 0) return true; // environment slot publication
+                        if (!slotTainted(&taint, inst.slot)) {
+                            slotTaint(&taint, inst.slot);
+                            changed = true;
+                        }
+                    },
+                    .load_local => {
+                        if (inst.slot != 0 and slotTainted(&taint, inst.slot)) from = inst.dest;
+                    },
+                    else => {},
+                }
+                if (from != 0 and !aliasHas(&a, from)) {
+                    aliasPut(&a, from);
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    var w: usize = 0;
+    while (w < SlotTaintWords) : (w += 1) {
+        if ((addr_taken[w] & taint[w]) != 0) return true;
+    }
+    bi = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            const inst = &b.insts[i];
+            switch (inst.op) {
+                .store_mem, .field_store, .deref_store => {
+                    // Stored as a value into memory that is not one of f's
+                    // own literals: the reference outlives the call.
+                    if (aliasHas(&a, inst.src2) and !aliasHas(&locals, inst.src1)) return true;
+                },
+                .call => {
+                    if (anyArgAlias(inst, &a)) {
+                        const c = inst.callee_fn_idx;
+                        if (c < 0 or c >= ir.MAX_FNS) return true;
+                        if (retains[@intCast(c)]) return true;
+                    }
+                },
+                .ret, .store_local, .addr_of, .alloca, .load_local => {},
+                else => {
+                    if (isParkingBuiltin(inst.op) and (instTouchesAlias(inst, &a) or
+                        aliasHas(&a, inst.src1) or aliasHas(&a, inst.src2))) return true;
+                },
+            }
+        }
+    }
+    return false;
+}
+
+/// True when EVERY `ret` of `f` returns a struct literal allocated inside `f`
+/// (a `call_malloc(struct_alloc)` dest), at least one ret does, and no
+/// literal escapes except through the return value. The caller then owns the
+/// returned block outright. Callees that mix literal and scalar returns are
+/// rejected: the IR is untyped, so the caller could not tell the cases apart.
+/// A literal that absorbed a parameter alias (merge rule) would make `f`
+/// retaining through the ret check in fnRetainsArgs, which is excluded here
+/// as well, so the returned block never carries caller-owned references
+/// whose lifetime the caller could not track itself.
+fn fnReturnsFreshOnly(module: *const IRModule, fi: u32, retains: *const [ir.MAX_FNS]bool) bool {
+    if (retains[fi]) return false; // conservative: callers already treat it as unsafe
+    const f = &module.fns[fi];
+    if (f.block_count == 0 or f.vreg_count >= STRUCT_ALIAS_MAX_VREGS) return false;
+    var lits: AliasBits = [_]u64{0} ** AliasWords;
+    var n_lits: u32 = 0;
+    var bi: u32 = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            if (b.insts[i].op == .call_malloc and b.insts[i].struct_alloc and b.insts[i].dest != 0) {
+                aliasPut(&lits, b.insts[i].dest);
+                n_lits += 1;
+            }
+        }
+    }
+    if (n_lits == 0) return false;
+    var saw_fresh_ret = false;
+    bi = 0;
+    while (bi < f.block_count) : (bi += 1) {
+        const b = &f.blocks[bi];
+        var i: usize = 0;
+        while (i < b.inst_count) : (i += 1) {
+            if (b.insts[i].op != .ret) continue;
+            if (!aliasHas(&lits, b.insts[i].src1)) return false; // scalar or aliased return
+            saw_fresh_ret = true;
+        }
+    }
+    if (!saw_fresh_ret) return false;
+    return !fnFreshLiteralsEscape(f, retains);
 }
 
 pub fn freeProvenLocalStructs(module: *IRModule) bool {
@@ -8665,6 +8932,15 @@ pub fn freeProvenLocalStructs(module: *IRModule) bool {
             }
         }
         if (!changed) break;
+    }
+    // Second ownership class: blocks a callee minted and RETURNED. The
+    // caller owns them from the call's return value onwards; without this
+    // pass nothing in the language ever frees them (measured: the dominant
+    // remaining leak on the training hot path, one result struct per slice).
+    var fresh_ret = [_]bool{false} ** ir.MAX_FNS;
+    {
+        var fk: u32 = 0;
+        while (fk < module.fn_count) : (fk += 1) fresh_ret[fk] = fnReturnsFreshOnly(module, fk, &retains);
     }
     const dbg = std.process.hasEnvVarConstant("LIR_OPTDBG_STRUCTS");
     var any = false;
@@ -8683,7 +8959,7 @@ pub fn freeProvenLocalStructs(module: *IRModule) bool {
                 }
             }
         }
-        const did = freeLocalStructsInFn(f, fj, &retains);
+        const did = freeLocalStructsInFn(f, fj, &retains, &fresh_ret);
         if (did) any = true;
         if (dbg and n_allocs_before > 0) {
             var n_frees_after: u32 = 0;
