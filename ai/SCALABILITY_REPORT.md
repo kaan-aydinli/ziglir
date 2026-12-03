@@ -1432,3 +1432,165 @@ metrikler** verdi. İki ek dürüst gözlem: (1) attractör kanıtı — `Su hay
 bağımsız kendi yüksek-olasılık fragmanına yakınsıyor; §12.11'in somut doğrulaması);
 (2) 192-bayt uzun üretimde ilk cümle-sonu noktası göründü (noktalama da öğrenilmiş),
 nll 1.228'e yükseldi (uzayan kuyrukta kendi seçtiği baytlar dışında daha "şaşırtıcı" bölge).
+
+---
+
+## Bölüm 13 — Full-corpus modu: bütçe üst sınırı yok, veriseti eksiksiz
+
+### 13.1 İstek ve tasarım kararı
+
+İstek: "eğitim bütçesi üst sınırı olmasın; gerçek veriseti eksiksiz, yüksek kalitede
+işlensin." Mevcut durum: production deep pass corpus'un yalnız %0.83'ünü eğitiyordu
+(786.432 / 94.039.031 satır, `deep_rows_untrained=93.252.615`) çünkü 600 s server
+kontratı (`TRAIN_TIMEOUT_MS`, apps/noema-chat/server.mjs) bütçeyi 768 KiB + 465 s
+guard ile sınırlıyordu.
+
+Tasarım: **stdin satır 7 = `-1` (veya `full`) → FULL-CORPUS modu.** Üst sınır bu modda
+yok: `deep_budget = main_len` (corpus bayt sayısı, paketlenmiş satır toplamının üst
+sınırı), wall-clock guard devre dışı, **her satır eğitilir → `deep_rows_untrained=0`**.
+DEFAULT yol değişmedi (bounded 768 KiB / 465 s): 600 s kontratlı senkron production
+akışı bozulmaz; eksiksiz eğitim explicit uzun-iş talebidir. Eğitim semantiği iki modda
+aynı: per-shard warmup+cosine schedule (peak 0.020 → min 0.010), max_grad_norm=256,
+fail-closed guard'lar; chunk 32 satır (adım sayısı kaliteyi belirler, §7).
+
+### 13.2 İki düzeltme
+
+**(a) En az bir warmup shard'ı.** `warmup_shards = shard_count / 10`, 10'dan az
+shard'da 0 veriyordu → schedule peak lr'den warmup'sız başlıyordu. `if < 1 { = 1 }`:
+96 MB production şekli (92 shard → 9 warmup) bit-exact değişmedi.
+
+**(b) Bütçe bolluğunda spread atlanır — R1'in yakaladığı gerçek bug.** Deep bütçe
+shard'lara `per_shard = budget / shard_count` olarak yayılır (bounded modda doğru:
+tüm shard'lardan örnekler + deadline guard'ı etkili kılar). Ama bütçe TÜM satırları
+kapladığında bu ortalama, eşit-olmayan shard'larda (kuyruk shard'ı küçük) büyük
+shard'ları kesiyor: **R1 (8 MB full, ilk koşu) `deep_bytes=7.647.818` eğitti ama
+`deep_rows_untrained=190.021` (%2.4) raporladı** — per_shard = 8.000.495/8 = 1.000.061,
+shards 0..6'nın ~1.027k satırını kesti; shard_7'nin (647.391) artığı aktarılmadı.
+Düzeltme: spread artık MODA değil **KITLIĞA** bağlı — yalnız `deep_budget <
+soa_total_rows` iken uygulanır; bütçe her satırı kaplıyorsa (full mod veya yeterince
+büyük explicit satır-7 bütçesi) `per_shard = deep_budget` ve her shard tam satır
+sayısını eğitir. **A/B kanıtı (1,2 MB gerçek corpus, 2 shard, chunk 2048, aynı
+binary'ler):**
+
+| binary | deep_total_rows | deep_bytes | deep_rows_untrained | bpb_merged |
+| --- | --- | --- | --- | --- |
+| eski (spread her zaman) | 1.176.027 | 749.401 | **426.626 (%36.3)** | 3.265003 |
+| yeni (kıtlık-anahtarlı) | 1.176.027 | **1.176.027** | **0** | **3.150492** |
+
+Bounded default (786.432 ≪ 94M satır) spread'i korur — davranış bit-bit öncekiyle
+aynı (§12.12 reproduksiyonu geçerliliğini korur).
+
+### 13.3 Smoke'lar (64 KB, tek shard, satır 7 = `-1`)
+
+Düzeltme öncesi ve sonrası birebir: `deep_full_mode=1`, `deep_budget=64226`
+(= main_len), `deep_rows_untrained=0`, 1966 adım, bpb 5.96118 → 3.54948 (merged
+3.784031), `deadline_stop=0`, ok=1. Tek-shard yolu değişmedi.
+
+### 13.4 R1 — 8 MB gerçek-veriseti tam koşusu (spread bug'ıyla, tamamladı)
+
+Corpus: `build_pretrain_corpus_at_scale.py --target-bytes 8000000` (deterministik,
+doc=13.555, byte=8.000.495, sha256=`5ca4d944af8df2b7`) — 96 MB production corpus'unun
+aynı havuzundan. Eski binary (`ut_full`), satır 7 = `-1`, chunk 32. SONUÇ
+(`/tmp/p8full/out/VERIFY.txt`, exit 0):
+
+```
+WALL_S=27687.9  PEAK_RSS_MB=749.6  CKPT_SHA256_16=9ac4067fe908b1d2
+ok=1 warm_start_ok=1 soa_shard_count=8 deep_shards=8 deep_bad_shards=0
+deep_total_rows=7837839 deep_bytes=7647818 deep_budget=8000495
+deep_optimizer_steps=238995 deep_slices=238995 deep_rows_untrained=190021
+deep_bpb_first=5.96118 deep_bpb_last=2.452876 deep_bpb_merged=3.162279
+deep_gnorm_max=10067.21835 deep_clipped_steps=195119 deep_skipped_nonfinite_steps=0
+deep_deadline_stop=0 anti_verbatim_audit_ok=1 ingest_loss=0
+```
+
+Kalite: 7.65M satır / 239K adım → **merged 3.162279** — bounded 96MB koşusunun
+3.169150'siyle aynı seviye (10 kat satır, 1/12 corpus). Dürüst not: `deep_gnorm_max`
+10.067 ve clip oranı %81.6 (195.119/238.995) — bounded 96MB'da 1.826 / %4.1 idi;
+8 shard'lık warmup+cosine şekli gradyan normlarını yukarı taşıyor, clip 256 güvenlik
+ağı burada kalıcı rescaler rejiminde (nonfinite=0, fail-closed guard'lar tuttu).
+
+**WALL neden 7.7 saat (öngörülen ~45-71 dk değil)?** İki bulgu:
+1. **Kaynak-teşhisi (quadratic terim):** `nv3_preopt_diag_step` her optimizer
+   adımında her iki Adam bias-correct'i `nv3_pow_int` ile hesaplıyor — naive O(step)
+   döngü, 12 diag slice × 2 çağrı = adım başına 24·step çarpma. Global step
+   sayacıyla LINEER büyüyen adım-maliyeti → toplamda O(steps²). Bounded 24.6K adımlı
+   koşular bunu gizler (ortalama ~17 ms/adım); 239K adımda patlar. Tutarlı model
+   (tüm ölçümleri ±%30 içinde açıklar): adım-maliyeti(s) ≈ taban 9.6 ms (32 satır ×
+   0.30 ms) + 24·c·s, c ≈ 37 ns → s=239K'da ~221 ms (scan: ~234 ms ✓), bounded
+   ortalaması s=12.3K'da ~15 ms (ölçülen 17 ms ✓). R1 duvarının ~25.3K s'i (~%91)
+   bu terim. Kernel sayısallığına dokunmak pin/reproduksiyon disiplini gereği bu
+   görevin kapsamı dışında — geleceğe not: binary-exponentiation düzeltmesi kendi
+   A/B validasyon kampanyasını gerektirir (pow, 8MB full'ü ~7.7 saatten ~40 dk'ya,
+   96MB full'ü fizibiliteye indirir).
+2. **Süreç-içi ölçüm (read-only /proc heap scan, step_box konumundan):** koşu
+   7s40dk'da adım 238.983/239.000'de (%99.8) ve hız sabit 4.27 adım/s (~234 ms/adım
+   finalde) — quadratic PATLAMA yok, sabit-oranlı creep; toplam 239K adım ≈ 7.7 saat
+   ✓ VERIFY ile tutarlı. Taban maliyet (creep'siz) ~0.30 ms/satır: 1.2MB A/B koşusu
+   chunk 2048 ile (575 adım, pow terimi ihmal) 1.176.027 satırı ~350 s'de eğitti.
+
+### 13.5 R2 — 8 MB eksiksiz koşu (düzeltilmiş binary, `untrained=0` hedefi)
+
+DURUM: Bu commit'te kaynak düzeltilmiş (kıtlık-anahtarlı spread, §13.2b) ve R2 koşusu
+düzeltilmiş binary ile 2026-12-03 01:53 UTC'de başlatıldı (aynı 8 MB corpus,
+sha256=`5ca4d944af8df2b7`, satır 7 = `-1`, chunk 32 → 244.933 adım bekleniyor,
+tahmini ~7.7-8 saat). Beklenen kabul kriteri: `deep_rows_untrained=0`,
+`deep_bytes=deep_total_rows=7.837.839`, `ok=1`. Sonuçlar (VERIFY.txt dökümü + R2
+checkpoint inference'ı) bir sonraki commit'te bu bölüme eklenecek — "Ölçmeden İddia
+Yok": R2 tamamlanmadan `untrained=0` iddiası 8 MB ölçeğinde KANITLANMIŞ sayılmaz
+(mekanizma kanıtı şimdilik §13.2b'deki 1.2 MB A/B'dir).
+
+### 13.6 Full-mode checkpoint'le gerçek inference (prompt→response)
+
+R1 checkpoint (`/tmp/p8full/out/out.npg3`, CKPT_SHA256_16=`9ac4067fe908b1d2`, 239K
+adım) ile §12.11/12.12'nin aynı harness'ı (`ai/noema_v3/perf/prompt_response.lir`,
+production şekli NV3_P6), aynı 9 prompt, gen=96, seed=1. Verbatim:
+
+| # | prompt | yanıt (ilk ~60B) | nll | prob |
+| --- | --- | --- | --- | --- |
+| 1 | `Türkiye'de bugün hava` | `rtļr trļtļtrutialnamatitil iğruraranulu attļarnļr tütiterterļutlama üritil etilrļğrur` | 1.55944 | 0.385847 |
+| 2 | `Merhaba nasılsın?` | ` iğrutļarļtrutļr tütitil atļurtrļr tütitertialnamatļmura üritil ettyļarnuħaratrļulu` | 1.541128 | 0.396936 |
+| 3 | `Ankara'da sabah erken` | `tiln_tatļr trtontrļarļtļr itil etiterlm_yurutlamalu attļarnuħaratļulut vantyļr, birļtü` | 1.511568 | 0.408481 |
+| 4 | `Deniz kenarında bir ev` | `trļtļr tütitil iğrutļarnuħatrļr attļartļurtana ytyļr, birļtramalu vartļmuralulmamük` | 1.594658 | 0.383056 |
+| 5 | `Yapay zeka sistemleri` | `til ititertiln_tatļr trļtļtrutļarnuħaratļurtrļr attļalralmżmļğrutnamama üritiairlu v` | 1.687335 | 0.396037 |
+| 6 | `Bir zamanlar uzak bir köyde` | `rtitil iğrutļarļtrutļr tütitertialnamatļulu attļarnuħaratrļr tütirlm_yurutlana ytyļr,` | 1.482274 | 0.405819 |
+| 7 | `The meaning of life is` | `lrļr tütitil iğrutļarnuħatrļr atļurtralm3mçütarmama üritil etilnji ytralanantlamatļmu` | 1.309506 | 0.41058 |
+| 8 | `Kitap okumak bana` | `rtļr trļtļtrutialnamatitil iğruraranulu attļarnļr tütiterterļutlama üritil etilrļğrur` | 1.557378 | 0.385939 |
+| 9 | `Su hayattır çünkü` | `titil iğrutļarļtrutļr tütitertialnamatļulu attļarnuħaratrļr tütirlm_yurutlana ytyļr, ` | 1.487615 | 0.402369 |
+
+Dürüst değerlendirme (bounded §12.11 değerlendirmesinin R1'e uyarlanması):
+(1) Attractör davranışı SÜRÜYOR: #1 ≡ #8 bayt-özdeş, #6 ≈ #9 (aynı fragman, bir
+bayt kaymış) — model prompt'tan bağımsız kendi yüksek-olasılık fragmanlarını
+üretiyor; semantik prompt-koşulluluk yok. (2) Fragman DAĞARCIĞI bounded ckpt'ten
+farklı (`kçrakkğğreki...` yerine `trļtļtrutialnamatitil...`): farklı eğitim
+dağılımı (8 MB'ın 7.65M satırı vs 96 MB'tan örneklenmiş 786K satır) farklı bir
+çekim havzası seçmiş — beklenen davranış. (3) nll bandı 1.31-1.69 (bounded:
+1.03-1.17): R1 kendi ürettiği fragmanlara bounded ckpt'ten daha az güvenli;
+bpb_merged neredeyse eşit olsa da (3.162 vs 3.169) nll farklı corpus'larda
+karşılaştırılabilir bir metrik DEĞİL (farklı eğitim baytları). (4) İngilizce
+prompt bu kez en DÜŞÜK nll'i verdi (1.31; bounded'da en yüksekti) — nll'in
+promptlar-arası karşılaştırmasının kırılganlığının ikinci kanıtı. (5) Nadir bayt
+sızıntıları bounded'daki `ß` yerine burada `ļ, ħ, ż, ç` — ortografi yine geçerli
+UTF-8, morfoloji yine ek-zincirli. R2 checkpoint inference'ı §13.5'e eklenecek.
+
+### 13.7 96 MB tam koşu: dürüst fizik
+
+96 MB corpus = 94.039.031 satır → chunk 32'de ~2.94M optimizer adımı. R1'in
+ölçdüğü maliyet yapısıyla (taban ~0.30 ms/satır + adım-sayacıyla büyüyen
+bias-correction terimi): taban ~7.8 saat, **pow terimi O(steps²) → ~45 gün** —
+96 MB tam geçiş bu host'ta mevcut kernel ile FİZİKEN KOŞULAMAZ (R1 öncesi tahmin
+olan "~13.9 saat" yalnız taban maliyeti sayıyordu; ölçüm onu çürüttü). Kod hazır ve
+doğru (satır 7 = `-1`, kıtlık-anahtarlı spread); engel zaman. Production yolu:
+(a) `nv3_pow_int` → binary exponentiation (O(log step)) — sayısal A/B kampanyasıyla,
+sonrasında 96MB full ≈ taban maliyet (~8-14 saat, tek çekirdek) olur; (b) async job
+kuyruğu (senkron 600 s akışı default bounded modda kalır). Bu bölüm "Ölçmeden
+İddia Yok" ilkesinin kendine uygulandığı yerdir: 45 dk tahmini ölçümle 7.7 saat
+çıktı; 13.9 saat tahmini de aynı pow terimiyle haftalar mertebesine çıktı.
+
+### 13.8 Regresyon durumu
+
+Değişiklik yalnız `ai/noema_v3_upload_trainer.lir`'de (full-mode parse + budget +
+deadline + warmup-min-1 + kıtlık-anahtarlı spread + `deep_full_mode` print); kernel
+(`noema_v3_trainer/preopt/ek_hnb`) değişmedi. Bu commit'te ölçüldü: suite **231/0**
+(612.5 s), locked pin `SOA_BPB=7.987905` iki yolda da (legacy + sliced-1024) bit-exact
+✓, 64KB smoke metrikleri düzeltme öncesi/sonrası birebir ✓, bounded default yol
+değişmedi (§13.2b). R2 sonrası suite + pin yeniden koşulup sonuç §13.5'e eklenecek.

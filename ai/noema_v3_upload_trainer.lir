@@ -272,15 +272,40 @@ fn main() -> i64 {
     let prog_path = nv3_ut_next_line(in_cfg, pbox, cn)
     let out_soa = nv3_ut_next_line(in_cfg, pbox, cn)
     // Optional line 7: deep-pass corpus budget in bytes; 0 or absent keeps the
-    // corpus-derived default. Optional line 8: rows per logits slice; 0 or absent
-    // keeps 32 rows (a 64 KiB readout). See the deep pass in main() for why both
-    // exist: the budget decides how much of the corpus is really trained, and the
-    // slice size decides whether a 1 MiB shard fits in RAM at all.
+    // corpus-derived default, and "-1" (or "full") requests FULL-CORPUS mode: no
+    // ceiling at all, every packed row trains (see full_mode below). Optional
+    // line 8: rows per logits slice; 0 or absent keeps 32 rows (a 64 KiB readout).
+    // See the deep pass in main() for why both exist: the budget decides how much
+    // of the corpus is really trained, and the slice size decides whether a 1 MiB
+    // shard fits in RAM at all.
     let deep_budget_txt = nv3_ut_next_line(in_cfg, pbox, cn)
     let chunk_rows_txt = nv3_ut_next_line(in_cfg, pbox, cn)
     @free(pbox as *u8)
     let req_deep_budget = nv3_ut_parse_nonneg_or(deep_budget_txt, 0)
     let req_chunk_rows = nv3_ut_parse_nonneg_or(chunk_rows_txt, 0)
+    // FULL-CORPUS mode: stdin line 7 = "-1" (or "full") removes the budget ceiling
+    // entirely - deep_budget becomes the whole corpus and the wall-clock guard is
+    // disabled, so EVERY packed row is trained (deep_rows_untrained=0). This is an
+    // explicit long-job request, and the measured cost is much higher than the old
+    // marginal-row estimate suggested: the 8 MB full run (7.65M rows, 238,995
+    // optimizer steps at chunk 32) took 27,688 s (~7.7 h), because the per-step
+    // cost grows with the GLOBAL step count - nv3_preopt_diag_step recomputes both
+    // Adam bias corrections with nv3_pow_int, a naive O(step) loop, on all 12 diag
+    // slices every step. The cost model that fits every measurement within ~30%:
+    // per-step ~= 9.6 ms base (32 rows x 0.30 ms/row) + 24*c*step with c ~= 37 ns,
+    // i.e. ~221 ms/step by step 239k (an in-process counter scan of the live run
+    // measured ~234 ms/step there); the bounded 24.6k-step runs hide the term at
+    // ~17 ms/step average. A 96 MB
+    // full pass (94M rows, ~2.94M steps) is therefore not just ~14 h of base work:
+    // the O(steps^2) bias-correction term alone extrapolates to weeks on this host.
+    // Full mode is honest and complete, but at chunk 32 it is a multi-hour job at
+    // 8 MB - far beyond the server's 600 s TRAIN_TIMEOUT_MS default flow, which is
+    // why the DEFAULT stays bounded (768 KiB budget / 465 s guard) and full mode
+    // must be asked for explicitly. Training semantics are unchanged in full mode
+    // (per-shard warmup+cosine schedule, max_grad_norm=256, fail-closed guards);
+    // only the row budget, the shard spread (skipped when the budget covers every
+    // row) and the time guard differ.
+    let full_mode = if @string_eq(deep_budget_txt, "-1") or @string_eq(deep_budget_txt, "full") { 1 } else { 0 }
 
     if @string_len(in_txt) == 0 or @string_len(out_nv3g) == 0 {
         @free(in_cfg)
@@ -471,6 +496,25 @@ fn main() -> i64 {
         if deep_budget < 2048 { deep_budget = 2048 }
         if deep_budget > 786432 { deep_budget = 786432 }
         if req_deep_budget > 0 { deep_budget = req_deep_budget }
+        // Full-corpus mode: main_len (corpus bytes) upper-bounds the total packed
+        // rows (every shard contributes num_bytes - 1 rows), so the budget itself
+        // covers the WHOLE corpus. It is not enough on its own, though: the
+        // per-shard spread below would cap every shard at budget/shard_count, and
+        // because shards are UNEVEN (the tail shard is smaller) that average is
+        // below the bigger shards' row counts - measured on the 8 MB full run:
+        // per_shard = 8,000,495/8 = 1,000,061 truncated shards 0..6 at ~1,027k
+        // rows each and left deep_rows_untrained = 190,021 (2.4%) even though the
+        // budget exceeded the total. The spread below is therefore keyed on
+        // SCARCITY, not on the mode: it applies only while deep_budget is below
+        // soa_total_rows (the packed row total captured at ingest). A budget that
+        // covers everything - full mode, or an explicit line-7 budget big enough -
+        // keeps per_shard = deep_budget, every shard trains its full row count
+        // against the remaining budget, and deep_rows_untrained reports 0.
+        // A/B on a 1.2 MB 2-shard corpus (chunk 2048): old spread left
+        // deep_rows_untrained=426626; the scarcity key trains all 1176027 rows
+        // and bpb_merged improves 3.265003 -> 3.150492. The bounded default
+        // (786432 << 94M rows) keeps the spread, bit-identical to before.
+        if full_mode == 1 { deep_budget = main_len }
         // Per-shard wall-clock guard. It cannot interrupt a slice already running, so it
         // only refuses to START another shard once the deadline has passed. Because the
         // budget is spread (per_shard below), each shard call is short (~4.5 s at 96 MB),
@@ -479,7 +523,7 @@ fn main() -> i64 {
         // time bound; the row budget bounds total work, and stdin line 7 (an explicit
         // override) disables this guard for an operator who asks for a bigger pass.
         var deep_deadline_ns: i64 = NV3_UT_DEEP_DEADLINE_MS * 1000000
-        if req_deep_budget > 0 { deep_deadline_ns = 0 }
+        if req_deep_budget > 0 or full_mode == 1 { deep_deadline_ns = 0 }
         // 32 rows per slice = a 65536-byte readout, the top of the 32-64 KiB range.
         // Slice size barely moves wall time at a fixed row budget (measured 4.6-5.5 s
         // for 16384 rows at 32/256/2048 rows per slice) but it decides how many
@@ -498,7 +542,7 @@ fn main() -> i64 {
         // raised 768 KiB budget would otherwise run ~420 s inside a single shard with no
         // opportunity to stop. per_shard floors at deep_chunk so every shard gets >= 1 slice.
         var per_shard: i64 = deep_budget
-        if shard_count > 0 {
+        if shard_count > 0 and deep_budget < soa_total_rows {
             per_shard = deep_budget / shard_count
             if per_shard < deep_chunk { per_shard = deep_chunk }
         }
@@ -507,7 +551,12 @@ fn main() -> i64 {
         // adds warmup stability + end-of-training decay (generalization) on top of it.
         // di+1 so shard 0 is not lr=0 (nv3_preopt_lr maps step<=0 to 0). Per-shard (not
         // per-step) keeps run_soa_chunked and its property tests untouched.
-        let warmup_shards = shard_count / 10
+        // At least one warmup shard: with fewer than 10 shards (small corpora,
+        // full-corpus mode on an 8 MB subset) shard_count/10 is 0, which would
+        // start the schedule at peak lr with no warmup at all. The 96 MB
+        // production shape (92 shards -> 9 warmup shards) is unchanged.
+        var warmup_shards = shard_count / 10
+        if warmup_shards < 1 { warmup_shards = 1 }
 
         if shard_count > 0 {
             let deep_stats = @malloc(16 * 8) as *i64
@@ -733,6 +782,7 @@ fn main() -> i64 {
     print("deep_shards=") printInt(deep_shards)
     print("deep_bytes=") printInt(deep_bytes)
     print("deep_budget=") printInt(deep_budget)
+    print("deep_full_mode=") printInt(full_mode)
     print("deep_chunk_rows=") printInt(deep_chunk)
     print("deep_logits_bytes=") printInt(deep_chunk * NV3_VOCAB_UTF8 * 8)
     print("deep_slices=") printInt(deep_slices)
