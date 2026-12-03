@@ -27,6 +27,10 @@ struct Nv3EkHnbTrainer {
     n_levels: i64
     total_params: i64
     step_box: *i64
+    // Bit-exact Adam bias-correction power cache (see nv3_trainer_apply_grads_tele):
+    // pow_box[0] = 0.9^s, pow_box[1] = 0.98^s where s = pow_step_box[0].
+    pow_box: *f64
+    pow_step_box: *i64
     params: *f64
     grads: *f64
     offs: *i64
@@ -57,6 +61,12 @@ fn nv3_trainer_create(tcfg: Nv3TrainerCfg) -> Nv3EkHnbTrainer {
     let m = nv3_ek_hnb_create(cfg, tcfg.seed)
     let step_box = @malloc(8) as *i64
     step_box[0] = 0
+    // Powers start at beta^0 = 1.0, matching nv3_pow_int(base, 0) = 1.0 exactly.
+    let pow_box = @malloc(16) as *f64
+    pow_box[0] = 1.0
+    pow_box[1] = 1.0
+    let pow_step_box = @malloc(8) as *i64
+    pow_step_box[0] = 0
     let m_buf = @malloc(m.total_params * 8) as *f64
     let v_buf = @malloc(m.total_params * 8) as *f64
     nv3_zero(m_buf, m.total_params)
@@ -66,7 +76,8 @@ fn nv3_trainer_create(tcfg: Nv3TrainerCfg) -> Nv3EkHnbTrainer {
         d_model: tcfg.d_model, d_k: tcfg.d_k, d_h: tcfg.conv_k + (tcfg.d_h - tcfg.conv_k),
         conv_k: tcfg.conv_k, coarse_ckpt: tcfg.coarse_ckpt, fine_ckpt: tcfg.fine_ckpt,
         use_fp32_ckpt: tcfg.use_fp32_ckpt, total_params: m.total_params,
-        step_box: step_box, params: m.params, grads: m.grads, offs: m.offs,
+        step_box: step_box, pow_box: pow_box, pow_step_box: pow_step_box,
+        params: m.params, grads: m.grads, offs: m.offs,
         m_buf: m_buf, v_buf: v_buf,
         n_levels: tcfg.n_levels
     }
@@ -74,6 +85,8 @@ fn nv3_trainer_create(tcfg: Nv3TrainerCfg) -> Nv3EkHnbTrainer {
 
 fn nv3_trainer_free(tr: Nv3EkHnbTrainer) {
     @free(tr.step_box as *u8)
+    @free(tr.pow_box as *u8)
+    @free(tr.pow_step_box as *u8)
     @free(tr.params as *u8)
     @free(tr.grads as *u8)
     @free(tr.offs as *u8)
@@ -113,7 +126,12 @@ fn nv3_apply_diag_slice(tr: Nv3EkHnbTrainer, sl: i64, len_n: i64, prev_step: i64
         len: len_n, beta1: 0.9, beta2: 0.98, eps: 0.00000001, weight_decay: wd,
         step: prev_step, rejected: 0
     }
-    let _ok = nv3_preopt_diag_step(opt, g, lr, cscale)
+    // pb[0]/pb[1] are 0.9^(prev_step+1) / 0.98^(prev_step+1), bit-exactly equal to
+    // what nv3_pow_int would return for this struct's beta1/beta2 (cached once per
+    // optimizer step by nv3_trainer_apply_grads_tele instead of 24 naive O(step)
+    // loops per step).
+    let pb = tr.pow_box
+    let _ok = nv3_preopt_diag_step_bcf(opt, g, lr, cscale, pb[0], pb[1])
 }
 
 // Apply LIR-PreOpt across all model slices (30 at the default depth, 18 + 4n at
@@ -173,6 +191,38 @@ fn nv3_trainer_apply_grads_tele(tr: Nv3EkHnbTrainer, lr: f64, max_grad_norm: f64
     let prev_step = tr.step_box[0]
     let sb = tr.step_box
     sb[0] = prev_step + 1
+
+    // Bit-exact incremental Adam bias-correction powers. The 12 diag slices below
+    // all need 0.9^(prev_step+1) and 0.98^(prev_step+1); nv3_pow_int recomputed
+    // them naively (O(step) loop, 24 calls/step), making long runs quadratic -
+    // measured ~234 ms/step at step 239k and ~7.4 h of the 7.7 h 8MB full-mode
+    // wall (SCALABILITY_REPORT section 13.4). pow_box caches (0.9^s, 0.98^s) for
+    // s = pow_step_box[0]. When the cache key matches prev_step, advancing costs
+    // exactly one multiply per beta - the identical operation sequence the naive
+    // loop performs (acc = 1.0, then acc = acc * base once per exponent unit), so
+    // the cached value is bit-for-bit the value nv3_pow_int would return and all
+    // downstream numerics (every locked pin, every reproduced run) stay bit-exact.
+    // Any key mismatch (fresh trainer with a warm-started step_box, hand-edited
+    // step) falls back to the naive loop and re-keys the cache. The beta literals
+    // must match nv3_apply_diag_slice's Nv3PreOptDiag (beta1 0.9, beta2 0.98).
+    // Pointer lets before mutation: LIR-E3009 forbids writing through fields of an
+    // immutable struct binding; binding the pointer itself (same shape as sb above)
+    // is the accepted form and writes the identical memory.
+    let pb = tr.pow_box
+    let psb = tr.pow_step_box
+    var pow1: f64 = 0.0
+    var pow2: f64 = 0.0
+    if psb[0] == prev_step {
+        pow1 = pb[0] * 0.9
+        pow2 = pb[1] * 0.98
+    } else {
+        pow1 = nv3_pow_int(0.9, prev_step + 1)
+        pow2 = nv3_pow_int(0.98, prev_step + 1)
+    }
+    pb[0] = pow1
+    pb[1] = pow2
+    psb[0] = prev_step + 1
+
     let d = tr.d_model
     let dk = tr.d_k
     let dh = tr.d_h

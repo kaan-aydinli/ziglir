@@ -1530,14 +1530,34 @@ ağı burada kalıcı rescaler rejiminde (nonfinite=0, fail-closed guard'lar tut
 
 ### 13.5 R2 — 8 MB eksiksiz koşu (düzeltilmiş binary, `untrained=0` hedefi)
 
-DURUM: Bu commit'te kaynak düzeltilmiş (kıtlık-anahtarlı spread, §13.2b) ve R2 koşusu
-düzeltilmiş binary ile 2026-12-03 01:53 UTC'de başlatıldı (aynı 8 MB corpus,
-sha256=`5ca4d944af8df2b7`, satır 7 = `-1`, chunk 32 → 244.933 adım bekleniyor,
-tahmini ~7.7-8 saat). Beklenen kabul kriteri: `deep_rows_untrained=0`,
-`deep_bytes=deep_total_rows=7.837.839`, `ok=1`. Sonuçlar (VERIFY.txt dökümü + R2
-checkpoint inference'ı) bir sonraki commit'te bu bölüme eklenecek — "Ölçmeden İddia
-Yok": R2 tamamlanmadan `untrained=0` iddiası 8 MB ölçeğinde KANITLANMIŞ sayılmaz
-(mekanizma kanıtı şimdilik §13.2b'deki 1.2 MB A/B'dir).
+SONUÇ: **KABUL KRİTERİ 8 MB ÖLÇEĞİNDE KANITLANDI — `deep_rows_untrained=0`.** R2 ilk
+olarak düzeltilmiş-spread/eski-pow binary ile 01:53'te başlatıldı (~8 saat beklenti);
+§13.9'un bit-exact pow düzeltmesi pin+smoke+bounded-96MB-checkpoint-hash zinciriyle
+doğrulandıktan sonra ~4. saatte durdurulup `ut_fast` ile yeniden koşuldu (bit-exactlik
+kanıtlandığından sonuçların aynı olacağı garantili, duvar ~5,4× kısa). R2-fast
+(2026-12-03, aynı 8 MB corpus sha256=`5ca4d944af8df2b7`, satır 7 = `-1`, chunk 32):
+
+```
+WALL_S=5113.5  PEAK_RSS_MB=767.4  CKPT_SHA256_16=d139119083852e2e
+ok=1 warm_start_ok=1 soa_shard_count=8 deep_shards=8 deep_bad_shards=0
+deep_total_rows=7837839 deep_bytes=7837839 deep_budget=8000495
+deep_optimizer_steps=244936 deep_slices=244936 deep_rows_untrained=0
+deep_bpb_first=5.96118 deep_bpb_last=2.29973 deep_bpb_merged=3.170333
+deep_gnorm_max=12463.521345 deep_clipped_steps=200987 deep_skipped_nonfinite_steps=0
+deep_deadline_stop=0 anti_verbatim_audit_ok=1 ingest_loss=0
+```
+
+`deep_bytes = deep_total_rows = 7.837.839` — 8 MB gerçek verisetinin HER satırı
+eğitildi (R1'in 190.021 satırlık spread kaybı yok). Kalite: merged **3.170333**
+(R1: 3.162279, bounded 96MB: 3.16915 — aynı bant; farklı eğitim-satırı kümeleri
+arasında doğrudan karşılaştırma anlamlı değil), bpb_last R1'den iyi (2.29973 vs
+2.452876). Dürüst not: clip oranı %82 (200.987/244.936) ve gnorm_max 12.464 —
+R1'deki gibi 8-shard warmup+cosine şeklinin kalıcı rescaler rejimi (nonfinite=0,
+fail-closed guard'lar tuttu). R2 checkpoint inference'ı (aynı harness, 9 prompt,
+gen=96): attractör davranışı sürüyor, fragman dağarcığı R1'den ve bounded'dan farklı
+(`nlırıtyırl; anılm?nılm? iğtırl?...`, nll bandı 1.12-1.36) — beklenen: farklı
+eğitim baytları farklı çekim havzası. Duvar: 5.113,5 s (85,2 dk) — §13.9 hız
+düzeltmesiyle R1'in 27.688 s'inden **5,41×** hızlı.
 
 ### 13.6 Full-mode checkpoint'le gerçek inference (prompt→response)
 
@@ -1586,6 +1606,14 @@ kuyruğu (senkron 600 s akışı default bounded modda kalır). Bu bölüm "Öl�
 İddia Yok" ilkesinin kendine uygulandığı yerdir: 45 dk tahmini ölçümle 7.7 saat
 çıktı; 13.9 saat tahmini de aynı pow terimiyle haftalar mertebesine çıktı.
 
+**GÜNCELLEME (§13.9):** (a) yolu uygulandı — hem de binary exponentiation'dan daha
+güçlüsü: bit-exact artımlı pow cache'i (O(log step) değil O(1)/adım, sayısal A/B
+kampanyası GEREKMEDİ çünkü checkpoint hash'i bit-bit aynı kaldı). 45 günlük pow
+terimi sıfırlandı; 96 MB tam koşu artık yalnız taban maliyet: R2-fast'in ölçtüğü
+~0,65 ms/satır tabanla 94,04M satır ≈ **~17 saat tek çekirdek** — sandbox oturum
+ömrünü hâlâ aşar (async job production yolu geçerli), ama fiziken koşulan R2-fast
+ile kanıtlı fizibil bir iş.
+
 ### 13.8 Regresyon durumu
 
 Değişiklik yalnız `ai/noema_v3_upload_trainer.lir`'de (full-mode parse + budget +
@@ -1594,3 +1622,72 @@ deadline + warmup-min-1 + kıtlık-anahtarlı spread + `deep_full_mode` print); 
 (612.5 s), locked pin `SOA_BPB=7.987905` iki yolda da (legacy + sliced-1024) bit-exact
 ✓, 64KB smoke metrikleri düzeltme öncesi/sonrası birebir ✓, bounded default yol
 değişmedi (§13.2b). R2 sonrası suite + pin yeniden koşulup sonuç §13.5'e eklenecek.
+
+### 13.9 Hız düzeltmesi: bit-exact artımlı bias-correction pow cache'i
+
+İstek: "eğitim kalitesini düşürmeden hızını artır." §13.4'ün teşhis ettiği quadratic
+terim (`nv3_pow_int` naive O(step) döngüsü, adım başına 12 diag slice × 2 çağrı =
+24·step çarpma → toplamda O(steps²)) kaldırıldı. §13.7'nin önerdiği binary
+exponentiation (O(log step), sayısal A/B kampanyası gerektirir) yerine **daha güçlü
+bir çözüm: artımlı cache (O(1)/adım) ve KANITLANMIŞ bit-exactlik** — A/B kampanyası
+gerekmedi, çünkü sayısallık hiç değişmedi.
+
+**Mekanizma.** `nv3_pow_int(base, t)` = `acc=1.0; acc *= base` × t — sabit işlem
+sırası. Cache invariantı: `pow_box = (0.9^s, 0.98^s)`, `pow_step_box = s`. Adım
+sayaç anahtarı tutarsa (`s == prev_step`) ilerleme tam olarak naive döngünün bir
+sonraki çarpımıdır: `0.9^(s+1) = 0.9^s · 0.9` — aynı işlem dizisinin devamı, yani
+bit-bit aynı f64. Anahtar uyuşmazsa (warm-start, elle step yazımı) naive döngüye
+düşer ve cache'i yeniden anahtarlar; başlangıç `beta^0 = 1.0` naive ile aynı.
+Pow'lar optimizer adımı başına tek sefer hesaplanır (`nv3_trainer_apply_grads_tele`),
+12 diag dilim `tr.pow_box`'tan okur (eskiden 24 naive çağrı/adım). Değişen dosyalar:
+`noema_v3_preopt.lir` (yeni `nv3_preopt_diag_step_bcf` — pow'ları parametre alır;
+eski `nv3_preopt_diag_step` imzası ve davranışı korunur, pow'ları naive hesaplayıp
+bcf'e delege eder) ve `noema_v3_trainer.lir` (struct'a `pow_box`/`pow_step_box`,
+create/free, cache bloğu, `apply_diag_slice` → bcf). LIR kısıtları: 8-parametre
+tavanı (pow'lar parametre yerine `tr.pow_box` üzerinden geçer) ve immutable-struct
+alan yazımı yasağı (pointer `let` bağlaması — `sb` ile aynı şekil).
+
+**Bit-exactlik kanıt zinciri (hepsi bu commit'te ölçüldü):**
+1. Locked pin: yeni `sds` binary ile `ai/noema_v3/corpus_locked/train_soa` →
+   `SOA_BPB=7.987905` hem legacy (`1 0`) hem sliced (`1 1024`) yolda ✓.
+2. 64KB full-mode smoke: TÜM metrikler düzeltme öncesiyle birebir — 1966 adım,
+   bpb 5.96118 → 3.54948, merged 3.784031, untrained=0, deadline_stop=0 ✓.
+3. **Altın standart — bounded 96MB production koşusu: `CKPT_SHA256_16 =
+   1f53dba8c03fb10c`, §12.12'nin checkpoint hash'iyle AYNI.** Tüm deep metrikleri
+   bit-bit: merged 3.16915, bpb_first 5.96118, bpb_last 2.125247, gnorm_max
+   1825.777725, clipped 1004/24656, nonfinite 0, 92/92 shard, deadline_stop 0 ✓.
+4. Inference: yeni `pr` binary ≡ eski binary — `Su hayattır çünkü` prompt'una yanıt
+   bayt-özdeş, nll=1.122239 ✓.
+5. Suite: **231/0** (630,5 s) ✓.
+
+Kalite tanımı gereği korunmadı — **değişmedi**: aynı bitler, aynı checkpoint hash'i,
+aynı yanıtlar. Hız, ölçülen:
+
+| koşu | eski wall | yeni wall | kazanç |
+| --- | --- | --- | --- |
+| bounded 96MB (24.656 adım) | 566,1 s | **401,3 s** | **1,41×** |
+| 8MB full (239K/245K adım) | 27.687,9 s (R1) | **5.113,5 s (R2-fast)** | **5,41×** |
+| 96MB full (2,94M adım, §13.7) | ~45 gün (pow terimi) | ~17 saat (yalnız taban) | ~64× |
+
+Quadratic terim adım sayısıyla BÜYÜDÜĞÜ için kazanç adım sayısıyla artar: bounded
+24,6K adımda 1,41×; 239K adımda 5,41×; 2,94M adımda (96MB full) pow terimi
+~45 günden ~0'a iner ve koşu taban maliyete oturur — §13.7'nin "fiziksel
+impossibilite" hükmü kalkar, geriye yalnız async-job production yolu kalır
+(senkron 600 s kontratı default bounded modda korunur; bounded yol da %29 hızlandı).
+
+**R2-fast notu (§13.5).** R2'nin eski binary'li koşusu, düzeltme smoke+pin ile
+bit-exact doğrulandıktan sonra ~4. saatinde durduruldu ve `ut_fast` ile baştan
+koşuldu — bit-exactlik kanıtlandığından kaybedilen ilerleme sayısal bilgi taşımıyordu
+(sonuçlar garanti aynı, duvar 5,4× kısa). R2-fast sonucu: `deep_rows_untrained=0`,
+`deep_bytes=deep_total_rows=7.837.839`, merged 3.170333, WALL 5.113,5 s — §13.5'te
+tam döküm. Kalan yavaşlık taban maliyettir (fwd/bwd + 30-slice NS apply, ~20 ms/adım
+chunk 32'de) ve bu görevin "kaliteyi düşürmeden" kapsamı dışında kernel değişikliği
+gerektirir (her biri kendi A/B kampanyasını hak eder: ns_steps, chunk büyütme, fp32).
+
+**Regresyon durumu (§13.8'in güncellemesi).** Bu commit'te kernel dosyaları
+(`noema_v3_preopt.lir`, `noema_v3_trainer.lir`) DEĞİŞTİ, ancak sayısallık değişmedi:
+pin iki yolda bit-exact, bounded 96MB checkpoint hash'i §12.12 ile aynı, inference
+bayt-özdeş, suite 231/0. `nv3_preopt_diag_step`'in dışa dönük imzası ve davranışı
+korundu (yeni bcf varyantı ek fonksiyon); `Nv3EkHnbTrainer` yalnız
+`nv3_trainer_create` içinde kurulduğu için yeni alanlar tüm çağırıcılarda otomatik
+başlatılır (17 dosya `nv3_trainer_create` kullanır, hiçbiri struct'ı elle kurmaz).
