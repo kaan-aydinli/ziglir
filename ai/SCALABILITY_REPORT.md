@@ -1996,3 +1996,120 @@ PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
 # 96 MB:       python3 ai/noema_v3/perf/run96.py /tmp/ut_n17 /tmp/e96n17
 # full-mod:    python3 /tmp/run_full_mon.py /tmp/ut_n17 /tmp/fulln17 /tmp/p8full/corpus8.tr.txt
 ```
+
+## Bölüm 17 — fwd yolu darboğaz teşhisi: deref/field bounds-check'leri native'de hiç elide edilmiyor (2026-12-03)
+
+### 17.1 İstek ve yaklaşım
+
+§16 sonrası kalan en büyük kalem, production adım süresinin ~%72'si olan
+**fwd yolu** (lever b). Fault-probe (§16 öncesi) mmap/allocator-churn
+hipotezini elemişti (44 minor fault/iter), yani süre fwd-içi hesaptan
+geliyordu. Bu bölüm o sürenin nereye gittiğini ölçer ve beklenmedik, büyük
+bir codegen boşluğu bulur.
+
+### 17.2 Ölçüm yöntemi (env-gated, geçici; sonra revert edildi)
+
+`optimize()` sonuna, yalnız `LIR_UNSAFE_NO_CHECKS=1` ile açılan, **tüm**
+`deref_load/deref_store/load_mem/store_mem/field_access/field_store`'u
+`unchecked_access=true` yapan ölçüm-amaçlı (güvensiz, sevk edilmedi) bir pass
+eklendi. Amaç: bounds-check'leri tamamen kaldırmanın fwd'deki **tavan**
+kazancını ölçmek. Pass ölçümden sonra geri alındı; üretim derlemelerinde yok.
+
+### 17.3 Bulgu 1 — native backend flag'i bu 4 op için YOK SAYIYOR
+
+Ölçüm pass'i IR'de `nv3_ek_hnb_fwd_bwd_acc`'i `checked=124 → unchecked=124`'e
+çevirmesine rağmen native binary **bayt-bayt özdeş** kaldı (md5 aynı). Kök neden
+`ir_codegen.zig`'de:
+
+- `.deref_load`, `.deref_store`, `.field_access`, `.field_store` (≈ satır
+  6237-6290) `emitPtrTrapN(...)`'i **koşulsuz** çağırıyordu — `inst.unchecked_access`'e
+  bakmıyordu.
+- Buna karşılık indexed-mem yolu (`load_mem`/`store_mem`, satır 2228) ve
+  `call_read_byte/u32/u64` (7258/9427/9460) `if (!inst.unchecked_access)` ile
+  flag'e **uyuyor**; C backend de (`c_backend.zig` 1425-1455) uyuyor.
+
+noema fwd yolunun baskın erişimleri struct **field-access** ve pointer
+**deref** olduğundan, kanıtlanmış her elision native'de sessizce çöpe gidiyordu.
+Her checked erişim = `lea` + 2 `cmp` (global chunk-cache sınırları
+`DATA_VADDR+0xC0`/`+0xC8`) + 2 forward `jcc` (cold body out-of-line) ≈ 4-5
+instr + 2 branch prediction, **erişim başına, her iterasyonda**.
+
+### 17.4 Bulgu 2 — hiçbir IR pass'i bu op'ları zaten işaretlemiyor
+
+- `dedupAccessChecks`'in `accessCheckKind`'ı yalnız `call_read/write_*`
+  builtin'lerini kapsıyor (ir_opt.zig 6169-6173).
+- `hoistBoundsChecks`'in `bhAccessWidth`'ı da yalnız `call_read/write_*`
+  (6591-6598); ayrıca hoist yalnız **çağrısız, allowlist'li** döngü gövdelerinde
+  ateşliyor (`bhLoopOpAllowed` `.call`/`.call_malloc`'ı REDDEDİYOR). fwd hot
+  döngüleri alt-kernel çağırdığı için zaten reddediliyor — `HOISTDBG`
+  `loops_considered=279 loops_hoisted=4` (%1,4) oranının ana sebebi access-op
+  kapsamı değil, gövdedeki çağrılar.
+
+Sonuç: deref/field bounds-check'leri **programın hiçbir yerinde, hiçbir zaman**
+elide edilmiyordu.
+
+### 17.5 Tavan (Layer 1 sonrası, solo, rows=32 sentetik, mb_n17)
+
+Layer 1 (§17.6) uygulandıktan sonra UNSAFE vs safe:
+
+| mod | safe | check'siz | kazanç |
+| --- | --- | --- | --- |
+| mode 1 fwd_whole | 1,709 ms/iter | 1,104 ms/iter | **1,55x** (−%35,4) |
+| mode 3 full_step | 8,589 ms/iter | 4,310 ms/iter | **1,99x** (−%49,8) |
+| binary boyutu | 594.802 B | 172.914 B | **−%71** |
+
+Yani fwd yolundaki deref/field bounds-check'leri tam adım süresinin ~%35-50'si.
+Bu, projenin özgün "eğitim hızını en az 2 kat artır" hedefinin tam karşılığı —
+ama **tavan** (tüm check'lerin sound şekilde kaldırılması). Gerçek kazanım,
+erişimlerin ne kadarının sound elide edilebildiğine bağlı.
+
+### 17.6 Layer 1 — native flag'e uyar (sevk edildi; zero-risk temel)
+
+`ir_codegen.zig`'de 4 op (`deref_load/deref_store/field_access/field_store`)
+artık `emitPtrTrapN`'i `if (!inst.unchecked_access)` ile çağırıyor (field
+op'larında offset≠0 ise trap için gereken `lea` da atlanıyor). Bu, native'i
+indexed-mem yolu, `call_read_*` yolu ve C backend ile **tutarlı** hale getiren
+bir latent-bug düzeltmesi.
+
+**Zero-risk kanıtı:** production trainer binary'si Layer 1 ile/olmadan
+**bayt-özdeş** (md5 `610b9d2084ff901f22a96f22c1dd2da8`), çünkü safe build'de
+hiçbir pass bu op'lara `unchecked_access` set etmiyor. Dolayısıyla tüm
+production ckpt'ler (96MB `1f53dba8c03fb10c`, budget-200k `cf62f4d542ba0f17`,
+full-mod `d139119083852e2e`) trivially bit-exact; suite **231/0**. Layer 1 tek
+başına hız vermez — Layer 2'nin ön koşuludur.
+
+### 17.7 Layer 2 — base-başına span guard (kapsamlanan sonraki adım, sevk edilMEDİ)
+
+2x'i kurtarmanın **sound** yolu, codebase'in invariant'ına (ir.zig 22-25:
+"`unchecked_access` yalnız runtime `bounds_hoist_guard`'ın doğruladığı yerde set
+edilir") sadık kalarak: check'i KALDIRMA, **base başına bir kez** runtime
+guard'a indirge.
+
+Tasarı: her **kanıtlanmış-bölge-pointer** base için (param pointer slot'unun
+`load_local`'ı · lokal `call_malloc`/`struct_alloc` dest · §16'nın fresh-returning
+`.call` dest · bunların copy/phi'si), base'in tanımlandığı (tüm kullanımları
+domine eden) noktaya **tek** `bounds_hoist_guard [base, base+struct_size)` koy;
+sonra o base'deki tüm `field_access/field_store/deref_load/deref_store`'u
+`unchecked_access` işaretle. Guard mevcut, zaten doğrulanmış mekanizma — loop
+gövdesi allowlist'inden **bağımsız** olduğundan çağrı içeren fwd döngülerini de
+kapsar (hoist'ın kapsayamadığı yer tam olarak burası).
+
+Gerekli iş: (a) base başına struct **boyutu** (sema/type bilgisi), (b) guard'ın
+dominan yerleşimi (NonDominatingDef'ten kaçınma — §15'in dominatör dersi),
+(c) guard blok yerleşiminin codegen sezgilerini bozmaması (BOUNDS-HOIST
+bölümündeki %13 yavaşlama dersi: guard bloğunu header'ın hemen önüne, forward
+edge). Risk: soundness-critical, sessiz-kokuşma başarısızlık modu; bit-exact
+ckpt'ler yalnız sonucu değiştiren kokuşmayı yakalar → guard şart, saf
+provenance-elision YASAK.
+
+### 17.8 Tekrar üretim
+
+```
+PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
+# Layer1 inert kanıtı: trainer md5'si Layer1 ile/olmadan aynı
+# tavan ölçümü (geçici UNSAFE pass gerektirir, §17.2 — repo'da YOK):
+#   LIR_UNSAFE_NO_CHECKS=1 ./zig-out/bin/lir build mem_bisect.lir -O2 --backend=native -o /tmp/mb_unsafe
+#   safe vs unsafe: mode 1 ~1.55x, mode 3 ~1.99x, binary -%71
+# erişim sayımı: LIR_OPTDBG_CHECKS=1 ./zig-out/bin/lir build ... 2>&1 | grep CHKDBG
+# hoist özeti:   LIR_OPTDBG_HOIST=1 ... 2>&1 | grep HOISTDBG
+```

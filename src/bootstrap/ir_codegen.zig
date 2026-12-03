@@ -6239,7 +6239,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 8);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                 self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
@@ -6249,7 +6249,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 8);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
                     const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
                     self.loadVregToReg(inst.src2, r);
@@ -6262,11 +6262,13 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                if (inst.field_offset == 0) {
-                    self.emitPtrTrapN(ptr_reg, 8);
-                } else {
-                    self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
-                    self.emitPtrTrapN(11, 8);
+                if (!inst.unchecked_access) {
+                    if (inst.field_offset == 0) {
+                        self.emitPtrTrapN(ptr_reg, 8);
+                    } else {
+                        self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
+                        self.emitPtrTrapN(11, 8);
+                    }
                 }
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                 self.emitMemLoadDisp(dst_reg, ptr_reg, @intCast(inst.field_offset));
@@ -6277,11 +6279,13 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                if (inst.field_offset == 0) {
-                    self.emitPtrTrapN(ptr_reg, 8);
-                } else {
-                    self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
-                    self.emitPtrTrapN(11, 8);
+                if (!inst.unchecked_access) {
+                    if (inst.field_offset == 0) {
+                        self.emitPtrTrapN(ptr_reg, 8);
+                    } else {
+                        self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
+                        self.emitPtrTrapN(11, 8);
+                    }
                 }
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
                     const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
