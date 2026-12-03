@@ -1691,3 +1691,85 @@ bayt-özdeş, suite 231/0. `nv3_preopt_diag_step`'in dışa dönük imzası ve d
 korundu (yeni bcf varyantı ek fonksiyon); `Nv3EkHnbTrainer` yalnız
 `nv3_trainer_create` içinde kurulduğu için yeni alanlar tüm çağırıcılarda otomatik
 başlatılır (17 dosya `nv3_trainer_create` kullanır, hiçbiri struct'ı elle kurmaz).
+
+## Bölüm 14 — Proje geneli darboğaz denetimi (2026-12-03)
+
+### 14.1 İstek ve yöntem
+
+İstek: "Projedeki bütün darboğazları bul ve düzelt." Yöntem ölçüm-önce: production
+bounded 96MB koşusu progress-dosyası aşama zaman damgalarıyla enstrümante edildi
+(`ai/noema_v3/perf/run96p.py` (bu commit'te repoya alındı) — run96.py'nin stdin satır 5'ine "-" yerine gerçek yol veren
+kopyası + 0,2 s'de bir aşama geçişlerini damgalayan gözlemci; `nv3_ut_write_progress`
+salt yan-kanal I/O'dur, sayısallığa dokunmaz). Adım-içi ayrışma §11.2'den, full-mod
+duvarı R2-fast'ten (§13.5), tek-iş tepe belleği `RUSAGE_CHILDREN` ile ölçüldü.
+Enstrümante koşu aynı zamanda ÜÇÜNCÜ bağımsız bit-exact reproduksiyon oldu:
+`CKPT_SHA256_16=1f53dba8c03fb10c`, merged 3.16915 (§12.12/§13.9 ile aynı).
+
+### 14.2 Production yolu faz dekompozisyonu (bounded 96MB, wall 411,3 s)
+
+| faz | süre | pay | içerik |
+| --- | --- | --- | --- |
+| okuma + UTF-8 doğrulama (96MB) | 0,8 s | %0,2 | sorun değil |
+| graf inşası (`nv3_syn_build_from_utf8`) | 50,1 s | %12,2 | atom intern + bigram/trigram/4-gram + heapsort'lar (O(n log n) doğrulandı) |
+| nv3g kayıt + stream pack + shard-meta | 22,8 s | %5,5 | ~1,26 GB shard dosyası yazımı + geri okuyup sha256 |
+| **deep pass** (92 shard, 24.656 adım) | **305,6 s** | **%74,3** | 12,4 ms/adım: fwd/bwd ~%51 + apply ~%29 + shard yükleme/doğrulama ~%15-20 (§11.2 oranları) |
+| window pass + audit + kayıt kuyruğu | 32,0 s | %7,8 | 128 adım × 512B window (~250 ms/adım) + anti-verbatim audit + checkpoint; SAYISAL anlamlı (ckpt'ye girer) |
+
+Deep pass'in kendi içi (§11.2 + bu denetim): fwd/bwd ~156 s, apply ~89 s
+(NS ~%40 + eleman-bazlı ~%60), soa_load (shard başına tam unpack + doc-başı FNV
+doğrulaması, ~0,5 s × 92) ~46 s.
+
+### 14.3 Düzeltilen darboğazlar (ölçümlü)
+
+1. **Quadratic bias-correction pow terimi — commit `25e16c2` (bu denetim döngüsünün
+   büyük kazanımı).** Adım başına 24 naive O(adım) `nv3_pow_int` çağrısı → O(steps²).
+   Bit-exact artımlı cache ile O(1)/adım. Ölçülen: bounded 566,1→401,3 s (1,41×);
+   8MB full 27.688→5.113 s (**5,41×**); 96MB full extrapolasyonu ~45 gün→~17 saat.
+   Kalite bit-bit korundu (checkpoint hash'i aynı — §13.9 kanıt zinciri).
+2. **Test suite runner'ı: bellek kapısı + opt-in paralellik + deterministik
+   transkript (bu commit).** Ayrıntı ve dürüst sonuç §14.4'te.
+
+### 14.4 Test suite: paralelleştirme DENENDİ, ÖLÇÜLDÜ, varsayılan reddedildi
+
+Sıralı duvar 630 s (231 iş × ~2,7 s; iş başına zig derlemesi baskın). İki paralel
+deneme (jobs=2) yapıldı ve İKİSİ DE bu host'u thrash'e soktu: MemAvailable 28-85
+MB'a düştü (swap yok), basit `ps`/`pkill` bile dakikalarca yanıtsız kaldı; koşular
+öldürülüp denetim sıfırlandı. Kök neden ölçüldü: **TEK bir noema `lir run` işi
+~1,8 GB tepe RSS kullanıyor** (import grafiğinin zig derlemesi) — 3,9 GB host'ta
+iki ağır derleme ASLA örtüşemez; başlatma-anı bellek kapısı yarışı kapatmıyor
+çünkü ayak izi başlatmadan SONRA ~1 s içinde büyüyor.
+
+Sevkedilen çözüm (`ai/run_tests.py`): (a) iş havuzu + `LIR_TEST_JOBS` (varsayılan
+**1** — bu host'un ölçülü gerçeği; ≥8 GB host'larda 2 önerilir), (b) her iş
+başlatmadan önce `/proc/meminfo` MemAvailable kapısı (`LIR_TEST_MIN_MB`, varsayılan
+2560 MB = 1,8 GB tek-iş tepesi + baş payı; 300 s failsafe), (c) transkript
+DETERMİNİSTİK: sonuçlar bitiş sırasıyla değil keşif sırasıyla yazdırılır (paralel
+koşuda da transkript sıralı koşuyla aynı), (d) `.expected`/`// backends:`/`// opt:`/
+`// max-steps:` semantiği aynen korundu. Doğrulama: jobs=1 ile **231/0**, duvar
+615,6 s (sıralı taban çizgi 630 s — runner değişikliği davranış değiştirmez).
+
+Suite duvarının GERÇEK düzeltmesi runner'da değil derleyicide: her iş aynı import
+grafini yeniden derliyor — `lir`'ye derleme önbelleği (content-hash'li) iş başına
+~1-2 s'yi ~0'a indirir. Derleyici projesi; oturum kapsamı dışında, dürüstçe not.
+
+### 14.5 Denetlenip BİLEREK değiştirilmeyenler (gerekçeli)
+
+| bileşen | ölçülen maliyet | hüküm |
+| --- | --- | --- |
+| deep fwd/bwd | bounded ~156 s; full-modda baskın | Üretilmiş kodun skaler f64 verimi. Derleyicide zaten iki optimizasyon var: fused softmax-CE (`perf/softmax_ce_fusion.lir`, FUSE_MISMATCH=0 pinli) ve f64 xmm register cache (`perf/fp_xmm_cache.lir`, FPX_MISMATCH=0 pinli). Sonraki kaldıraç codegen otomatik-vektörizasyonu: proje ölçeği + "stale GPR home" riski fp_xmm_cache belgesinde kayıtlı. Bit-exact disiplini kernel algoritma değişikliğini yasaklar. |
+| deep apply | ~89 s / 3,9 ms/adım | NS gram + eleman-bazlı Adam ≈ içkin skaler flops (~3M flops/adım doğrulandı). Dilim-başı yinelemeli `all_finite` taraması ~0,3 s — ihmal; guard fail-closed politika, sökülemez. |
+| graf inşası | 50,1 s | Quadratic hotspot YOK (sortlar heapsort O(n log n), kod doğrulandı); token-başı skaler hat (intern + 3 n-gram geçişi). Radix-sort takası çıktı-özdeş olurdu ama tahmini kazanç bounded duvarının ≤%5'i — risk/değer oranı kötü. |
+| pack + shard-meta | 22,8 s | fnv1a64'ın pack'te (dmh) ve write'ta (ck) AYNI baytlar için iki kez hesaplanması ~0,6 s — `nv3_soa_write` jenerik çağırıcılara hizmet ettiği için alan-anlamı değişikliği riski > kazanç. One-shot `@sha256` geri-okuması ~10 s — düzeltme incremental digest builtin'i gerektirir (§4'te zaten izleniyor). |
+| soa_load tam-shard doğrulaması | ~46 s (bounded) | Bilerek fail-closed: manifest + doc-başı FNV her yükleyişte. Bütçe-öneki doğrulamaya gevşetmek bozulma davranışını değiştirir — politika kararı, darboğaz değil. |
+| window/audit kuyruğu | 32,0 s | Sayısal anlamlı (quick pass ckpt'ye girer, npg_steps 24784=24656+128); kaldırılamaz. |
+| server (`apps/noema-chat`) | — | Mimarî: 600 s senkron kontrat. Bounded sığar (411 s < 465 s deadline guard < 600 s); full-mod async job ister (§13.7 önerisi geçerli). Server'da yanıt cache'i, önceden-derleme ve timeout'lar zaten var. |
+| chunk büyütme (full-mod duvarını ~4× indirir) | — | Sayısallık DEĞİŞİR (daha az optimizer adımı; §7: adım sayısı kaliteyi belirler). Kalite A/B kampanyasız yasak; 8MB A/B harness'ın temsilsizliği §11.3'te kanıtlı. |
+| bellek | bounded 626 MB, full-8MB 767 MB, tek test derlemesi 1,8 GB | Host kısıtı RAM (3,9 GB, swap 0); disk bol (18 GB boş). Eğitim tarafı rahat, derleyici tarafı sınırda. |
+
+### 14.6 Sonuç
+
+Bu döngüde düzeltilen: quadratic pow terimi (full-mod 5,41×, bounded 1,41×, kalite
+bit-bit aynı) ve suite runner (bellek kapısı + deterministik paralel altyapı +
+dürüst varsayılan). Kalan en büyük kaldıraç LIR derleyicisinde (vektörizasyon +
+derleme önbelleği) — ikisi de kendi validasyon kampanyasını gerektiren projeler;
+"Ölçmeden İddia Yok" gereği bu denetim hiçbirini ölçüm kanıtı olmadan uygulamadı.
