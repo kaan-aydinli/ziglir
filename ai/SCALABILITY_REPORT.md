@@ -2113,3 +2113,107 @@ PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
 # erişim sayımı: LIR_OPTDBG_CHECKS=1 ./zig-out/bin/lir build ... 2>&1 | grep CHKDBG
 # hoist özeti:   LIR_OPTDBG_HOIST=1 ... 2>&1 | grep HOISTDBG
 ```
+
+## Bölüm 18 — Layer 2 denemesi: base-başına span guard neden production'da sound değil (2026-12-03)
+
+§17.7'nin kapsamladığı Layer 2 (proven base başına tek `bounds_hoist_guard`,
+sonra o base'deki field/deref probe'larını elide et) **denendi, ölçüldü ve
+production için sound bulunmadı.** Bu bölüm negatif sonucu ve tam olarak neden
+başarısız olduğunu kaydeder — ki tekrar denenmesin.
+
+### 18.1 İlk deneme: parametre base'leri (SOUND DEĞİL — false-trap)
+
+İlk sürüm "proven base" olarak **parametre pointer'larını** aldı (param_ptr
+slot'unun `load_local`'ı): bir struct/pointer param'nin tüm çağrı boyunca geçerli
+bir bölge pointer'ı olduğu varsayıldı, guard param load'un hemen sonrasına
+kondu. mem_bisect'te 119 guard / 707 elision üretti, binary −%18, fwd_whole
+**1.15x** hızlandı — ama **`mode 3`/`mode 4` (apply_grads yolu) SIGILL (ud2)
+ile çöktü.**
+
+Bisect (fi bazında atlama) suçluyu `nv3_trainer_apply_grads_tele`'ye indirdi.
+İmza: `(tr: Nv3EkHnbTrainer, lr: f64, max_grad_norm: f64, tele: *f64)`. İki
+guard konmuştu: `tr` (slot 1, maxoff=136) ve **`tele` (slot 4, maxoff=8)**.
+Kaynakta `tele` bir **raw `*f64` pointer** ve **koşullu** dereference ediliyor:
+
+```
+if tele != (0 as *f64) { tele[0]=0.0; tele[1]=1.0; ... }
+```
+
+İki ölümcül kusur:
+1. **Koşulsuz guard vs koşullu erişim.** Per-access probe yalnız erişim
+   koşunca (yani `tele != 0` içinde) çalışır. Guard'ı param load'da
+   **koşulsuz** koydum → `tele` NULL geçtiğinde (mode 4 sentetik çağrısı)
+   guard `[0, 8)` aralığını doğrulamaya çalışıp trap ediyor.
+2. **Raw pointer'dda dinamik boyut.** `tele[i]` sabit-indeks erişimleri
+   `field_store(tele, i*8)`'e düşüyor — struct field'dan **ayırt edilemez**.
+   `maxoff` fonksiyondaki statik maksimum ofset; runtime'da `tele` daha küçük
+   bir buffer'a işaret edebilir (veya yüksek ofsetli erişimler bir uzunluk
+   param'sinin arkasında koşullu olabilir). Statik maxoff ile span guard,
+   per-access check'in kabul edeceğini reddediyor.
+
+`tr` (struct param, sabit tip boyu, asla NULL değil) sound'du; ama IR'de
+`param_ptr_mask` yalnız "pointer-like" diyor, **struct vs raw-pointer
+ayırmıyor** — ikisi de aynı şekilde field op'larla erişiliyor. Güvenli olanı
+güvensizden ayıracak bilgi IR'de yok.
+
+### 18.2 Sound pivot: yalnız lokal taze struct alloc'lar (sound ama KAZANÇ YOK)
+
+Param base'ler tamamen bırakıldı; base kümesi **yalnız `call_malloc`+`struct_alloc`
+dest'leri** (lokal taze struct literal'ler) ile sınırlandı. Bunlar tanımlarında
+**koşulsuz geçerli**: non-null, tek allocation = tek chunk, sabit boy; guard
+asla false-trap etmez ve `maxoff ≤ struct_size`. Koşullu erişim sorunu da yok
+(taze alloc her zaman geçerli). Ayrıca `call_free`'ye giden veya çok-def'li
+vreg'ler dışlandı.
+
+Sonuç (mb_n17): **48 guard / 461 elision**, binary −%12, ve **tüm modlar
+EXIT=0** (crash gitti). Ama **fwd hot path'ine hiç dokunmuyor**:
+
+| fonksiyon | checked | unchecked |
+| --- | --- | --- |
+| nv3_ek_hnb_fwd_bwd_acc | 103 | 21 |
+| nv3_ek_hnb_top_fwd_bwd | 89 | **0** |
+| nv3_ek_hnb_level_run | 83 | **0** |
+| nv3_ek_hnb_embed_conv_fwd / _bwd | 31 / 44 | **0 / 0** |
+| nv3_ek_hnb_rev_seq_fwd_bwd | 52 | **0** |
+| nv3_trainer_apply_grads_tele | 138 | **0** |
+
+Timing: **fwd_whole 0.988x (−%1,2), full_step 0.992x (−%0,8)** — yani guard
+call overhead'i, hot path'te kaldırılan check olmadığı için **hafif
+pessimizasyon**. 461 elision soğuk fonksiyonlarda (main, save/load, generate);
+fwd kernel'lerinin field erişimleri **param base'lerde** (`m`, `batch`, `tr`),
+lokal struct literal'de değil.
+
+### 18.3 Neden dedup de kurtarmaz
+
+`dedupAccessChecks` (adres başına bir check) field/deref'lere genişletilse bile
+fwd'de işe yaramaz: anchor'ları **her store ve her call**'da sıfırlıyor
+(`if (ak.is_store) an_n=0`; `!isCheckTransparentOp → an_n=0`), fwd kernel'leri
+ise store + alt-kernel çağrısıyla yoğun — iki aynı-adres check arasında anchor
+hayatta kalmıyor. Ayrıca aynı base'in farklı ofsetleri farklı adresler; span
+kanıtı olmadan dedup edilemez.
+
+### 18.4 Sonuç ve sound gelecek yolu
+
+**Production fwd yolundaki bounds-check maliyeti (~%35-50, §17.5 tavanı) mevcut
+IR bilgisiyle sound şekilde kaldırılamaz.** Erişimler parametre base'lerde;
+param'ler NULL/koşullu/dinamik-boyutlu olabiliyor; per-access check'ler
+koşullu, tek dominatör guard koşulsuz. Layer 1 (§17.6, native flag'e uyuyor)
+doğru ve inert kalıyor — sound bir Layer 2'nin ön koşulu olarak commit'li.
+
+**2x'i sound yakalamanın tek yolu:** sema'nın bilinen **parametre tip
+bilgisini IR'ye taşımak** — `param_ptr_mask`'a ek bir "struct-typed param"
+maskesi (raw-pointer'dan ayırt). Struct param'ler (ör. `m: Nv3EkHnbModel`,
+`tr: Nv3EkHnbTrainer`) her zaman geçerli, sabit boy, NULL değil → span guard
+sound. Raw-pointer param'ler (`tele: *f64`) checked kalmalı. Bu, sema → IRGen →
+`IRFn` → opt geçişi gerektiren çok-dosyalı bir değişiklik; kendi başına,
+ayrıca doğrulanması gereken bir iş. Bu bölümde denenen kestirme (param tip
+bilgisi olmadan param base'leri guard'lamak) **ölçüldü ve reddedildi**.
+
+### 18.5 Tekrar üretim (deneme; repo'da YOK — §18.1/18.2 kodu revert edildi)
+
+```
+# guard ekleme + elision, fi-bazında bisect, NOELIDE/PROVENDBG kapıları geçiciydi.
+# Tree şu an 66badda (Layer 1 only); Layer 2 kodu commit edilmedi.
+# sound pivot ölçümü: LIR_OPTDBG_PROVEN=1 ... 2>&1 | grep PROVENDBG  -> 48/461
+# fwd_whole 0.988x, full_step 0.992x (pessimizasyon) -> sevk edilmedi
+```
