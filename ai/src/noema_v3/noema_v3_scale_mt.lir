@@ -257,7 +257,8 @@ fn nv3_dp_worker_main(job_raw: *u8) -> i64 {
     let m = Nv3EkHnbModel {
         cfg: Nv3EkHnbConfig {
             d_model: d_model, d_k: d_k, d_h: d_h, conv_k: conv_k,
-            coarse_ckpt: coarse_ckpt, fine_ckpt: fine_ckpt, use_fp32_ckpt: use_fp32
+            coarse_ckpt: coarse_ckpt, fine_ckpt: fine_ckpt, use_fp32_ckpt: use_fp32,
+        n_levels: NV3_DEFAULT_N_LEVELS
         },
         total_params: total_params,
         step_count: step_cnt,
@@ -386,7 +387,8 @@ fn nv3_mt_verify_worker_determinism(
 ) -> i64 {
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: d_model, d_k: d_k, d_h: d_h, conv_k: 4,
-        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 0, seed: seed
+        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 0, seed: seed,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let cfg9 = @malloc(72) as *i64
     cfg9[0] = tr.d_model cfg9[1] = tr.d_k cfg9[2] = tr.d_h cfg9[3] = tr.conv_k
@@ -450,7 +452,8 @@ fn nv3_mt_train_multishard_npg(
 
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: d_model, d_k: d_k, d_h: d_h, conv_k: 4,
-        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 1, seed: seed
+        coarse_ckpt: 8, fine_ckpt: 4, use_fp32_ckpt: 1, seed: seed,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     let cfg9 = @malloc(72) as *i64
     let totals = @malloc(40) as *f64

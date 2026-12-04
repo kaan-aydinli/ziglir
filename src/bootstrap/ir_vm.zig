@@ -26,6 +26,29 @@ const FN_TAG: u64 = 0xC000_0000;
 
 const MAX_CALL_DEPTH: u32 = 2048;
 
+/// Deterministic instruction budget for one VM run. Non-zero by design: a VM
+/// without a step limit runs `while true {}` forever (host DoS), and the old
+/// `max_steps = 0` default silently meant "no limit" because the (missing)
+/// check compared against zero. Callers may lower it; raising it to 0 is
+/// normalized back to the default in `run()` so the limit can never be
+/// disabled by accident.
+pub const DEFAULT_MAX_STEPS: u64 = 1_000_000_000;
+
+/// Wall-clock budget for one VM run. The step limit catches tight guest
+/// loops; this catches a run that stalls in blocking syscalls or guest
+/// thread waits without executing instructions. Checked every 4096 steps
+/// so the clock read is amortized to noise. 0 is normalized to the default
+/// in `run()` — the budget cannot be disabled.
+pub const DEFAULT_MAX_WALL_MS: u64 = 300_000;
+
+/// Per-run VM budgets. Both defaults are non-zero; passing 0 for either is
+/// normalized back to the default inside `run()` (a zero budget must never
+/// silently mean "unlimited").
+pub const ExecOptions = struct {
+    max_steps: u64 = DEFAULT_MAX_STEPS,
+    max_wall_ms: u64 = DEFAULT_MAX_WALL_MS,
+};
+
 pub const VMError = error{
     MissingMain,
     InvalidFunction,
@@ -33,10 +56,24 @@ pub const VMError = error{
     StackOverflow,
     MemoryFault,
     OutOfMemory,
+    StepLimitExceeded,
+    WallTimeExceeded,
     Exit,
 };
 
 pub const VMResult = struct {
+    /// Why a run was cut short, so callers (CLI, REPL, differential tests)
+    /// can name the failure instead of showing a bare exit code.
+    pub const TrapKind = enum {
+        none,
+        trap,
+        memory_fault,
+        stack_overflow,
+        step_limit,
+        wall_time,
+        other,
+    };
+
     exit_code: i64 = 0,
     /// Instructions actually executed. The only cost number this compiler
     /// reports, because it is the only one it can measure.
@@ -44,6 +81,7 @@ pub const VMResult = struct {
     stdout: []u8 = &[_]u8{},
     stderr: []u8 = &[_]u8{},
     trapped: bool = false,
+    trap_kind: TrapKind = .none,
 
     pub fn deinit(self: *VMResult, alloc: std.mem.Allocator) void {
         if (self.stdout.len > 0) alloc.free(self.stdout);
@@ -129,6 +167,19 @@ pub const VMState = struct {
     // Instructions executed so far (deterministic: no wall-clock involved)
     steps: u64 = 0,
 
+    // Instruction budget; see DEFAULT_MAX_STEPS. Never 0 while running.
+    max_steps: u64 = DEFAULT_MAX_STEPS,
+
+    // Wall-clock budget; see DEFAULT_MAX_WALL_MS. Never 0 while running.
+    max_wall_ms: u64 = DEFAULT_MAX_WALL_MS,
+
+    // Per-process CSPRNG key for heap redzone canaries. The cookie alone is a
+    // public compile-time constant, so keying it keeps the stored canary
+    // unpredictable to anything that can guess COOKIE. Not observable through
+    // the guest ISA (canary bytes live past the allocation's checked extent),
+    // so differential-test determinism of visible behaviour is preserved.
+    heap_canary_key: u64 = 0,
+
     // Program arguments
     prog_args: []const []const u8 = &[_][]const u8{},
 
@@ -151,6 +202,7 @@ pub const VMState = struct {
             .module = module,
             .source = source,
             .start_ns = std.time.nanoTimestamp(),
+            .heap_canary_key = util.randomU64(),
         };
         for (module.fns[0..module.fn_count]) |*mf| {
             for (mf.blocks[0..mf.block_count]) |*mb| {
@@ -264,6 +316,8 @@ pub const VMState = struct {
         return null;
     }
 
+    /// Public domain tag; the actual secrecy comes from `heap_canary_key`
+    /// (CSPRNG, per VMState). Canary word = heap_canary_key ^ COOKIE ^ size.
     pub const CANARY_COOKIE: u64 = 0xA55A5AA5C33C3CC3;
 
     pub fn allocHeap(self: *VMState, req_size: i64) VMError!u64 {
@@ -273,7 +327,7 @@ pub const VMState = struct {
         const buf = self.alloc.alloc(u8, total) catch return error.OutOfMemory;
         @memset(buf, 0);
         std.mem.writeInt(u64, buf[0..8], sz, .little);
-        std.mem.writeInt(u64, buf[8 + sz .. 16 + sz][0..8], CANARY_COOKIE ^ @as(u64, sz), .little);
+        std.mem.writeInt(u64, buf[8 + sz .. 16 + sz][0..8], self.heap_canary_key ^ CANARY_COOKIE ^ @as(u64, sz), .little);
         self.mem_lock.lock();
         defer self.mem_lock.unlock();
         if (self.next_heap_addr + @as(u64, total) >= ARRAY_TAG) {
@@ -317,7 +371,7 @@ pub const VMState = struct {
                 const sz: usize = @intCast(std.mem.readInt(u64, ha.data[0..8], .little));
                 if (ha.data.len >= 16 + sz) {
                     const got_canary = std.mem.readInt(u64, ha.data[8 + sz .. 16 + sz][0..8], .little);
-                    if (got_canary != (CANARY_COOKIE ^ @as(u64, sz))) return error.MemoryFault; // heap overflow canary smashed!
+                    if (got_canary != (self.heap_canary_key ^ CANARY_COOKIE ^ @as(u64, sz))) return error.MemoryFault; // heap overflow canary smashed!
                 }
                 @memset(ha.data, 0); // zero-wipe on free
                 ha.freed = true;
@@ -459,6 +513,9 @@ pub const VMState = struct {
     }
 
     pub fn run(self: *VMState) VMError!i64 {
+        // 0 would disable the guards; the limits are not optional.
+        if (self.max_steps == 0) self.max_steps = DEFAULT_MAX_STEPS;
+        if (self.max_wall_ms == 0) self.max_wall_ms = DEFAULT_MAX_WALL_MS;
         const main_fi = self.findFn("main") orelse return error.MissingMain;
         const res = self.callFn(main_fi, &[_]u64{}, 0) catch |err| {
             if (err == error.Exit) return self.exit_code;
@@ -552,6 +609,12 @@ pub const VMState = struct {
             while (ii < blk.inst_count) : (ii += 1) {
                 const inst = blk.insts[ii];
                 self.steps += 1;
+                if (self.steps >= self.max_steps) return error.StepLimitExceeded;
+                if (self.steps & 0xFFF == 0) {
+                    const elapsed_ns = std.time.nanoTimestamp() - self.start_ns;
+                    const elapsed_ms: u64 = if (elapsed_ns <= 0) 0 else @intCast(@min(@divTrunc(elapsed_ns, std.time.ns_per_ms), std.math.maxInt(u64)));
+                    if (elapsed_ms >= self.max_wall_ms) return error.WallTimeExceeded;
+                }
                 switch (inst.op) {
                     .nop, .struct_decl, .module_import, .phi => {},
                     .const_int => vregs[inst.dest] = @bitCast(inst.imm),
@@ -817,12 +880,18 @@ pub const VMState = struct {
             .call_write_byte => try self.writeU8(vregs[inst.args[0]], @truncate(vregs[inst.args[1]])),
             .call_read_u32 => vregs[inst.dest] = try self.readU32(vregs[inst.args[0]]),
             .call_write_u32 => try self.writeU32(vregs[inst.args[0]], @truncate(vregs[inst.args[1]])),
-            // bounds_hoist_guard: the native backend emits one range test here
-            // and then runs the loop body unchecked. The VM keeps its normal
-            // per-access checks, so the guard is a no-op — but it must still
-            // validate the base pointer, because a native run would trap here.
+            // bounds_hoist_guard: the native backend proves here that
+            // [start, start+len) lies inside one live chunk, and then runs the
+            // loop's accesses unchecked. The VM keeps its own per-access
+            // checks, so the guard is redundant for it — but it must still
+            // reproduce the trap a native run would raise, so the two backends
+            // stay differentially equivalent. A negative length traps, exactly
+            // as __lir_chk_ptr_n does.
             .bounds_hoist_guard => {
-                _ = try self.resolveSlice(vregs[inst.args[0]], 1, false);
+                const len_i: i64 = if (inst.arg_count >= 2) @bitCast(vregs[inst.args[1]]) else inst.imm;
+                if (len_i < 0) return error.Trap;
+                const len: usize = @intCast(len_i);
+                _ = try self.resolveSlice(vregs[inst.args[0]], len, false);
             },
             .call_read_u64 => vregs[inst.dest] = try self.readU64(vregs[inst.args[0]]),
             .call_write_u64 => try self.writeU64(vregs[inst.args[0]], vregs[inst.args[1]]),
@@ -845,6 +914,19 @@ pub const VMState = struct {
                     @memset(dst, @truncate(vregs[inst.args[1]]));
                 }
                 if (inst.dest != 0) vregs[inst.dest] = vregs[inst.args[0]];
+            },
+            .call_sha256 => {
+                // @sha256(data, len, out): out[0..32] = SHA-256(data[0..len]).
+                const n_i: i64 = @bitCast(vregs[inst.args[1]]);
+                if (n_i < 0) return error.Trap;
+                const n: usize = @intCast(n_i);
+                const data = try self.resolveSlice(vregs[inst.args[0]], n, false);
+                const out = try self.resolveSlice(vregs[inst.args[2]], 32, true);
+                var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+                hasher.update(data);
+                var digest: [32]u8 = undefined;
+                hasher.final(&digest);
+                @memcpy(out[0..32], digest[0..]);
             },
             .call_secure_zero => {
                 const n_i: i64 = @bitCast(vregs[inst.args[1]]);
@@ -1438,6 +1520,84 @@ pub const VMState = struct {
                     vregs[inst.dest] = @bitCast(@as(i64, -9));
                 }
             },
+            .call_pread => {
+                const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
+                const n_i: i64 = @bitCast(vregs[inst.args[2]]);
+                const off_i: i64 = @bitCast(vregs[inst.args[3]]);
+                if (n_i < 0 or off_i < 0) return error.Trap;
+                if (fd_i < 0 or @as(usize, @intCast(fd_i)) >= self.files.items.len or self.files.items[@intCast(fd_i)] == null) {
+                    vregs[inst.dest] = @bitCast(@as(i64, -9)); // -EBADF (fd 0/1/2 are non-seekable pipes)
+                    return;
+                }
+                if (n_i == 0) {
+                    vregs[inst.dest] = 0;
+                    return;
+                }
+                const dst = try self.resolveSlice(vregs[inst.args[1]], @intCast(n_i), true);
+                const f = self.files.items[@intCast(fd_i)].?;
+                const n = f.pread(dst, @intCast(off_i)) catch {
+                    vregs[inst.dest] = @bitCast(@as(i64, -5)); // -EIO
+                    return;
+                };
+                vregs[inst.dest] = @intCast(n);
+            },
+            .call_pwrite => {
+                const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
+                const n_i: i64 = @bitCast(vregs[inst.args[2]]);
+                const off_i: i64 = @bitCast(vregs[inst.args[3]]);
+                if (n_i < 0 or off_i < 0) return error.Trap;
+                if (fd_i < 0 or @as(usize, @intCast(fd_i)) >= self.files.items.len or self.files.items[@intCast(fd_i)] == null) {
+                    vregs[inst.dest] = @bitCast(@as(i64, -9));
+                    return;
+                }
+                if (n_i == 0) {
+                    vregs[inst.dest] = 0;
+                    return;
+                }
+                const src = try self.resolveSlice(vregs[inst.args[1]], @intCast(n_i), false);
+                const f = self.files.items[@intCast(fd_i)].?;
+                const n = f.pwrite(src, @intCast(off_i)) catch {
+                    vregs[inst.dest] = @bitCast(@as(i64, -5));
+                    return;
+                };
+                vregs[inst.dest] = @intCast(n);
+            },
+            .call_lseek => {
+                const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
+                const off_i: i64 = @bitCast(vregs[inst.args[1]]);
+                const whence_i: i64 = @bitCast(vregs[inst.args[2]]);
+                if (fd_i < 0 or @as(usize, @intCast(fd_i)) >= self.files.items.len or self.files.items[@intCast(fd_i)] == null) {
+                    vregs[inst.dest] = @bitCast(@as(i64, -9));
+                    return;
+                }
+                const f = self.files.items[@intCast(fd_i)].?;
+                if (whence_i == 0) { // SEEK_SET
+                    if (off_i < 0) return error.Trap;
+                    f.seekTo(@intCast(off_i)) catch {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    };
+                } else if (whence_i == 1) { // SEEK_CUR
+                    f.seekBy(off_i) catch {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    };
+                } else if (whence_i == 2) { // SEEK_END (off = distance before end, Zig semantics)
+                    if (off_i < 0) return error.Trap;
+                    f.seekFromEnd(@intCast(off_i)) catch {
+                        vregs[inst.dest] = @bitCast(@as(i64, -22));
+                        return;
+                    };
+                } else {
+                    vregs[inst.dest] = @bitCast(@as(i64, -22)); // -EINVAL
+                    return;
+                }
+                const pos = f.getPos() catch {
+                    vregs[inst.dest] = @bitCast(@as(i64, -22));
+                    return;
+                };
+                vregs[inst.dest] = @intCast(pos);
+            },
             .call_close => {
                 const fd_i: i64 = @bitCast(vregs[inst.args[0]]);
                 if (fd_i >= 3 and @as(usize, @intCast(fd_i)) < self.files.items.len) {
@@ -1572,11 +1732,14 @@ pub fn execute(
     source: []const u8,
     prog_args: []const []const u8,
     capture_io: bool,
+    opts: ExecOptions,
 ) !VMResult {
     const vm = try VMState.init(alloc, module, source);
     defer vm.deinit();
     vm.prog_args = prog_args;
     vm.capture_io = capture_io;
+    vm.max_steps = opts.max_steps;
+    vm.max_wall_ms = opts.max_wall_ms;
     var result = VMResult{};
     if (vm.run()) |code| {
         result.exit_code = code;
@@ -1584,7 +1747,17 @@ pub fn execute(
         result.trapped = true;
         result.exit_code = switch (err) {
             error.Trap, error.MemoryFault, error.StackOverflow => 132,
+            // 124: the conventional "timed out" exit code (cf. timeout(1)).
+            error.StepLimitExceeded, error.WallTimeExceeded => 124,
             else => 1,
+        };
+        result.trap_kind = switch (err) {
+            error.Trap => .trap,
+            error.MemoryFault => .memory_fault,
+            error.StackOverflow => .stack_overflow,
+            error.StepLimitExceeded => .step_limit,
+            error.WallTimeExceeded => .wall_time,
+            else => .other,
         };
     }
     result.steps = vm.steps;

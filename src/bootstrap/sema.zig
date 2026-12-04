@@ -356,12 +356,16 @@ pub const builtins = [_]BuiltinSpec{
     .{ .name = "@free", .min_args = 1, .max_args = 1, .ret = .void },
     .{ .name = "@memcpy", .min_args = 3, .max_args = 3, .ret = .ptr },
     .{ .name = "@memset", .min_args = 3, .max_args = 3, .ret = .ptr },
+    .{ .name = "@sha256", .min_args = 3, .max_args = 3, .ret = .void },
     .{ .name = "@ptr_add", .min_args = 2, .max_args = 2, .ret = .ptr },
     .{ .name = "@read_byte", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
     .{ .name = "@write_byte", .min_args = 2, .max_args = 2, .ret = .void },
     .{ .name = "@open", .min_args = 2, .max_args = 3, .ret = SemaType.i64_t },
     .{ .name = "@read", .min_args = 3, .max_args = 3, .ret = SemaType.i64_t },
     .{ .name = "@write", .min_args = 3, .max_args = 3, .ret = SemaType.i64_t },
+    .{ .name = "@pread", .min_args = 4, .max_args = 4, .ret = SemaType.i64_t },
+    .{ .name = "@pwrite", .min_args = 4, .max_args = 4, .ret = SemaType.i64_t },
+    .{ .name = "@lseek", .min_args = 3, .max_args = 3, .ret = SemaType.i64_t },
     .{ .name = "@close", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
     .{ .name = "@unlink", .min_args = 1, .max_args = 1, .ret = SemaType.i64_t },
     .{ .name = "@mkdir", .min_args = 2, .max_args = 2, .ret = SemaType.i64_t },
@@ -2213,6 +2217,10 @@ pub const Sema = struct {
             const pname = self.text(p);
             const pty: SemaType = if (pidx < sig.param_count) sig.param_types[pidx] else SemaType.i64_t;
             const pmut: bool = if (pidx < sig.param_count) sig.param_is_mut[pidx] else false;
+            // Record the declared type on the param node itself so IRGen can
+            // build IRFn.param_ptr_mask (scalar parameters never seed the
+            // retention analysis in ir_opt.zig).
+            if (p < MAX_AST_NODES) self.info.node_types[p] = pty;
             self.addVar(pname, pty, pmut, pn.source_id, pn.line, pn.col);
             if (self.var_count > 0) {
                 self.vars[self.var_count - 1].is_param = true;

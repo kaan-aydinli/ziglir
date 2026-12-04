@@ -35,7 +35,8 @@ fn main() -> i64 {
     // 2) Continue preconditioned training (+12 steps) into candidate NPG-v3
     let tr = nv3_trainer_create(Nv3TrainerCfg {
         d_model: NV3_P6_D_MODEL, d_k: NV3_P6_D_K, d_h: NV3_P6_D_H, conv_k: NV3_P6_CONV_K,
-        coarse_ckpt: NV3_P6_COARSE_CKPT, fine_ckpt: NV3_P6_FINE_CKPT, use_fp32_ckpt: 1, seed: 20261125
+        coarse_ckpt: NV3_P6_COARSE_CKPT, fine_ckpt: NV3_P6_FINE_CKPT, use_fp32_ckpt: 1, seed: 20261125,
+        n_levels: NV3_DEFAULT_N_LEVELS
     })
     if nv3_trainer_load_npg(tr, base_ckpt) != 1 {
         nv3_trainer_free(tr)

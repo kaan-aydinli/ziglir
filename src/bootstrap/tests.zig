@@ -31,6 +31,18 @@ fn compileSourceWithOpt(source: []const u8, opt_level: main.OptLevel) ![]u8 {
     return try std.testing.allocator.dupe(u8, output);
 }
 
+/// Compile with an explicit CPU mode so a test can compare the host-specific
+/// instruction selection against the portable baseline byte for byte in output.
+fn compileSourceCpuMode(source: []const u8, opt_level: main.OptLevel, cpu_mode: main.Backend.CpuMode) ![]u8 {
+    var compiler = main.Compiler.initWithOpts(source, "<test>", opt_level);
+    compiler.quiet = true;
+    compiler.cpu_mode = cpu_mode;
+    const output = try compiler.compile();
+    defer std.heap.page_allocator.free(output);
+
+    return try std.testing.allocator.dupe(u8, output);
+}
+
 fn runElfCapture(allocator: std.mem.Allocator, elf: []const u8, name_suffix: []const u8) !struct { exit_code: u8, stdout: []u8 } {
     var path_buf: [128]u8 = undefined;
     const tmp_path = try std.fmt.bufPrint(&path_buf, "/tmp/lir_test_{d}_{s}", .{ std.os.linux.getpid(), name_suffix });
@@ -802,6 +814,320 @@ test "IR verifier rejects stack frames above backend safety limit" {
     try std.testing.expectError(error.StackFrameTooLarge, ir_verify.verify(module, "fn"));
 }
 
+// ── Regression tests for docs/CRITICAL_ISSUES_6.md issue #6 ────────────────
+// Hand-built IR modules for the value-flow bug classes that caused the six
+// wrong-answer bugs of 2026-11 (docs/STATUS.md:84-88):
+//   A: same-block use before def,
+//   B: use in a merge block whose only def does not dominate it,
+//   C: phi whose predecessor list does not match the real CFG preds.
+// Before the verifier hardening all three passed verify(), and module B
+// executed in the VM as a silent wrong answer (0 from a zero-initialised
+// vreg). Each must now be rejected with a precise error, and well-formed
+// SSA / post-SSA modules must still be accepted.
+
+fn pocModuleA() !*ir_mod.IRModule {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    errdefer std.testing.allocator.destroy(module);
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    const f = &module.fns[0];
+    f.vreg_count = 3;
+    f.block_count = 1;
+    f.blocks[0].label = 0;
+    f.blocks[0].inst_count = 3;
+    f.blocks[0].insts[0] = .{ .op = .copy, .dest = 2, .src1 = 1 }; // uses v1 BEFORE its def
+    f.blocks[0].insts[1] = .{ .op = .const_int, .dest = 1, .imm = 5 };
+    f.blocks[0].insts[2] = .{ .op = .ret, .src1 = 2 };
+    return module;
+}
+
+fn pocModuleB(take_defined_path: bool) !*ir_mod.IRModule {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    errdefer std.testing.allocator.destroy(module);
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    const f = &module.fns[0];
+    f.vreg_count = 3;
+    f.block_count = 4;
+    // B0: v1 = 1|0; if v1 goto B1 else B2
+    f.blocks[0].inst_count = 2;
+    f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = @intFromBool(take_defined_path) };
+    f.blocks[0].insts[1] = .{ .op = .cond_jump, .src1 = 1, .target_block = 1, .alt_block = 2 };
+    // B1: v2 = 10; goto B3
+    f.blocks[1].inst_count = 2;
+    f.blocks[1].insts[0] = .{ .op = .const_int, .dest = 2, .imm = 10 };
+    f.blocks[1].insts[1] = .{ .op = .jump, .target_block = 3 };
+    // B2: goto B3 (v2 NEVER defined on this path)
+    f.blocks[2].inst_count = 1;
+    f.blocks[2].insts[0] = .{ .op = .jump, .target_block = 3 };
+    // B3: return v2 — v2's only def (B1) does not dominate B3
+    f.blocks[3].inst_count = 1;
+    f.blocks[3].insts[0] = .{ .op = .ret, .src1 = 2 };
+    return module;
+}
+
+fn pocModuleC() !*ir_mod.IRModule {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    errdefer std.testing.allocator.destroy(module);
+    module.init();
+    module.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+    const f = &module.fns[0];
+    f.vreg_count = 4;
+    f.block_count = 3;
+    // B0: v1 = 1; if v1 goto B1 else B2  → preds(B2) = {B0, B1}
+    f.blocks[0].inst_count = 2;
+    f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = 0 };
+    f.blocks[0].insts[1] = .{ .op = .cond_jump, .src1 = 1, .target_block = 1, .alt_block = 2 };
+    // B1: goto B2
+    f.blocks[1].inst_count = 1;
+    f.blocks[1].insts[0] = .{ .op = .jump, .target_block = 2 };
+    // B2: v3 = phi(v1 from B0) — MISSING the B1 entry entirely
+    f.blocks[2].inst_count = 2;
+    f.blocks[2].insts[0] = .{ .op = .phi, .dest = 3, .arg_count = 1, .args = .{1} ** 8, .phi_blocks = .{0} ** 8 };
+    f.blocks[2].insts[1] = .{ .op = .ret, .src1 = 3 };
+    return module;
+}
+
+test "IR verifier rejects same-block use before def" {
+    const module = try pocModuleA();
+    defer std.testing.allocator.destroy(module);
+    try std.testing.expectError(error.UseBeforeDef, ir_verify.verify(module, "main"));
+}
+
+test "IR verifier rejects uses whose definition does not dominate them" {
+    const module = try pocModuleB(false);
+    defer std.testing.allocator.destroy(module);
+    try std.testing.expectError(error.NonDominatingDef, ir_verify.verify(module, "main"));
+
+    // Why this matters: if such IR ever reaches the VM (the verifier is the
+    // gate that must stop it), the undefined path executes as a silent wrong
+    // answer instead of failing — this is the 2026-11 wrong-answer bug class.
+    const ir_vm_mod = @import("ir_vm.zig");
+    const res = try ir_vm_mod.execute(std.testing.allocator, module, "main", &[_][]const u8{}, false, .{});
+    try std.testing.expect(!res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), res.exit_code); // silently 0, not an error
+}
+
+test "IR verifier rejects phi predecessor mismatches" {
+    // Missing predecessor (preds(B2) = {B0, B1}, phi lists only B0).
+    {
+        const module = try pocModuleC();
+        defer std.testing.allocator.destroy(module);
+        try std.testing.expectError(error.PhiPredecessorMismatch, ir_verify.verify(module, "main"));
+    }
+    // Foreign predecessor (phi lists B1 twice; B0 missing).
+    {
+        const module = try pocModuleC();
+        defer std.testing.allocator.destroy(module);
+        module.fns[0].blocks[2].insts[0] = .{ .op = .phi, .dest = 3, .arg_count = 2, .args = .{ 1, 1, 0, 0, 0, 0, 0, 0 }, .phi_blocks = .{ 1, 1, 0, 0, 0, 0, 0, 0 } };
+        try std.testing.expectError(error.PhiPredecessorMismatch, ir_verify.verify(module, "main"));
+    }
+    // Incoming value defined only in the merge block itself (does not
+    // dominate the incoming edge).
+    {
+        const module = try pocModuleC();
+        defer std.testing.allocator.destroy(module);
+        // v3 = phi(v1 from B0, v1 from B1) — well-formed edge list, but add a
+        // second phi whose incoming vreg is defined only in B2 after the phi.
+        module.fns[0].vreg_count = 5;
+        module.fns[0].blocks[2].inst_count = 4;
+        module.fns[0].blocks[2].insts[0] = .{ .op = .phi, .dest = 3, .arg_count = 2, .args = .{ 1, 1, 0, 0, 0, 0, 0, 0 }, .phi_blocks = .{ 0, 1, 0, 0, 0, 0, 0, 0 } };
+        module.fns[0].blocks[2].insts[1] = .{ .op = .phi, .dest = 4, .arg_count = 2, .args = .{ 3, 3, 0, 0, 0, 0, 0, 0 }, .phi_blocks = .{ 0, 1, 0, 0, 0, 0, 0, 0 } };
+        module.fns[0].blocks[2].insts[2] = .{ .op = .copy, .dest = 3, .src1 = 4 }; // redefine v3 in B2
+        module.fns[0].blocks[2].insts[3] = .{ .op = .ret, .src1 = 4 };
+        // phi v4's incoming v3 on edges B0/B1: v3 is defined in B0? No — v3's
+        // defs are both in B2 (the phi itself + the copy). Neither dominates
+        // B0/B1, so this must be rejected.
+        try std.testing.expectError(error.NonDominatingDef, ir_verify.verify(module, "main"));
+    }
+}
+
+test "IR verifier accepts well-formed SSA, post-SSA redefinition and dead code" {
+    // Correct SSA diamond: phi at the merge with one entry per pred, every
+    // incoming value defined in its predecessor; the VM computes the right
+    // answer (20 via the B2 path).
+    {
+        const module = try std.testing.allocator.create(ir_mod.IRModule);
+        defer std.testing.allocator.destroy(module);
+        module.init();
+        module.fn_count = 1;
+        ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+        const f = &module.fns[0];
+        f.vreg_count = 6;
+        f.block_count = 4;
+        f.blocks[0].inst_count = 2;
+        f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = 0 };
+        f.blocks[0].insts[1] = .{ .op = .cond_jump, .src1 = 1, .target_block = 1, .alt_block = 2 };
+        f.blocks[1].inst_count = 2;
+        f.blocks[1].insts[0] = .{ .op = .const_int, .dest = 2, .imm = 10 };
+        f.blocks[1].insts[1] = .{ .op = .jump, .target_block = 3 };
+        f.blocks[2].inst_count = 2;
+        f.blocks[2].insts[0] = .{ .op = .const_int, .dest = 5, .imm = 20 };
+        f.blocks[2].insts[1] = .{ .op = .jump, .target_block = 3 };
+        f.blocks[3].inst_count = 2;
+        f.blocks[3].insts[0] = .{ .op = .phi, .dest = 4, .arg_count = 2, .args = .{ 2, 5, 0, 0, 0, 0, 0, 0 }, .phi_blocks = .{ 1, 2, 0, 0, 0, 0, 0, 0 } };
+        f.blocks[3].insts[1] = .{ .op = .ret, .src1 = 4 };
+        try ir_verify.verify(module, "main");
+        const ir_vm_mod = @import("ir_vm.zig");
+        const res = try ir_vm_mod.execute(std.testing.allocator, module, "main", &[_][]const u8{}, false, .{});
+        try std.testing.expect(!res.trapped);
+        try std.testing.expectEqual(@as(i64, 20), res.exit_code);
+    }
+    // Post-SSA (destructSSA output shape): a vreg defined in the entry block
+    // and *redefined* on one path; the merge-block use is fed by the
+    // dominating entry def, which is legal non-SSA IR. Plus an unreachable
+    // block whose nonsense use must be ignored (dead code is exempt).
+    {
+        const module = try std.testing.allocator.create(ir_mod.IRModule);
+        defer std.testing.allocator.destroy(module);
+        module.init();
+        module.fn_count = 1;
+        ir_mod.IRModule.initFnSlot(&module.fns[0], 0, 4, 0, 0, 0);
+        const f = &module.fns[0];
+        f.vreg_count = 4;
+        f.block_count = 4;
+        f.blocks[0].inst_count = 3;
+        f.blocks[0].insts[0] = .{ .op = .const_int, .dest = 1, .imm = 0 };
+        f.blocks[0].insts[1] = .{ .op = .const_int, .dest = 2, .imm = 7 }; // dominating def of v2
+        f.blocks[0].insts[2] = .{ .op = .cond_jump, .src1 = 1, .target_block = 1, .alt_block = 2 };
+        f.blocks[1].inst_count = 2;
+        f.blocks[1].insts[0] = .{ .op = .const_int, .dest = 2, .imm = 9 }; // redefinition on one path
+        f.blocks[1].insts[1] = .{ .op = .jump, .target_block = 2 };
+        f.blocks[2].inst_count = 1;
+        f.blocks[2].insts[0] = .{ .op = .ret, .src1 = 2 };
+        f.blocks[3].inst_count = 1;
+        f.blocks[3].insts[0] = .{ .op = .ret, .src1 = 3 }; // unreachable: v3 never defined anywhere
+        try ir_verify.verify(module, "main");
+    }
+}
+
+test "Optimizer regression: if-conversion must not move branch bodies above the producer they read" {
+    // The hidden SSA bug the Issue #6 dataflow verifier exposed. ifConversion
+    // lowers its insertion point below the condition `cmp` (and below the
+    // `bit_and` feeding it) so the compare stays adjacent to the synthesized
+    // `select`, but it used to do that without checking whether the moved
+    // branch bodies read vregs defined by those very tail instructions.
+    // For `let rem = v & 15; if rem < 10 { 48 + rem } else { 87 + rem }` it
+    // emitted `add rem,48` / `add rem,87` BEFORE `rem = v & 15`: a
+    // use-before-def that silently evaluated against a stale register. The
+    // verifier now rejects that shape, so a successful -O2 compile of this
+    // source plus the exact output is the regression check.
+    // The shape matters: inside a loop, LICM/LVN hoist the comparison
+    // constants into the preheader, leaving `rem = x & 15`, `cmp`, `cond_jump`
+    // adjacent at the end of the header — exactly the pattern whose tail the
+    // buggy insertion-point logic moved the branch bodies above.
+    const src =
+        \\fn sum_hex(v: i64) -> i64 {
+        \\    var acc: i64 = 0
+        \\    var x = v
+        \\    while x != 0 {
+        \\        let rem = x & 15
+        \\        let c = if rem < 10 { 48 + rem } else { 87 + rem }
+        \\        acc = acc + c
+        \\        x = x >> 4
+        \\    }
+        \\    return acc
+        \\}
+        \\fn main() -> i64 {
+        \\    printInt(sum_hex(255))
+        \\    printInt(sum_hex(7))
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(src, .O2);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "ifconv_nibble");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("204\n55\n", res.stdout);
+
+    // Same answer from the unoptimized pipeline: -O0 and -O2 must agree.
+    const elf0 = try compileSourceWithOpt(src, .O0);
+    defer std.testing.allocator.free(elf0);
+    const res0 = try runElfCapture(std.testing.allocator, elf0, "ifconv_nibble_o0");
+    defer std.testing.allocator.free(res0.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res0.exit_code);
+    try std.testing.expectEqualStrings("204\n55\n", res0.stdout);
+}
+
+test "VM enforces a non-zero step limit: while true {} fails with StepLimitExceeded" {
+    // Issue #4 PoC shape: `fn main() -> i64 { while true {} }` lowers to a
+    // single block that jumps to itself. The VM counted `steps` but never
+    // compared them to a limit, so this loop ran forever — a deterministic
+    // host DoS for anything that interprets untrusted programs. Before the
+    // fix this test does not fail, it hangs (verified with timeout(1)).
+    const ir_vm_mod = @import("ir_vm.zig");
+
+    // The default budget must be non-zero: 0 silently meant "unlimited".
+    try std.testing.expect(ir_vm_mod.DEFAULT_MAX_STEPS > 0);
+
+    // Infinite-loop module: B0 = [jump B0].
+    const loop_mod = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(loop_mod);
+    loop_mod.init();
+    loop_mod.fn_count = 1;
+    ir_mod.IRModule.initFnSlot(&loop_mod.fns[0], 0, 4, 0, 0, 0);
+    loop_mod.fns[0].vreg_count = 1;
+    loop_mod.fns[0].block_count = 1;
+    loop_mod.fns[0].blocks[0].inst_count = 1;
+    loop_mod.fns[0].blocks[0].insts[0] = .{ .op = .jump, .target_block = 0 };
+
+    // A small explicit budget fires deterministically and immediately.
+    {
+        const vm = try ir_vm_mod.VMState.init(std.testing.allocator, loop_mod, "main");
+        defer vm.deinit();
+        vm.max_steps = 1_000;
+        try std.testing.expectError(ir_vm_mod.VMError.StepLimitExceeded, vm.run());
+        try std.testing.expect(vm.steps >= 1_000);
+    }
+
+    // execute() maps the budget exhaustion to the conventional timeout code.
+    {
+        const res = try ir_vm_mod.execute(std.testing.allocator, loop_mod, "main", &[_][]const u8{}, false, .{ .max_steps = 1_000 });
+        try std.testing.expect(res.trapped);
+        try std.testing.expectEqual(@as(i64, 124), res.exit_code);
+        try std.testing.expect(res.steps >= 1_000);
+    }
+
+    // Wall-clock budget: a guest loop that never stops is also cut at
+    // max_wall_ms even when the step budget is effectively unbounded.
+    {
+        const vm = try ir_vm_mod.VMState.init(std.testing.allocator, loop_mod, "main");
+        defer vm.deinit();
+        vm.max_steps = std.math.maxInt(u64);
+        vm.max_wall_ms = 1;
+        try std.testing.expectError(ir_vm_mod.VMError.WallTimeExceeded, vm.run());
+    }
+
+    // max_steps = 0 must not disable the guard: run() normalizes it back to
+    // the default (same for max_wall_ms). Pinned on a program that exits
+    // immediately (spinning the full 1e9-step default would be too slow for
+    // a unit test).
+    {
+        const ok_mod = try std.testing.allocator.create(ir_mod.IRModule);
+        defer std.testing.allocator.destroy(ok_mod);
+        ok_mod.init();
+        ok_mod.fn_count = 1;
+        ir_mod.IRModule.initFnSlot(&ok_mod.fns[0], 0, 4, 0, 0, 0);
+        ok_mod.fns[0].vreg_count = 1;
+        ok_mod.fns[0].block_count = 1;
+        ok_mod.fns[0].blocks[0].inst_count = 1;
+        ok_mod.fns[0].blocks[0].insts[0] = .{ .op = .ret, .src1 = 0 };
+
+        const vm = try ir_vm_mod.VMState.init(std.testing.allocator, ok_mod, "main");
+        defer vm.deinit();
+        vm.max_steps = 0; // the pre-fix "unlimited" value
+        vm.max_wall_ms = 0;
+        const code = try vm.run();
+        try std.testing.expectEqual(@as(i64, 0), code);
+        try std.testing.expectEqual(ir_vm_mod.DEFAULT_MAX_STEPS, vm.max_steps);
+        try std.testing.expectEqual(ir_vm_mod.DEFAULT_MAX_WALL_MS, vm.max_wall_ms);
+    }
+}
+
 
 
 
@@ -1334,6 +1660,110 @@ test "ELF execution: runtime safety traps on OOB, div0, MIN_INT/-1, double-free,
         const elf = try compileSourceWithOpt(tc.src, .O2);
         defer std.testing.allocator.free(elf);
         try runElfExpectSigIll(std.testing.allocator, elf, tc.name);
+    }
+}
+
+test "security: heap bounds checks cannot be disabled via environment (LIR_TRAP_CEIL removed)" {
+    // Regression for docs/CRITICAL_ISSUES_6.md issue #1. An out-of-bounds heap
+    // read (4096 bytes past a 16-byte chunk, still inside the heap arena) must
+    // trap with SIGILL regardless of ambient environment configuration, and
+    // the emitted ELF must be byte-identical with and without the legacy
+    // LIR_TRAP_CEIL measurement switch set to "1" or "0". Before the fix, any
+    // value of that variable (including "0") stripped the heap-range screen
+    // and the __lir_chk_heap{1,4,8} verifier call from the hottest access
+    // paths, turning the OOB read into a silent success.
+    const source =
+        \\fn rt_val(x: i64) -> i64 { if @argc() > 999999 { return 0 } return x }
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(16)
+        \\    @memset(buf, 65, 16)
+        \\    let v = @read_byte(@ptr_add(buf, rt_val(4096)))
+        \\    printInt(v)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O1, .O2 }) |opt| {
+        const baseline = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(baseline);
+        try runElfExpectSigIll(std.testing.allocator, baseline, "trap_ceil_base");
+
+        for ([_][]const u8{ "1", "0" }) |value| {
+            // Zig 0.13 has no setenv in std; append to the environ slice the
+            // same way std.posix.getenv reads it, then restore.
+            const saved_environ = std.os.environ;
+            var entry_buf: [32]u8 = undefined;
+            const entry_z = try std.testing.allocator.dupeZ(u8, try std.fmt.bufPrint(&entry_buf, "LIR_TRAP_CEIL={s}", .{value}));
+            defer std.testing.allocator.free(entry_z);
+            const extended = try std.testing.allocator.alloc([*:0]u8, saved_environ.len + 1);
+            defer std.testing.allocator.free(extended);
+            @memcpy(extended[0..saved_environ.len], saved_environ);
+            extended[saved_environ.len] = entry_z.ptr;
+            std.os.environ = extended;
+            errdefer std.os.environ = saved_environ;
+            // The variable must be visible to std.posix.getenv before we rely
+            // on codegen ignoring it.
+            try std.testing.expect(std.posix.getenv("LIR_TRAP_CEIL") != null);
+
+            const with_env = try compileSourceWithOpt(source, opt);
+            std.os.environ = saved_environ;
+            defer std.testing.allocator.free(with_env);
+            // The emitted machine code must not depend on the environment.
+            try std.testing.expectEqualSlices(u8, baseline, with_env);
+            // And the OOB read must still trap.
+            try runElfExpectSigIll(std.testing.allocator, with_env, "trap_ceil_env");
+        }
+    }
+}
+
+test "security: startup seeds canaries via getrandom, never rdtsc or fixed constants" {
+    // Regression for docs/CRITICAL_ISSUES_6.md issue #3. The native startup
+    // used to derive heap_secret and stack_canary from rdtsc ^ rsp with a
+    // constant 0x0102030405060700 fallback canary, and heap redzone canaries
+    // were keyed by the compile-time-public CANARY_SALT 0xA5A55A5A12345678.
+    // All secrets must now come from the kernel CSPRNG (getrandom, SYS 318)
+    // with fail-closed ud2 on error/short read/zero canary: no rdtsc seeding
+    // sequence, no constant fallback canary immediate, and no CANARY_SALT
+    // immediate may appear anywhere in the emitted ELF. Note that the runtime
+    // secret values are deliberately unobservable to the guest program, so
+    // this test pins the seeding mechanism in the emitted code; the existing
+    // stack_canary_smash / heap_slab_overflow_canary trap tests prove the
+    // canary write/check pairs still agree after the salt removal.
+    const source =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(32)
+        \\    @memset(buf, 7, 32)
+        \\    let v = @read_byte(buf)
+        \\    @free(buf)
+        \\    printInt(v)
+        \\    return 0
+        \\}
+    ;
+    for ([_]main.OptLevel{ .O0, .O2 }) |opt| {
+        const elf = try compileSourceWithOpt(source, opt);
+        defer std.testing.allocator.free(elf);
+
+        // mov eax, 318 (SYS_getrandom); syscall — the startup seeding call.
+        const getrandom_call = [_]u8{ 0xB8, 0x3E, 0x01, 0x00, 0x00, 0x0F, 0x05 };
+        try std.testing.expect(std.mem.indexOf(u8, elf, &getrandom_call) != null);
+
+        // rdtsc; shl rdx, 32 — the removed weak-seed sequence.
+        const rdtsc_seed = [_]u8{ 0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20 };
+        try std.testing.expect(std.mem.indexOf(u8, elf, &rdtsc_seed) == null);
+
+        // movabs rax, 0x0102030405060700 — the removed constant fallback canary.
+        const fallback_canary = [_]u8{ 0x48, 0xB8, 0x00, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01 };
+        try std.testing.expect(std.mem.indexOf(u8, elf, &fallback_canary) == null);
+
+        // CANARY_SALT as a little-endian 64-bit immediate.
+        const canary_salt = [_]u8{ 0x78, 0x56, 0x34, 0x12, 0x5A, 0x5A, 0xA5, 0xA5 };
+        try std.testing.expect(std.mem.indexOf(u8, elf, &canary_salt) == null);
+
+        // The program must still run correctly: the redzone canary written by
+        // @malloc must still match what @free recomputes (secret ^ size).
+        const run_res = try runElfCapture(std.testing.allocator, elf, "csprng_seed");
+        defer std.testing.allocator.free(run_res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+        try std.testing.expectEqualStrings("7\n", run_res.stdout);
     }
 }
 
@@ -2699,7 +3129,7 @@ test "backend entry points independently reject unsupported target pairs" {
     const invalid = main.Target{ .arch = .wasm32, .os = .linux };
     try std.testing.expectError(
         error.UnsupportedTarget,
-        main.Backend.emitBinary(std.heap.page_allocator, module, "", invalid, .auto),
+        main.Backend.emitBinary(std.heap.page_allocator, module, "", invalid, .auto, .host),
     );
     try std.testing.expectError(
         error.UnsupportedTarget,
@@ -3569,6 +3999,460 @@ test "comprehensive stdlib modules: collections, hash, fmt, time, http, math, an
     );
 }
 
+test "codegen: frame-shrink state must not leak from one function into the next" {
+    // Regression test for a native-codegen miscompile. The backend can elide a
+    // callee frame when the entry block is a cheap guard that either returns a
+    // constant immediately or continues into the real body: it emits B0 with no
+    // prologue, inlines the early `ret`, and only builds the frame at the
+    // continuation block. That decision is recorded in the cur_shrink_* fields.
+    //
+    // Those fields used to be written ONLY on the path where the elision
+    // applies, but both emitters that consume them (compileFusedCmpBranch and
+    // the plain .cond_jump arm) test just `cur_shrink_shared and cur_bi == 0`
+    // and cannot see whether the current function is eligible at all. So every
+    // ineligible function that happened to be compiled next inherited the
+    // previous function's eligibility, continuation block index, and early-return
+    // constant -- and emitted an early `mov rax, <other function's constant>;
+    // ret` plus a jump to <other function's block index> at the top of its own
+    // entry block. Depending on where that stale index landed, downstream
+    // functions silently returned wrong values or segfaulted.
+    //
+    // `shrinker_shared` below is the trigger: its early-return block has TWO
+    // predecessors (`buf == 0` from B0 and `len <= 0` from B1), which selects
+    // the shared-return form of the elision and leaves cur_shrink_shared set.
+    // `hex_encode` is the victim: it cannot elide (it needs a real frame) yet
+    // its entry block ends in a cond_jump. It is called rather than inlined, so
+    // a leak shows up directly in stdout. Before the fix this binary printed
+    // the first line and then segfaulted (exit 139); the IR VM, which has no
+    // such state, always produced the expected output.
+    const src =
+        \\import std::fmt
+        \\import std::str
+        \\
+        \\fn shrinker_shared(buf: *u8, len: i64) -> i64 {
+        \\    if buf == 0 as *u8 or len <= 0 { return -3750763034362895579 }
+        \\    var h: i64 = -3750763034362895579
+        \\    var i: i64 = 0
+        \\    while i < len {
+        \\        h = (h ^ (@read_u8(@ptr_add(buf, i)) as i64)) * 1099511628211
+        \\        i += 1
+        \\    }
+        \\    return h
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    printInt(shrinker_shared(0 as *u8, 4))
+        \\    println("")
+        \\    println(hex_encode("LIR"))
+        \\    printInt(@string_len(hex_encode("LIR")))
+        \\    println("")
+        \\    return 0
+        \\}
+    ;
+    const elf = try compileSourceWithOpt(src, .O2);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "shrink_state_leak");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings(
+        "-3750763034362895579\n\n4c4952\n6\n\n",
+        res.stdout,
+    );
+}
+
+test "codegen: @popcount agrees between host POPCNT and the portable SWAR path" {
+    // The native backend emits the hardware POPCNT instruction when the host
+    // CPUID reports it, and the 21-instruction SWAR sequence otherwise. Both
+    // must compute the identical function for every input, including 0, a
+    // single bit, a full word, and values produced at run time -- a wrong
+    // ModRM byte or a swapped operand would show up here rather than as a
+    // mysterious benchmark difference.
+    //
+    // The expected values are not taken from either implementation: they are
+    // the mathematical bit counts (0 -> 0, 0xFF -> 8, all-ones -> 64, 1 -> 1)
+    // plus sum(popcount(i * 2654435761) for i in 0..99) == 1880, computed
+    // independently.
+    const src =
+        \\fn main() -> i64 {
+        \\    printInt(@popcount(0 as u64))
+        \\    printInt(@popcount(255 as u64))
+        \\    printInt(@popcount(-1 as u64))
+        \\    printInt(@popcount(1 as u64))
+        \\    var i: i64 = 0
+        \\    var acc: i64 = 0
+        \\    while i < 100 {
+        \\        acc = acc + @popcount((i * 2654435761) as u64)
+        \\        i = i + 1
+        \\    }
+        \\    printInt(acc)
+        \\    return 0
+        \\}
+    ;
+    const expected = "0\n8\n64\n1\n1880\n";
+
+    inline for (.{ .host, .baseline }) |mode| {
+        const elf = try compileSourceCpuMode(src, .O2, mode);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, @tagName(mode));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings(expected, res.stdout);
+    }
+}
+
+test "codegen: a folded [base + index*8] access keeps its operands live" {
+    // The native backend folds `@read_u64(@ptr_add(base, i * 8))` into the x86
+    // memory operand `[base + i*8]`, so the pointer and the scaled offset stop
+    // being values the register allocator has to place. That is only sound if
+    // the *base* and the *index* stay live until the access itself - and the
+    // access is not where the `@ptr_add` it replaced sat. `dst[q] = src[q] / m`
+    // is the shape that caught this: IRGen builds the destination pointer
+    // first, then computes the quotient, so a live range that ended at the
+    // pointer let the allocator hand that very register to the division result
+    // and the store indexed off the quotient instead of off q.
+    //
+    // The expected numbers are the integer quotients floor((q+1)*100 / (q%3+2))
+    // for q in 0..7 - 50, 66, 75, 200, 166, 150, 350, 266 - summed: 1323. They
+    // come from the arithmetic, not from any backend.
+    const src =
+        \\fn main() -> i64 {
+        \\    let n: i64 = 8
+        \\    let a = @malloc(n * 8)
+        \\    let b = @malloc(n * 8)
+        \\    if a == 0 as *u8 { return 1 }
+        \\    if b == 0 as *u8 { return 2 }
+        \\    var i: i64 = 0
+        \\    while i < n {
+        \\        @write_u64(@ptr_add(a, i * 8), (i + 1) * 100)
+        \\        i = i + 1
+        \\    }
+        \\    var q: i64 = 0
+        \\    var acc: i64 = 0
+        \\    while q < n {
+        \\        let s = @read_u64(@ptr_add(a, q * 8)) as i64
+        \\        let m = (q % 3) + 2
+        \\        @write_u64(@ptr_add(b, q * 8), s / m)
+        \\        acc = acc + (@read_u64(@ptr_add(b, q * 8)) as i64)
+        \\        q = q + 1
+        \\    }
+        \\    printInt(acc)
+        \\    @free(a)
+        \\    @free(b)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "fold_live_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("1323\n", res.stdout);
+    }
+}
+
+test "codegen: a folded out-of-chunk store still traps at every -O level" {
+    // The fold removes instructions, never checks. Writing one element past a
+    // 64-byte chunk through `@ptr_add(buf, i * 8)` lands inside the heap arena
+    // but outside the chunk, which the deferred probe must still catch - at
+    // -O2, where the fold is active, exactly as at -O0.
+    const src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(64)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        @write_u64(@ptr_add(buf, i * 8), i * i)
+        \\        i += 1
+        \\    }
+        \\    printInt(@read_u64(@ptr_add(buf, 8)) as i64)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "fold_oob_" ++ @tagName(lvl));
+    }
+}
+
+test "codegen: a reduction that needs more live values than there are registers" {
+    // The inner loop below carries ten live values at once - two loop counters,
+    // three accumulators, the point, the centroid, the distance and its absolute
+    // value, plus i64::MAX reaching the `best_d` seed through a copy - against
+    // the ten registers the native backend allocates from. Something has to go
+    // to the stack, and which one it is decides the loop's instruction count:
+    // a value read every iteration costs a reload every iteration, while one
+    // that is only live *across* the loop costs a single spill outside it.
+    //
+    // Two allocator decisions are on trial here. A wide literal used once is no
+    // longer promised a register when the function already peaks above the
+    // register count, because the promise is what starves the inner loop. And a
+    // binary operation whose left operand came back from a spill slot encodes
+    // its right operand's own register instead of copying it to a scratch first.
+    //
+    // q scans 0..5; for each q the inner loop scans ci 0..7, takes
+    // cv = ((ci*29 + q*7) % 23) - 11 against pv = ((q*41) % 19) - 9, and keeps
+    // the cv of smallest |pv - cv|. total folds each round as
+    // total*31 + best*(q+1) + best_d + pv and spread sums |d|*ci.
+    // Both are computed here from the arithmetic, not read off a backend.
+    const src =
+        \\fn main() -> i64 {
+        \\    var total: i64 = 0
+        \\    var spread: i64 = 0
+        \\    var q: i64 = 0
+        \\    while q < 6 {
+        \\        var best: i64 = 0
+        \\        var best_d: i64 = 9223372036854775807
+        \\        var pv: i64 = (q * 41) % 19 - 9
+        \\        var ci: i64 = 0
+        \\        while ci < 8 {
+        \\            let cv = (ci * 29 + q * 7) % 23 - 11
+        \\            let d = pv - cv
+        \\            let ad = @max(d, 0 - d)
+        \\            spread = spread + ad * ci
+        \\            if ad < best_d {
+        \\                best_d = ad
+        \\                best = cv
+        \\            }
+        \\            ci = ci + 1
+        \\        }
+        \\        total = total * 31 + best * (q + 1) + best_d + pv
+        \\        q = q + 1
+        \\    }
+        \\    printInt(total)
+        \\    printInt(spread)
+        \\    return 0
+        \\}
+    ;
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "reg_pressure_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("-526644939\n1238\n", res.stdout);
+    }
+}
+
+test "codegen: an absolute value folds to neg + cmovg, corners included" {
+    // `@max(d, 0 - d)` reaches codegen as `t = neg x; c = cmp_gt x, t;
+    // r = select c ? x : t` - five instructions, three of them moving the same
+    // two numbers between registers. `neg` already leaves the sign of -x in SF,
+    // so a single `cmovg` picks the right one, provided the result can land in
+    // the register `x` occupies; the allocator merges the two live ranges to
+    // make that possible, which is why `x` has to die at the select.
+    //
+    // The condition is `cmovg` firing exactly when -x > 0, so the four corners
+    // are the point of the test: x == 0 is held off by ZF, x == i64::MIN sets
+    // OF so SF == OF and the move fires onto a value that is its own negation,
+    // and x == +-2^62 is where the compare it replaces would have had to
+    // reason about 2x overflowing. Every one of them has to agree with the
+    // signed comparison the IR asks for.
+    //
+    // s adds |0|, |5|, |-5|, |1|, |-1|, |i64::MAX|, |i64::MIN|, |2^62|,
+    // |-2^62| = 0+5+5+1+1+i64::MAX+i64::MIN+2^62+2^62, wrapping, which is
+    // -9223372036854775797. acc sums |((i*37) % 19) - 9| * (i+1) for i < 40,
+    // which is 4059. Both are computed from that arithmetic, not read off a
+    // backend; the calls keep the arguments out of the constant folder, so the
+    // corners really do reach the fused sequence at runtime.
+    const src =
+        \\fn absof(d: i64) -> i64 {
+        \\    return @max(d, 0 - d)
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let mn = 0 - 9223372036854775807 - 1
+        \\    let mx = 9223372036854775807
+        \\    let p62 = 4611686018427387904
+        \\    var s: i64 = 0
+        \\    s = s + absof(0)
+        \\    s = s + absof(5)
+        \\    s = s + absof(0 - 5)
+        \\    s = s + absof(1)
+        \\    s = s + absof(0 - 1)
+        \\    s = s + absof(mx)
+        \\    s = s + absof(mn)
+        \\    s = s + absof(p62)
+        \\    s = s + absof(0 - p62)
+        \\    var acc: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 40 {
+        \\        let d = (i * 37) % 19 - 9
+        \\        acc = acc + absof(d) * (i + 1)
+        \\        i = i + 1
+        \\    }
+        \\    printInt(s)
+        \\    printInt(acc)
+        \\    return 0
+        \\}
+    ;
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "abs_corners_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("-9223372036854775797\n4059\n", res.stdout);
+    }
+}
+
+test "codegen: an in-place loop counter beside a swap in the same body" {
+    // `i = i + 1` reaches codegen as `t = add i, 1; i = copy t`: SSA gives `i`
+    // one definition per path, so destructSSA has to name the new value. The
+    // allocator now lets `t` share `i`'s register, which turns the pair into a
+    // single `add` and gives the register back. That is only sound while `t`
+    // dies at the copy and nothing reads `i` in between - the same body also
+    // rotates `a` and `b` through a temporary, the shape that an earlier,
+    // IR-level version of this rewrite got wrong by advancing a counter twice.
+    //
+    // a,b start at 3,7 and rotate through t = a; a = b + i; b = t * 2 for
+    // i = 0..11, accumulating s += a - b.
+    const src =
+        \\fn main() -> i64 {
+        \\    var a: i64 = 3
+        \\    var b: i64 = 7
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 12 {
+        \\        let t = a
+        \\        a = b + i
+        \\        b = t * 2
+        \\        s = s + a - b
+        \\        i = i + 1
+        \\    }
+        \\    printInt(s)
+        \\    printInt(a)
+        \\    printInt(b)
+        \\    return 0
+        \\}
+    ;
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "in_place_ctr_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("-603\n369\n676\n", res.stdout);
+    }
+}
+
+test "codegen: two wide literals reused every iteration of a loop" {
+    // The other side of the register budget: a 64-bit literal that does not fit
+    // an imm32 and *is* read as an arithmetic operand still earns a register,
+    // because eliding it would re-issue a ten-byte `movabs` on every iteration
+    // instead of encoding the register it already sits in. This is an LCG whose
+    // multiplier and increment are both such literals, so the loop only stays
+    // correct if each iteration multiplies by 6364136223846793005 and adds
+    // 1442695040888963407 - a stale or half-materialised literal shows up
+    // immediately in the accumulated sum.
+    const src =
+        \\fn main() -> i64 {
+        \\    var h: i64 = 1
+        \\    var acc: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 64 {
+        \\        h = h * 6364136223846793005 + 1442695040888963407
+        \\        acc = acc + h * (i + 1)
+        \\        i = i + 1
+        \\    }
+        \\    printInt(acc)
+        \\    return 0
+        \\}
+    ;
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "wide_lit_loop_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("-3692200262743037056\n", res.stdout);
+    }
+}
+
+test "opt: an if that assigns several variables becomes a cmov chain" {
+    // destructSSA turns `if d < best { best = v; best_d = d }` into a diamond
+    // whose two arms are nothing but copies into the same destinations.
+    // diamondCopiesToSelect rewrites that into one select per variable so
+    // codegen can fuse the compare into a cmov chain. The branch it replaces is
+    // decided by the data, so it mispredicts about as often as it is taken and
+    // dominates the runtime of every reduction loop; the cmovs never do.
+    //
+    // Round r scans v = ((i*37) % 23) - 11 + 5r for i in 0..19 and keeps the v
+    // of smallest |v|. Rounds 0-2 reach v = 0, round 3 bottoms out at 4 and
+    // round 4 at 9, so total = sum(best*(r+1) + best_d) = 4*4 + 4 + 9*5 + 9 =
+    // 74 - an arithmetic oracle, not a transcript of any backend.
+    const reduction_src =
+        \\fn main() -> i64 {
+        \\    var total: i64 = 0
+        \\    var r: i64 = 0
+        \\    while r < 5 {
+        \\        var best: i64 = 0
+        \\        var best_d: i64 = 9223372036854775807
+        \\        var i: i64 = 0
+        \\        while i < 20 {
+        \\            let v = ((i * 37) % 23) - 11 + r * 5
+        \\            let d = @max(v, 0 - v)
+        \\            if d < best_d {
+        \\                best_d = d
+        \\                best = v
+        \\            }
+        \\            i = i + 1
+        \\        }
+        \\        total = total + best * (r + 1) + best_d
+        \\        r = r + 1
+        \\    }
+        \\    printInt(total)
+        \\    return 0
+        \\}
+    ;
+
+    // Three variables assigned together: the chain has to keep all three
+    // consistent, which is what a single cmov per variable cannot fake.
+    const triple_src =
+        \\fn main() -> i64 {
+        \\    var s1: i64 = 0
+        \\    var s2: i64 = 0
+        \\    var s3: i64 = 0
+        \\    var acc: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 30 {
+        \\        let x = (i * 29) % 17
+        \\        if x < 9 {
+        \\            s1 = x
+        \\            s2 = x * x
+        \\            s3 = x * x * x
+        \\        }
+        \\        acc = acc + s1 + s2 + s3
+        \\        i = i + 1
+        \\    }
+        \\    printInt(acc)
+        \\    return 0
+        \\}
+    ;
+
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf1 = try compileSourceWithOpt(reduction_src, lvl);
+        defer std.testing.allocator.free(elf1);
+        const res1 = try runElfCapture(std.testing.allocator, elf1, "cmov_red_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res1.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res1.exit_code);
+        try std.testing.expectEqualStrings("74\n", res1.stdout);
+
+        const elf2 = try compileSourceWithOpt(triple_src, lvl);
+        defer std.testing.allocator.free(elf2);
+        const res2 = try runElfCapture(std.testing.allocator, elf2, "cmov_triple_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res2.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res2.exit_code);
+        try std.testing.expectEqualStrings("3354\n", res2.stdout);
+    }
+}
+
 test "distinct syntax: guard, unless, until, proc compile and execute" {
     const src =
         \\proc check_guard(x: i64) -> i64 {
@@ -4206,65 +5090,30 @@ fn buildHoistLoopModule(module: *ir_mod.IRModule) void {
     module.fn_count = 1;
 }
 
-test "hoisting rewrites bulk accesses in a counted loop" {
+test "bounds-check hoisting stays disabled: no loop shape may produce unchecked accesses" {
+    // Issue #2 pin. The old hoistBoundsChecks marked every @read_u64/
+    // @write_u64 in an eligible loop as `unchecked_access` behind a guard
+    // that only proved `heap_min <= base <= heap_max` — not that the
+    // loop-varying addresses `base + i*stride` stayed inside the base's
+    // chunk. That silently dropped all per-access bounds checking at -O2
+    // for in-heap/out-of-chunk addresses (regression test below). The pass
+    // is a documented no-op until a real access-span proof exists; these
+    // assertions make any re-enable attempt fail here first.
     const module = try std.testing.allocator.create(ir_mod.IRModule);
     defer std.testing.allocator.destroy(module);
     buildHoistLoopModule(module);
 
+    // The permissive shape the old pass loved: single preheader, bulk-only
+    // body, base defined outside the loop, more access sites than bases.
     var stats = ir_opt.BoundsHoistStats{};
-    _ = ir_opt.hoistBoundsChecks(module, &stats);
-
-    try std.testing.expect(stats.accesses_rewritten > 0);
-    try std.testing.expect(module.fns[0].blocks[2].insts[1].unchecked_access);
-}
-
-test "hoisting marks nothing when a loop contains a call that may write" {
-    const module = try std.testing.allocator.create(ir_mod.IRModule);
-    defer std.testing.allocator.destroy(module);
-    buildHoistLoopModule(module);
-
-    // Give the module a callee that stores through a pointer, and call it from
-    // the loop body: the buffer could be reallocated or overwritten, so the
-    // guard must not be hoisted.
-    var g = &module.fns[1];
-    ir_mod.IRModule.initFnSlot(g, 1, 1, 0, 0, 0);
-    g.block_count = 1;
-    g.vreg_count = 4;
-    g.blocks[0].label = 0;
-    g.blocks[0].inst_count = 2;
-    g.blocks[0].insts[0] = .{ .op = .deref_store, .src1 = 1, .src2 = 2 };
-    g.blocks[0].insts[1] = .{ .op = .ret };
-    module.fn_count = 2;
-
-    // Insert the call *before* the loop's back edge: appending it after the
-    // `jump` would leave it as dead code and the test would pass for the
-    // wrong reason.
-    var body = &module.fns[0].blocks[2];
-    body.insts[3] = body.insts[2]; // move the back edge out of the way
-    body.insts[2] = .{ .op = .call, .dest = 0, .callee_fn_idx = 1, .arg_count = 0 };
-    body.inst_count = 4;
-
-    var stats = ir_opt.BoundsHoistStats{};
-    _ = ir_opt.hoistBoundsChecks(module, &stats);
-
+    try std.testing.expectEqual(false, ir_opt.hoistBoundsChecks(module, &stats));
+    try std.testing.expectEqual(@as(u32, 0), stats.loops_hoisted);
     try std.testing.expectEqual(@as(u32, 0), stats.accesses_rewritten);
     try std.testing.expect(!module.fns[0].blocks[2].insts[1].unchecked_access);
-}
 
-test "a read-only callee does not block hoisting" {
-    // (Both fns deliberately keep name_len 1/name_start 0: the pass resolves
-    // callees by callee_fn_idx, not by name, so the names are irrelevant here.)
-    const module = try std.testing.allocator.create(ir_mod.IRModule);
-    defer std.testing.allocator.destroy(module);
-    buildHoistLoopModule(module);
-
-    // Same shape, but the callee only reads: it cannot touch the caller's
-    // buffer, so hoisting must still happen. This is the property that makes
-    // the training loops fast.
+    // Even a memory-pure callee chain in the body (the shape that unlocked
+    // hoisting on the training loops) must not produce unchecked accesses.
     var g = &module.fns[1];
-    // Distinct name range: the synthetic module has one shared (empty) source,
-    // so both functions would otherwise look alike to anything that falls back
-    // to name matching.
     ir_mod.IRModule.initFnSlot(g, 1, 1, 0, 0, 0);
     g.block_count = 1;
     g.vreg_count = 4;
@@ -4273,17 +5122,1254 @@ test "a read-only callee does not block hoisting" {
     g.blocks[0].insts[0] = .{ .op = .call_read_u64, .dest = 3, .args = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
     g.blocks[0].insts[1] = .{ .op = .ret };
     module.fn_count = 2;
-
-    // Insert the call *before* the loop's back edge: appending it after the
-    // `jump` would leave it as dead code and the test would pass for the
-    // wrong reason.
     var body = &module.fns[0].blocks[2];
     body.insts[3] = body.insts[2]; // move the back edge out of the way
     body.insts[2] = .{ .op = .call, .dest = 0, .callee_fn_idx = 1, .arg_count = 0 };
     body.inst_count = 4;
 
-    var stats = ir_opt.BoundsHoistStats{};
-    _ = ir_opt.hoistBoundsChecks(module, &stats);
+    stats = .{};
+    try std.testing.expectEqual(false, ir_opt.hoistBoundsChecks(module, &stats));
+    try std.testing.expectEqual(@as(u32, 0), stats.accesses_rewritten);
+    try std.testing.expect(!module.fns[0].blocks[2].insts[1].unchecked_access);
+}
 
-    try std.testing.expect(stats.accesses_rewritten > 0);
+test "heap-internal out-of-chunk loop traps identically at -O0, -O1 and -O2" {
+    // Issue #2 PoC, end to end. A 64-byte chunk read through
+    // @read_u64(@ptr_add(buf, i * 8)) for i in 0..15: from i = 8 the address
+    // is past the chunk but still inside the heap arena. Pre-fix, -O2 hoisted
+    // the bounds checks behind a heap-range guard and read garbage silently
+    // (exit 0), while -O0/-O1 trapped with SIGILL — the exact "release-only
+    // memory bug" class. Now every optimization level must trap identically.
+    const oob_src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(64)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        s += @read_u64(@ptr_add(buf, i * 8))
+        \\        i += 1
+        \\    }
+        \\    printInt(s)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(oob_src, lvl);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "oob_hoist_" ++ @tagName(lvl));
+    }
+
+    // Control: the same loop shape fully inside the chunk must still compile
+    // and run correctly at -O2 (the fix keeps per-access checks; it must not
+    // break legitimate bulk loops).
+    const ok_src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(128)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        @write_u64(@ptr_add(buf, i * 8), i + 1)
+        \\        i += 1
+        \\    }
+        \\    var s: i64 = 0
+        \\    var j: i64 = 0
+        \\    while j < 16 {
+        \\        s += @read_u64(@ptr_add(buf, j * 8))
+        \\        j += 1
+        \\    }
+        \\    printInt(s)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    const ok_elf = try compileSourceWithOpt(ok_src, .O2);
+    defer std.testing.allocator.free(ok_elf);
+    const ok_res = try runElfCapture(std.testing.allocator, ok_elf, "inbounds_bulk");
+    defer std.testing.allocator.free(ok_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), ok_res.exit_code);
+    try std.testing.expectEqualStrings("136\n", ok_res.stdout); // sum(1..16)
+}
+
+// ── REDUNDANT ACCESS CHECKS: one check per address, not one per access ──────
+fn dedupPtrAdd(dest: u16, base: u16, off: u16) ir_mod.IRInst {
+    return .{ .op = .call_ptr_add, .dest = dest, .args = .{ base, off, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+}
+fn dedupRead64(dest: u16, addr: u16) ir_mod.IRInst {
+    return .{ .op = .call_read_u64, .dest = dest, .args = .{ addr, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
+}
+fn dedupWrite64(addr: u16, val: u16) ir_mod.IRInst {
+    return .{ .op = .call_write_u64, .dest = 0, .args = .{ addr, val, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+}
+fn dedupRead8(dest: u16, addr: u16) ir_mod.IRInst {
+    return .{ .op = .call_read_byte, .dest = dest, .args = .{ addr, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1 };
+}
+fn dedupWrite8(addr: u16, val: u16) ir_mod.IRInst {
+    return .{ .op = .call_write_byte, .dest = 0, .args = .{ addr, val, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+}
+
+/// Single-block module holding exactly `insts`, so a case can be read as the
+/// instruction sequence the pass actually walks.
+fn buildDedupModule(module: *ir_mod.IRModule, insts: []const ir_mod.IRInst) void {
+    module.init();
+    var f = &module.fns[0];
+    ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+    f.block_count = 1;
+    f.vreg_count = 64;
+    f.blocks[0].label = 0;
+    f.blocks[0].inst_count = @intCast(insts.len);
+    for (insts, 0..) |ins, i| f.blocks[0].insts[i] = ins;
+    module.fn_count = 1;
+}
+
+/// Runs the pass over `insts` and returns which of them it unchecked.
+fn runDedup(allocator: std.mem.Allocator, insts: []const ir_mod.IRInst, out: []bool) !void {
+    const module = try allocator.create(ir_mod.IRModule);
+    defer allocator.destroy(module);
+    buildDedupModule(module, insts);
+    _ = ir_opt.dedupAccessChecks(module);
+    for (module.fns[0].blocks[0].insts[0..insts.len], 0..) |ins, i| out[i] = ins.unchecked_access;
+}
+
+test "dedupAccessChecks unchecks a second access to an already-checked address" {
+    var got: [8]bool = undefined;
+
+    // The shape `sum[best] += v` lowers to: two `@ptr_add` over the same
+    // (base, offset), a read through the first and a write through the second.
+    // Both addresses are the same value, the block verified it for the read, so
+    // the write's own check can only repeat that verdict.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupPtrAdd(8, 1, 3),
+        dedupRead64(9, 7),
+        .{ .op = .add, .dest = 10, .src1 = 9, .src2 = 4 },
+        dedupWrite64(8, 10),
+        .{ .op = .ret },
+    }, got[0..6]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, true, false }, got[0..6]);
+
+    // Same thing when both accesses share one address vreg instead of two
+    // structurally equal `@ptr_add`s.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead64(9, 7),
+        dedupWrite64(7, 9),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, got[0..4]);
+
+    // Two reads of one address: the second is redundant too.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead64(9, 7),
+        dedupRead64(10, 7),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, got[0..4]);
+}
+
+test "dedupAccessChecks keeps every check it cannot prove redundant" {
+    var got: [8]bool = undefined;
+
+    // A call between the two accesses can allocate, free or rotate the inline
+    // chunk cache, so the first verdict says nothing about the second.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupPtrAdd(8, 1, 3),
+        dedupRead64(9, 7),
+        .{ .op = .call, .dest = 0, .callee_fn_idx = 1, .arg_count = 0 },
+        dedupWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..6]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, false }, got[0..6]);
+
+    // Redefining the base between the accesses retires the anchor: the second
+    // `@ptr_add` names the same vreg but a different pointer.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead64(9, 7),
+        .{ .op = .add, .dest = 1, .src1 = 1, .src2 = 5 },
+        dedupPtrAdd(8, 1, 3),
+        dedupWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..6]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, false }, got[0..6]);
+
+    // A different offset is a different address.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead64(9, 7),
+        dedupPtrAdd(8, 1, 5),
+        dedupWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..5]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false }, got[0..5]);
+
+    // A store drops every anchor, so in a swap only the first of the two writes
+    // is covered. Deliberately conservative: a verified store cannot reach the
+    // cache, but this pass does not ask future access ops to keep that true.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupPtrAdd(8, 1, 5),
+        dedupRead64(9, 7),
+        dedupRead64(10, 8),
+        dedupWrite64(7, 10),
+        dedupWrite64(8, 9),
+        .{ .op = .ret },
+    }, got[0..7]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, true, false, false }, got[0..7]);
+
+    // The 1-byte inline check accepts [lo, hi) while the wider ones accept
+    // [lo, hi], so only a narrow check may cover a wider access, never the
+    // reverse.
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead64(9, 7),
+        dedupWrite8(7, 9),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false }, got[0..4]);
+
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        dedupRead8(9, 7),
+        dedupWrite64(7, 9),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, got[0..4]);
+
+    // An access that span hoisting already unchecked emits no check, so it
+    // cannot vouch for a later one.
+    var hoisted = dedupRead64(9, 7);
+    hoisted.unchecked_access = true;
+    try runDedup(std.testing.allocator, &.{
+        dedupPtrAdd(7, 1, 3),
+        hoisted,
+        dedupWrite64(7, 9),
+        .{ .op = .ret },
+    }, got[0..4]);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, got[0..4]);
+}
+
+test "read-modify-write over one address is correct at -O0, -O1 and -O2" {
+    // End to end half of the pin above: the second access of an RMW pair runs
+    // unchecked at -O2, so the arithmetic it feeds must still be right.
+    const src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(128)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        @write_u64(@ptr_add(buf, i * 8), i + 1)
+        \\        i += 1
+        \\    }
+        \\    var k: i64 = 0
+        \\    while k < 16 {
+        \\        @write_u64(@ptr_add(buf, k * 8), @read_u64(@ptr_add(buf, k * 8)) + k)
+        \\        k += 1
+        \\    }
+        \\    var s: i64 = 0
+        \\    var j: i64 = 0
+        \\    while j < 16 {
+        \\        s += @read_u64(@ptr_add(buf, j * 8))
+        \\        j += 1
+        \\    }
+        \\    printInt(s)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "rmw_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        // slot k holds (k + 1) + k, so the sum is 2 * 120 + 16
+        try std.testing.expectEqualStrings("256\n", res.stdout);
+    }
+}
+
+test "an out-of-chunk read-modify-write traps identically at -O0, -O1 and -O2" {
+    // The safety half. dedupAccessChecks only ever removes the *second* check of
+    // a pair, so an RMW that walks past its 64-byte chunk must still trap at
+    // -O2, at the first access, exactly like it does unoptimized. A pass that
+    // unchecked the leading access instead would turn this into a silent
+    // out-of-bounds write — the release-only memory bug class Issue #2 pinned.
+    const src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(64)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        @write_u64(@ptr_add(buf, i * 8), @read_u64(@ptr_add(buf, i * 8)) + 1)
+        \\        i += 1
+        \\    }
+        \\    printInt(0)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        try runElfExpectSigIll(std.testing.allocator, elf, "rmw_oob_" ++ @tagName(lvl));
+    }
+}
+
+test "an in-place update may not clobber an index a folded access still reads" {
+    // The register allocator shares a temporary's register with the operand it
+    // updates in place when the write-back copy is a few instructions away,
+    // which is how `acc = acc + x` becomes one `add` instead of a `lea`/`mov`
+    // pair. Sharing is only sound if nothing in the gap reads the operand.
+    //
+    // The gap here holds a `@read_u64` whose address was folded into a SIB
+    // operand, and a folded access reads its base and index *at the access*,
+    // not at the `@ptr_add` that built it - so `i` is an operand of the load
+    // even though the load's IR arguments name only the pointer vreg. A scan
+    // that reads just the IR operands aliases `nxt = i + 1` onto `i`'s
+    // register, the `add` lands before the load, and the load then reads
+    // `buf[i + 1]`: at i = 15 that is one element past a 128-byte chunk whose
+    // accesses span hoisting already unchecked, so it is a silent
+    // out-of-bounds read rather than a trap. Measured without the guard, three
+    // runs of this program printed three different values
+    // (1643013743027191816, 1712078963637475112, 773643282426043832) where the
+    // answer is 360. This is the shape 02_nbody hits in its accumulation loop.
+    const src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(128)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var w: i64 = 0
+        \\    while w < 16 {
+        \\        @write_u64(@ptr_add(buf, w * 8), w * 3)
+        \\        w += 1
+        \\    }
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while i < 16 {
+        \\        let p = @ptr_add(buf, i * 8)
+        \\        let nxt = i + 1
+        \\        s += @read_u64(p)
+        \\        i = nxt
+        \\    }
+        \\    printInt(s)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+    ;
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "foldgap_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings("360\n", res.stdout); // 3 * sum(0..15)
+    }
+}
+
+test "a folded byte access reads the byte its pointer expression named" {
+    // The byte twins of `@read_u64`/`@write_u64` fold into the addressing mode
+    // too - `movzbl (%r12,%r9,8)` instead of a `lea` plus a load - and folding
+    // them exposed the same hazard the test above pins, from the other side.
+    // instReadsVregFolded and the live-range builder both used to recognise a
+    // folded access by an op list naming only the 64-bit pair, so a byte access
+    // was planned as reading its base and index at the access while every scan
+    // that has to know about that still believed it read nothing. The
+    // allocator then ran `nxt = k + 1` in place on k's register, before the
+    // load, and the load read the next element.
+    //
+    // Measured with the 64-bit-only gate restored, this program printed
+    // 192 384 576 283 190 96 326 at -O2 - the last number is the scaled-index
+    // sum, 326 instead of 198, from reading b[8], b[16], ... one slot late -
+    // and at -O1 it died on the bounds trap (SIGILL) with no output at all,
+    // because the same drift walked the address out of its chunk. Both scans
+    // now key on the fold table rather than an op list, so a width that can
+    // fold is a width they account for.
+    //
+    // The expected values are the arithmetic of the program, not of either
+    // backend: every byte of `a` is 2, so the sums over 96 elements are 192,
+    // 384 and 576; sum(q % 7) for q in 0..95 is 13 full cycles of 21 plus
+    // 0+1+2+3+4 = 283; sum(q % 5) is 19 cycles of 10 plus 0 = 190; the loop
+    // runs 96 times; and b holds 3*k at byte 8*k, so the scaled reads sum to
+    // 3 * sum(0..11) = 198.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(96)
+        \\    if a == 0 as *u8 { return 1 }
+        \\    let b = @malloc(96)
+        \\    if b == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 96 {
+        \\        @write_u8(@ptr_add(a, i), 2)
+        \\        i += 1
+        \\    }
+        \\    var j: i64 = 0
+        \\    while j < 12 {
+        \\        @write_u8(@ptr_add(b, j * 8), (j * 3) as u8)
+        \\        j += 1
+        \\    }
+        \\    var s0: i64 = 0
+        \\    var s1: i64 = 0
+        \\    var s2: i64 = 0
+        \\    var s3: i64 = 0
+        \\    var s4: i64 = 0
+        \\    var s5: i64 = 0
+        \\    var q: i64 = 0
+        \\    while q < 96 {
+        \\        let p = @ptr_add(a, q)
+        \\        let nxt = q + 1
+        \\        let v = @read_u8(p) as i64
+        \\        s0 += v
+        \\        s1 += v * 2
+        \\        s2 += v * 3
+        \\        s3 += q % 7
+        \\        s4 += q % 5
+        \\        s5 += 1
+        \\        q = nxt
+        \\    }
+        \\    var t: i64 = 0
+        \\    var k: i64 = 0
+        \\    while k < 12 {
+        \\        let pb = @ptr_add(b, k * 8)
+        \\        let kn = k + 1
+        \\        t += @read_u8(pb) as i64
+        \\        k = kn
+        \\    }
+        \\    printInt(s0)
+        \\    printInt(s1)
+        \\    printInt(s2)
+        \\    printInt(s3)
+        \\    printInt(s4)
+        \\    printInt(s5)
+        \\    printInt(t)
+        \\    @free(a)
+        \\    @free(b)
+        \\    return 0
+        \\}
+    ;
+    const expected = "192\n384\n576\n283\n190\n96\n198\n";
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "bytefold_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings(expected, res.stdout);
+    }
+}
+
+test "a folded access whose index was spilled keeps its index" {
+    // A folded access reads its base and its index where the access sits, and
+    // when either operand has no register of its own - because the function is
+    // big enough that the allocator spilled it - the emitter reloads it into a
+    // scratch. pickScratchReg offers rax first, and rax is register *0*, which
+    // is also how the emitter spelled "this access has no index at all". So a
+    // spilled index arrived as 0, the no-index branch was taken, and
+    // `buf[(off + j) * 8]` was emitted as a plain `mov (%base)`: every
+    // iteration read element 0.
+    //
+    // Nothing traps, because element 0 is inside the chunk, and the checked
+    // path was immune - it branches on the offset *vreg*, not on the register
+    // the offset ended up in. Only accesses whose bounds check the span hoist
+    // already lifted out of the loop take the branch that was wrong, which is
+    // why this needs twelve live accumulators: the pressure both spills the
+    // index and gets the loop hoisted.
+    //
+    // Measured before the fix, at -O2 the 64-bit case printed 1008 and the byte
+    // case printed 100. Both are exactly the arithmetic of reading element 0 on
+    // every iteration: with v = buf[0] = 1 the twelve terms sum to 16 + j, so
+    // 32 iterations give 16*32 + 496 = 1008; with v = buf[0] = 0 they sum to 1
+    // per iteration, so 100 iterations give 100. -O0 and -O1 do not fold and
+    // were always right.
+    const cases = .{
+        .{ .tag = "u64", .expected = "19801\n", .src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(512)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var w: i64 = 0
+        \\    while w < 64 {
+        \\        @write_u64(@ptr_add(buf, w * 8), w + 1)
+        \\        w += 1
+        \\    }
+        \\    var a0: i64 = 0
+        \\    var a1: i64 = 0
+        \\    var a2: i64 = 0
+        \\    var a3: i64 = 0
+        \\    var a4: i64 = 0
+        \\    var a5: i64 = 0
+        \\    var a6: i64 = 0
+        \\    var a7: i64 = 0
+        \\    var a8: i64 = 0
+        \\    var a9: i64 = 0
+        \\    var a10: i64 = 0
+        \\    var a11: i64 = 0
+        \\    var off: i64 = 2
+        \\    var j: i64 = 0
+        \\    while j < 32 {
+        \\        let p = @ptr_add(buf, (off + j) * 8)
+        \\        let v = @read_u64(p) as i64
+        \\        a0 += v
+        \\        a1 += v + 1
+        \\        a2 += v * 2
+        \\        a3 += v * 3
+        \\        a4 += v - j
+        \\        a5 += v + j
+        \\        a6 += v % 7
+        \\        a7 += v % 5
+        \\        a8 += v * j
+        \\        a9 += v - off
+        \\        a10 += v + off
+        \\        a11 += v * off
+        \\        j += 1
+        \\    }
+        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+        },
+        .{ .tag = "u8", .expected = "19099\n", .src =
+        \\fn main() -> i64 {
+        \\    let buf = @malloc(512)
+        \\    if buf == 0 as *u8 { return 1 }
+        \\    var w: i64 = 0
+        \\    while w < 200 {
+        \\        @write_u8(@ptr_add(buf, w), (w % 7) as u8)
+        \\        w += 1
+        \\    }
+        \\    var a0: i64 = 0
+        \\    var a1: i64 = 0
+        \\    var a2: i64 = 0
+        \\    var a3: i64 = 0
+        \\    var a4: i64 = 0
+        \\    var a5: i64 = 0
+        \\    var a6: i64 = 0
+        \\    var a7: i64 = 0
+        \\    var a8: i64 = 0
+        \\    var a9: i64 = 0
+        \\    var a10: i64 = 0
+        \\    var a11: i64 = 0
+        \\    var off: i64 = 2
+        \\    var j: i64 = 0
+        \\    while j < 100 {
+        \\        let p = @ptr_add(buf, off + j)
+        \\        let v = @read_u8(p) as i64
+        \\        a0 += v
+        \\        a1 += v + 1
+        \\        a2 += v * 2
+        \\        a3 += v * 3
+        \\        a4 += v - j
+        \\        a5 += v + j
+        \\        a6 += v % 7
+        \\        a7 += v % 5
+        \\        a8 += v * j
+        \\        a9 += v - off
+        \\        a10 += v + off
+        \\        a11 += v * off
+        \\        j += 1
+        \\    }
+        \\    printInt(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11)
+        \\    @free(buf)
+        \\    return 0
+        \\}
+        },
+    };
+    inline for (cases) |c| {
+        inline for (.{ .O0, .O1, .O2 }) |lvl| {
+            const elf = try compileSourceWithOpt(c.src, lvl);
+            defer std.testing.allocator.free(elf);
+            const res = try runElfCapture(std.testing.allocator, elf, "spillidx_" ++ c.tag ++ "_" ++ @tagName(lvl));
+            defer std.testing.allocator.free(res.stdout);
+            try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+            try std.testing.expectEqualStrings(c.expected, res.stdout);
+        }
+    }
+}
+
+test "a folded byte access encodes every base and index register it can get" {
+    // The folded byte encodings are new machine code: `movzbl`/`movb` with a
+    // SIB byte, a REX prefix that has to be present even when it looks
+    // redundant, and the mod=01 form that rbp and r13 force because a base
+    // field of 101 with mod=00 means "no base at all". A wrong REX bit picks a
+    // different register rather than faulting, so the failure is a plausible
+    // wrong number, not a crash.
+    //
+    // Four buffers kept live across one loop body is enough pressure for the
+    // allocator to place the bases in rbx, r12, r13 and r14 at -O2, which
+    // covers REX.B, the r13 displacement workaround (it emits
+    // `movzbq 0x0(%r13,%r9,1)`) and a shared index register. The stores run
+    // with the same spread, including a constant value folded into the
+    // instruction as an immediate.
+    //
+    // Expected values are the sums of the residues over q in 0..63, each split
+    // into whole cycles plus a tail: q % 5 is twelve cycles of 10 plus 0..3 =
+    // 126; q % 3 is twenty-one cycles of 3 = 63; the constant store is 7 * 64
+    // = 448; q % 11 is five cycles of 55 plus 0..8 = 275 + 36 = 311; q % 13 is
+    // four cycles of 78 plus 0..11 = 312 + 66 = 378.
+    const src =
+        \\fn main() -> i64 {
+        \\    let a = @malloc(64)
+        \\    let b = @malloc(64)
+        \\    let c = @malloc(64)
+        \\    let d = @malloc(64)
+        \\    if a == 0 as *u8 { return 1 }
+        \\    if b == 0 as *u8 { return 1 }
+        \\    if c == 0 as *u8 { return 1 }
+        \\    if d == 0 as *u8 { return 1 }
+        \\    var i: i64 = 0
+        \\    while i < 64 {
+        \\        @write_u8(@ptr_add(a, i), (i % 5) as u8)
+        \\        @write_u8(@ptr_add(b, i), (i % 3) as u8)
+        \\        @write_u8(@ptr_add(c, i), 7)
+        \\        @write_u8(@ptr_add(d, i * 1), (i % 11) as u8)
+        \\        i += 1
+        \\    }
+        \\    var s0: i64 = 0
+        \\    var s1: i64 = 0
+        \\    var s2: i64 = 0
+        \\    var s3: i64 = 0
+        \\    var s4: i64 = 0
+        \\    var q: i64 = 0
+        \\    while q < 64 {
+        \\        let pa = @ptr_add(a, q)
+        \\        let pb = @ptr_add(b, q)
+        \\        let pc = @ptr_add(c, q)
+        \\        let pd = @ptr_add(d, q)
+        \\        let nxt = q + 1
+        \\        s0 += @read_u8(pa) as i64
+        \\        s1 += @read_u8(pb) as i64
+        \\        s2 += @read_u8(pc) as i64
+        \\        s3 += @read_u8(pd) as i64
+        \\        s4 += q % 13
+        \\        q = nxt
+        \\    }
+        \\    printInt(s0)
+        \\    printInt(s1)
+        \\    printInt(s2)
+        \\    printInt(s3)
+        \\    printInt(s4)
+        \\    @free(a)
+        \\    @free(b)
+        \\    @free(c)
+        \\    @free(d)
+        \\    return 0
+        \\}
+    ;
+    const expected = "126\n63\n448\n311\n378\n";
+    inline for (.{ .O0, .O1, .O2 }) |lvl| {
+        const elf = try compileSourceWithOpt(src, lvl);
+        defer std.testing.allocator.free(elf);
+        const res = try runElfCapture(std.testing.allocator, elf, "bytefold4_" ++ @tagName(lvl));
+        defer std.testing.allocator.free(res.stdout);
+        try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+        try std.testing.expectEqualStrings(expected, res.stdout);
+    }
+}
+
+// ── @sha256 builtin: native code blob + cross-backend execution ──────────
+// The digest of "abc" is a fixed, independently published constant, so these
+// expected decimal byte values are an oracle that does not share code with the
+// implementation under test.
+const sha256_abc_decimal =
+    "186\n120\n22\n191\n143\n1\n207\n234\n" ++
+    "65\n65\n64\n222\n93\n174\n34\n35\n" ++
+    "176\n3\n97\n163\n150\n23\n122\n156\n" ++
+    "180\n16\n255\n97\n242\n0\n21\n173\n";
+
+const sha256_lir_source =
+    \\fn main() -> i64 {
+    \\    let data = @malloc(3)
+    \\    @write_u8(data, 97 as u8)
+    \\    @write_u8(@ptr_add(data, 1), 98 as u8)
+    \\    @write_u8(@ptr_add(data, 2), 99 as u8)
+    \\    let out = @malloc(32)
+    \\    @sha256(data, 3, out)
+    \\    let mut i = 0
+    \\    while i < 32 {
+    \\        printInt(@read_u8(@ptr_add(out, i)) as i64)
+    \\        i = i + 1
+    \\    }
+    \\    return 0
+    \\}
+;
+
+test "sha256 native code blob regression tests" {
+    _ = @import("sha256_blob.zig");
+}
+
+test "@sha256 native backend produces the correct digest end to end" {
+    const elf = try compileSourceWithOpt(sha256_lir_source, .O2);
+    defer std.testing.allocator.free(elf);
+    const res = try runElfCapture(std.testing.allocator, elf, "sha256_native");
+    defer std.testing.allocator.free(res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings(sha256_abc_decimal, res.stdout);
+}
+
+test "@sha256 vm backend produces the correct digest end to end" {
+    var comp = main.Compiler.initForTarget(sha256_lir_source, "<sha256_vm>", .O2, main.Target.host(), .vm);
+    comp.quiet = true;
+    var vm_res = try comp.runInVM(&[_][]const u8{}, true);
+    // runInVM allocates captured stdout with the page allocator; free with the
+    // same allocator (see driver.runInVM).
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqualStrings(sha256_abc_decimal, vm_res.stdout);
+}
+
+// ── freeProvenLocalStructs ─────────────────────────────────────────────────
+// A struct literal lowers to a `call_malloc` carrying IRGen's `struct_alloc`
+// marker plus one `field_store` per field, and the language never frees that
+// block, so a literal executed per loop iteration grows RSS without bound
+// (measured: 204 B/iteration for a 17-field struct; 0.26 MB per backward call
+// of the NoemaV3 training step). The pass releases the block after its last
+// use, but only where it can prove the block is unreachable afterwards. These
+// tests pin both halves: the release, and every escape that must block it.
+
+fn slConst(dest: u16, v: i64) ir_mod.IRInst {
+    return .{ .op = .const_int, .dest = dest, .imm = v };
+}
+fn slMalloc(dest: u16, size_v: u16, is_struct: bool) ir_mod.IRInst {
+    return .{ .op = .call_malloc, .dest = dest, .args = .{ size_v, 0, 0, 0, 0, 0, 0, 0 }, .arg_count = 1, .struct_alloc = is_struct };
+}
+fn slFStore(base: u16, val: u16, off: u16) ir_mod.IRInst {
+    return .{ .op = .field_store, .src1 = base, .src2 = val, .field_offset = off };
+}
+fn slFAccess(dest: u16, base: u16, off: u16) ir_mod.IRInst {
+    return .{ .op = .field_access, .dest = dest, .src1 = base, .field_offset = off };
+}
+fn slLoadLocal(dest: u16, slot: u16) ir_mod.IRInst {
+    return .{ .op = .load_local, .dest = dest, .slot = slot };
+}
+fn slLoadMem(dest: u16, addr: u16) ir_mod.IRInst {
+    return .{ .op = .load_mem, .dest = dest, .src1 = addr };
+}
+fn slCall2(dest: u16, callee: i32, a0: u16, a1: u16) ir_mod.IRInst {
+    return .{ .op = .call, .dest = dest, .callee_fn_idx = callee, .args = .{ a0, a1, 0, 0, 0, 0, 0, 0 }, .arg_count = 2 };
+}
+fn slRet(v: u16) ir_mod.IRInst {
+    return .{ .op = .ret, .src1 = v };
+}
+fn slJump(target: u16) ir_mod.IRInst {
+    return .{ .op = .jump, .target_block = target };
+}
+
+fn slCountOp(f: *const ir_mod.IRFn, bi: u16, op: ir_mod.IROp) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < f.blocks[bi].inst_count) : (i += 1) {
+        if (f.blocks[bi].insts[i].op == op) n += 1;
+    }
+    return n;
+}
+
+fn slFill(f: *ir_mod.IRFn, bi: u16, insts: []const ir_mod.IRInst) void {
+    f.blocks[bi].label = bi;
+    f.blocks[bi].inst_count = @intCast(insts.len);
+    for (insts, 0..) |ins, i| f.blocks[bi].insts[i] = ins;
+}
+
+/// fn0 is the callee under test (one parameter, the struct block, in slot 1);
+/// fn1 is the caller that builds a struct literal and passes it in.
+fn buildSlModule(module: *ir_mod.IRModule, callee: []const ir_mod.IRInst, caller_b0: []const ir_mod.IRInst, caller_b1: ?[]const ir_mod.IRInst) void {
+    module.init();
+    {
+        const f = &module.fns[0];
+        ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+        f.param_count = 1;
+        f.param_slots[1] = 1;
+        f.block_count = 1;
+        f.vreg_count = 64;
+        slFill(f, 0, callee);
+    }
+    {
+        const f = &module.fns[1];
+        ir_mod.IRModule.initFnSlot(f, 0, 1, 0, 0, 0);
+        f.block_count = if (caller_b1 == null) 1 else 2;
+        f.vreg_count = 64;
+        slFill(f, 0, caller_b0);
+        if (caller_b1) |b1| slFill(f, 1, b1);
+    }
+    module.fn_count = 2;
+}
+
+/// A callee that only reads through the struct: it takes the block address,
+/// dereferences a field and returns a scalar. Nothing it does can make the
+/// block reachable after the call returns.
+const slCalleeReads = [_]ir_mod.IRInst{
+    slLoadLocal(10, 1),
+    slFAccess(11, 10, 0),
+    slLoadMem(12, 11),
+    slRet(12),
+};
+
+/// The caller shape the training path is full of: build the literal, fill its
+/// fields, hand it to a kernel, keep the result.
+const slCaller = [_]ir_mod.IRInst{
+    slConst(20, 24),
+    slMalloc(21, 20, true),
+    slFStore(21, 20, 0),
+    slFStore(21, 20, 8),
+    slCall2(22, 0, 21, 20),
+    slRet(22),
+};
+
+test "freeProvenLocalStructs releases a struct literal after its last use" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    buildSlModule(module, &slCalleeReads, &slCaller, null);
+
+    try std.testing.expect(ir_opt.freeProvenLocalStructs(module));
+
+    const b = &module.fns[1].blocks[0];
+    try std.testing.expectEqual(@as(u16, 7), b.inst_count);
+    // Inserted directly after the call (the last use), before the `ret`.
+    try std.testing.expectEqual(ir_mod.IROp.call_free, b.insts[5].op);
+    try std.testing.expectEqual(@as(u16, 21), b.insts[5].args[0]);
+    try std.testing.expectEqual(@as(u8, 1), b.insts[5].arg_count);
+    try std.testing.expectEqual(ir_mod.IROp.ret, b.insts[6].op);
+}
+
+test "freeProvenLocalStructs keeps a block a callee can hand back" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // The callee returns the very pointer it was given, so the block is still
+    // reachable through the caller's `v22` after the call.
+    const callee_returns_param = [_]ir_mod.IRInst{ slLoadLocal(10, 1), slRet(10) };
+    buildSlModule(module, &callee_returns_param, &slCaller, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(u16, 6), module.fns[1].blocks[0].inst_count);
+}
+
+test "freeProvenLocalStructs keeps a block published into another object" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // Same callee, but the caller also stores the struct pointer into a second
+    // heap block, which outlives the literal's own scope.
+    const caller_publishes = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, true),
+        slMalloc(23, 20, true),
+        slFStore(21, 20, 0),
+        slFStore(23, 21, 0),
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_publishes, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    // v21 is published, so it must survive; v23 has no use at all beyond its
+    // own construction and is released where it was built.
+    const b = &module.fns[1].blocks[0];
+    try std.testing.expectEqual(@as(usize, 1), slCountOp(&module.fns[1], 0, .call_free));
+    var freed_v21 = false;
+    var i: usize = 0;
+    while (i < b.inst_count) : (i += 1) {
+        if (b.insts[i].op == .call_free and b.insts[i].args[0] == 21) freed_v21 = true;
+    }
+    try std.testing.expectEqual(false, freed_v21);
+}
+
+test "freeProvenLocalStructs keeps a block used outside its own block" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // The literal is built in B0 and consumed in B1, so no point in B0 runs
+    // exactly once after the last use.
+    const caller_b0 = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, true),
+        slFStore(21, 20, 0),
+        slJump(1),
+    };
+    const caller_b1 = [_]ir_mod.IRInst{
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_b0, &caller_b1);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 1, .call_free));
+}
+
+test "freeProvenLocalStructs leaves a plain @malloc alone" {
+    const module = try std.testing.allocator.create(ir_mod.IRModule);
+    defer std.testing.allocator.destroy(module);
+    // Identical shape, but the allocation is a user `@malloc`: its owner is the
+    // user, and only the user's `@free` may release it.
+    const caller_user_malloc = [_]ir_mod.IRInst{
+        slConst(20, 24),
+        slMalloc(21, 20, false),
+        slFStore(21, 20, 0),
+        slCall2(22, 0, 21, 20),
+        slRet(22),
+    };
+    buildSlModule(module, &slCalleeReads, &caller_user_malloc, null);
+
+    _ = ir_opt.freeProvenLocalStructs(module);
+
+    try std.testing.expectEqual(@as(usize, 0), slCountOp(&module.fns[1], 0, .call_free));
+    try std.testing.expectEqual(@as(u16, 5), module.fns[1].blocks[0].inst_count);
+}
+
+// Sixteen heap loads chained through arithmetic inside a single basic block.
+// The f64 SSE register cache keeps the intermediates in vector registers and
+// has to hand a victim back to its home slot once it runs out, and sixteen
+// live values do not fit into twelve registers - so this is the eviction path.
+// The two products at the end multiply values whose homes a victim overwrote.
+const fp_cache_eviction_lir_source =
+    \\fn chainA(p: *f64) -> f64 {
+    \\    let a1 = p[0] * 1.1 + 0.5
+    \\    let a2 = p[1] * 1.2 + 0.5
+    \\    let a3 = p[2] * 1.3 + 0.5
+    \\    let a4 = p[3] * 1.4 + 0.5
+    \\    let a5 = p[4] * 1.5 + 0.5
+    \\    let a6 = p[5] * 1.6 + 0.5
+    \\    let a7 = p[6] * 1.7 + 0.5
+    \\    let a8 = p[7] * 1.8 + 0.5
+    \\    let a9 = p[8] * 1.9 + 0.5
+    \\    let a10 = p[9] * 2.0 + 0.5
+    \\    let a11 = p[10] * 2.1 + 0.5
+    \\    let a12 = p[11] * 2.2 + 0.5
+    \\    let a13 = p[12] * 2.3 + 0.5
+    \\    let a14 = p[13] * 2.4 + 0.5
+    \\    let a15 = p[14] * 2.5 + 0.5
+    \\    let a16 = p[15] * 2.6 + 0.5
+    \\    let s1 = a1 + a2 + a3 + a4
+    \\    let s2 = a5 + a6 + a7 + a8
+    \\    let s3 = a9 + a10 + a11 + a12
+    \\    let s4 = a13 + a14 + a15 + a16
+    \\    let m1 = a1 * a16 - a2 * a15
+    \\    let m2 = a3 * a14 - a4 * a13
+    \\    let m3 = a5 * a12 / 3.0 - a6 * a11
+    \\    return s1 + s2 + s3 + s4 + m1 + m2 + m3
+    \\}
+    \\fn main() -> i64 {
+    \\    let p = @malloc(16 * 8) as *f64
+    \\    var i: i64 = 0
+    \\    while i < 16 { p[i] = ((i * 37) % 23) as f64 * 0.375 - 2.5 i = i + 1 }
+    \\    let r = chainA(p)
+    \\    print("A_SCALED=") printInt((r * 1000000.0) as i64) println("")
+    \\    print("A_RAW=") printFloat(r) println("")
+    \\    @free(p as *u8)
+    \\    return 0
+    \\}
+;
+
+// A loop-carried variable written by a register copy, plus a comparison against
+// a float literal that is only loaded on the branch that is not always taken.
+// Both spellings below must agree: a cached literal that survives a conditional
+// load, or a value written back over a register the allocator has already
+// handed to a dead vreg, shows up as a drifting accumulator instead of a crash.
+const fp_cache_conditional_literal_lir_source =
+    \\fn condLit(n: i64) -> f64 {
+    \\    var acc: f64 = 0.0
+    \\    var x: f64 = 1.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.0000001 + 0.25
+    \\        if x > 3.0 { acc = acc + x * 0.125 }
+    \\        acc = acc + (x + 1.0) * 0.125
+    \\        if x > 1000.0 { x = x * 0.5 }
+    \\        if x <= 0.5 { acc = acc - 0.0625 }
+    \\        i = i + 1
+    \\    }
+    \\    return acc + x
+    \\}
+    \\fn main() -> i64 {
+    \\    let r = condLit(5000)
+    \\    print("B_SCALED=") printInt((r * 1000000.0) as i64) println("")
+    \\    print("B_RAW=") printFloat(r) println("")
+    \\    return 0
+    \\}
+;
+
+test "fp cache eviction stays bit-exact against the uncached spelling" {
+    // `printInt` ends its own line, so the blank line below is the program
+    // text, not slack in the comparison.
+    const expected = "A_SCALED=22560104\n\nA_RAW=22.560104\n";
+    const source = fp_cache_eviction_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_cache_evict");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_cache_evict>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+test "fp cache across a conditional float literal stays bit-exact" {
+    const expected = "B_SCALED=658629795104\n\nB_RAW=658629.795105\n";
+    const source = fp_cache_conditional_literal_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_cache_cond_lit");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_cache_cond_lit>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+// Every comparison below is branched on, not stored, so this is the path the
+// fused floating-point compare-and-branch takes: ucomisd leaves the flags and
+// the jump reads them directly instead of a setcc/movzx/test sequence. @sqrt of
+// a negative number is the one NaN this language produces without trapping, and
+// the value has to come out of a heap slot so no constant folder sees it. All
+// four ordered relations must be false on NaN, `q == q` false and `q != q` true,
+// which is what the materialised-bool spelling gave before the fusion.
+const fp_fused_branch_nan_lir_source =
+    \\fn main() -> i64 {
+    \\    let p = @malloc(8) as *f64
+    \\    p[0] = 0.0 - 1.0
+    \\    let q = @sqrt(p[0])
+    \\    var hit: f64 = 0.0
+    \\    if q < 1.0 { hit = hit + 1.0 }
+    \\    if q <= 1.0 { hit = hit + 2.0 }
+    \\    if q > 1.0 { hit = hit + 4.0 }
+    \\    if q >= 1.0 { hit = hit + 8.0 }
+    \\    if q == q { hit = hit + 16.0 }
+    \\    if q != q { hit = hit + 32.0 }
+    \\    if q < q { hit = hit + 64.0 }
+    \\    if q >= q { hit = hit + 128.0 }
+    \\    print("NAN_HIT=") printFloat(hit) println("")
+    \\    print("Q=") printFloat(q) println("")
+    \\    @free(p as *u8)
+    \\    return 0
+    \\}
+;
+
+test "fused fp compare branches keep every relation false on NaN" {
+    const expected = "NAN_HIT=32.0\nQ=nan\n";
+    const source = fp_fused_branch_nan_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_fused_nan");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_fused_nan>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+// A loop-carried f64 reaches the emitter as a web of vregs tied together by the
+// copies that lower the phi: the header phi, one value per conditional arm, and
+// the latch copy that carries the result round the back edge. `analyzeFpWebs`
+// gives the whole web one reserved SSE register so the loop reads it there
+// instead of round-tripping through the GPR home on every block boundary, and
+// drops the store to a home that nothing but the web's own SSE instructions ever
+// reads. Two things have to survive that, and this source pins both: a member
+// read after the loop (`KEEP_X`, `DROP_X`, and the accumulator both functions
+// return) and a member read inside the loop by an op the SSE path does not serve
+// - `buf[i] = x` stores through the home, so `web_keep`'s web has to keep
+// writing it, and `BUF29`/`BUFSUM` read back what those stores wrote.
+// `web_drop` is the same loop with nothing but SSE reads inside it, which is the
+// spelling whose stores disappear. Both are compared against absolute numbers
+// rather than against each other, because a web that loses its value across the
+// back edge is silent in any comparison that computes both spellings the same
+// wrong way: the native ELF and the VM have to print exactly these six lines.
+// (`LIR_NO_FP_WEB=1` on the same source prints them too; the switch cannot be
+// set from inside a test, so that A/B lives in the perf probe.)
+const fp_web_loop_carried_lir_source =
+    \\fn web_keep(n: i64, buf: *f64) -> f64 {
+    \\    var x: f64 = 1.5
+    \\    var s: f64 = 0.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.25 + 0.5
+    \\        if x > 100.0 { x = x * 0.5 }
+    \\        buf[i] = x
+    \\        s = s + x
+    \\        i = i + 1
+    \\    }
+    \\    print("KEEP_X=") printFloat(x) println("")
+    \\    return s
+    \\}
+    \\
+    \\// The same loop with nothing but SSE reads inside it: every member of the web
+    \\// except the one read after the loop can stop writing its home.
+    \\fn web_drop(n: i64) -> f64 {
+    \\    var x: f64 = 1.5
+    \\    var s: f64 = 0.0
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        x = x * 1.25 + 0.5
+    \\        if x > 100.0 { x = x * 0.5 }
+    \\        s = s + x * 0.25 - 0.125
+    \\        i = i + 1
+    \\    }
+    \\    print("DROP_X=") printFloat(x) println("")
+    \\    return s
+    \\}
+    \\
+    \\fn main() -> i64 {
+    \\    let buf = @malloc(64 * 8) as *f64
+    \\    var k: i64 = 0
+    \\    while k < 64 {
+    \\        buf[k] = 0.0
+    \\        k = k + 1
+    \\    }
+    \\    let a = web_keep(30, buf)
+    \\    let b = web_drop(30)
+    \\    print("KEEP_S=") printFloat(a) println("")
+    \\    print("DROP_S=") printFloat(b) println("")
+    \\    print("BUF29=") printFloat(buf[29]) println("")
+    \\    print("BUFSUM=") printFloat(buf[0] + buf[15] + buf[29]) println("")
+    \\    @free(buf as *u8)
+    \\    return 0
+    \\}
+;
+
+test "loop-carried f64 webs hold their value across the back edge" {
+    const expected = "KEEP_X=93.807193\nDROP_X=93.807193\nKEEP_S=1606.206858\n" ++
+        "DROP_S=397.801714\nBUF29=93.807193\nBUFSUM=157.354683\n";
+    const source = fp_web_loop_carried_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "fp_web_loop");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<fp_web_loop>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
+}
+
+/// Regression source for a miscompile in the native -O2 emitter: a modulo whose
+/// divisor is a runtime value, inside a function that also gets a small callee
+/// inlined before an early `return`. The divisor used to be homed in rcx for the
+/// hardware `div`, and the inlined fill's store of its 0.0 constant picked rcx as
+/// scratch, so the divisor reached the division-by-zero check as zero and the
+/// program trapped (SIGILL) instead of computing a remainder.
+const mod_divisor_inlined_fill_lir_source =
+    \\// A runtime modulo and an inlined zero-fill share one function body. The divisor
+    \\// used to be homed in rcx so the hardware `div` could read it straight from
+    \\// there, while the fill's store of the 0.0 constant picked rcx as its scratch
+    \\// register: the divisor became zero, and the division-by-zero check trapped
+    \\// where the program should have computed a remainder. Every backend agrees once
+    \\// the emitter's reserved scratch registers stay out of the allocator's hands.
+    \\//
+    \\// The three ingredients all matter, so keep them together: a callee small
+    \\// enough to inline, a `return` before it that makes the inlined body land in the
+    \\// middle of the caller's live ranges, and a modulo whose divisor is a runtime
+    \\// value (a constant divisor takes the magic-number path and never asks for rcx).
+    \\fn zero_buf(out: *f64, n: i64) {
+    \\    var i: i64 = 0
+    \\    while i < n {
+    \\        out[i] = 0.0
+    \\        i = i + 1
+    \\    }
+    \\}
+    \\
+    \\fn span_embed(span_ptr: *u8, span_len: i64, d_embed: i64, out_emb: *f64, cnt: *i64) {
+    \\    if span_len <= 0 {
+    \\        return
+    \\    }
+    \\    zero_buf(out_emb, d_embed)
+    \\    var i: i64 = 0
+    \\    while i < span_len {
+    \\        let b = (@read_u8(@ptr_add(span_ptr, i)) as i64) & 255
+    \\        let bucket = (b * 7 + i * 3) % d_embed
+    \\        let centered = ((b as f64) - 127.5) / 127.5
+    \\        out_emb[bucket] = out_emb[bucket] + centered
+    \\        i = i + 1
+    \\    }
+    \\    cnt[0] = i
+    \\}
+    \\
+    \\fn main() -> i64 {
+    \\    let n: i64 = 512
+    \\    let buf = @malloc(n) as *u8
+    \\    var k: i64 = 0
+    \\    while k < n {
+    \\        @write_u8(@ptr_add(buf, k), ((k * 37 + 11) % 251) as u8)
+    \\        k = k + 1
+    \\    }
+    \\    let d: i64 = 64
+    \\    let emb = @malloc(d * 8) as *f64
+    \\    let cnt = @malloc(8) as *i64
+    \\    cnt[0] = -1
+    \\    var zi: i64 = 0
+    \\    while zi < d {
+    \\        emb[zi] = 0.0
+    \\        zi = zi + 1
+    \\    }
+    \\    span_embed(buf, n, d, emb, cnt)
+    \\    var acc: f64 = 0.0
+    \\    var q: i64 = 0
+    \\    while q < d {
+    \\        acc = acc + emb[q] * ((q + 1) as f64)
+    \\        q = q + 1
+    \\    }
+    \\    print("CNT=")
+    \\    printInt(cnt[0])
+    \\    print("ACC=")
+    \\    printInt((acc * 1000000000.0) as i64)
+    \\    print("E0=")
+    \\    printInt((emb[0] * 1000000000.0) as i64)
+    \\    print("E7=")
+    \\    printInt((emb[7] * 1000000000.0) as i64)
+    \\    print("E31=")
+    \\    printInt((emb[31] * 1000000000.0) as i64)
+    \\    print("E63=")
+    \\    printInt((emb[63] * 1000000000.0) as i64)
+    \\    @free(buf)
+    \\    @free(emb)
+    \\    @free(cnt)
+    \\    return 0
+    \\}
+;
+
+test "a runtime modulo's divisor survives an inlined zero-fill" {
+    const expected = "CNT=512\nACC=-429764705882\nE0=1317647058\nE7=-501960784\nE31=1188235294\nE63=-733333333\n";
+    const source = mod_divisor_inlined_fill_lir_source;
+
+    const elf = try compileSourceWithOpt(source, .O2);
+    defer std.testing.allocator.free(elf);
+    const run_res = try runElfCapture(std.testing.allocator, elf, "mod_divisor_fill");
+    defer std.testing.allocator.free(run_res.stdout);
+    try std.testing.expectEqual(@as(u8, 0), run_res.exit_code);
+    try std.testing.expectEqualStrings(expected, run_res.stdout);
+
+    var compiler = main.Compiler.initForTarget(source, "<mod_divisor_fill>", .O2, main.Target.host(), .vm);
+    compiler.quiet = true;
+    var vm_res = try compiler.runInVM(&[_][]const u8{"prog"}, true);
+    defer vm_res.deinit(std.heap.page_allocator);
+    try std.testing.expect(!vm_res.trapped);
+    try std.testing.expectEqual(@as(i64, 0), vm_res.exit_code);
+    try std.testing.expectEqualStrings(expected, vm_res.stdout);
 }

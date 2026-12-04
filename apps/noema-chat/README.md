@@ -61,7 +61,9 @@ estimated client-side: an unavailable value renders as an em dash.
   return, so an idle page costs nothing.
 * **No GPU-heavy styling.** No blur, backdrop-filter, animated gradients or shadows on scroll; depth
   comes from flat colour steps that composite on the CPU.
-* **One subprocess per uncached run**, native binary first, `lir run --backend=vm` only as fallback.
+* **One subprocess per uncached run**, native binary first: the operator's prebuilt ELF, else the
+  program compiled once at startup into the private work directory and spawned directly, and
+  `lir run --backend=vm` only on a host that cannot execute a compiled ELF.
 
 ## Run locally
 
@@ -70,8 +72,11 @@ start the web app:
 
 ```sh
 zig build -Doptimize=ReleaseFast
-# NOEMA v3 needs its two LIR binaries; the server falls back to `lir run` on the
-# .lir sources if they are missing, but the native binaries are ~100x faster.
+# NOEMA v3 wants its two LIR binaries. They are an optimisation, not a
+# requirement: when one is missing the server compiles that program once at
+# startup into its private work directory and spawns the result directly. Those
+# builds are serialized on purpose - two concurrent `lir build` runs peak around
+# 1.5 GB resident each and were OOM-killed on a 3.9 GB host.
 ./zig-out/bin/lir build ai/noema_v3_chat_backend.lir -o zig-out/bin/noema_v3_chat_backend
 ./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -o zig-out/bin/noema_v3_upload_trainer
 node apps/noema-chat/server.mjs
@@ -82,7 +87,8 @@ The `noema_v3` models work against the committed production graph
 legacy Φ selectors are optional and additionally need `node apps/noema-chat/train-included-corpus.mjs`.
 
 Open `http://localhost:4173`. Set `PORT` or `LIR_BIN` to override the defaults.
-The server binds to `0.0.0.0` for Arena preview support. The included trainer
+The server binds to `127.0.0.1`; exposing it - for an Arena preview, say - takes an explicit
+`NOEMA_CHAT_HOST=0.0.0.0`. The included trainer
 publishes an increasing `pretrain_large_vNNN.nps` checkpoint and atomically
 updates `pretrain_large_latest.nps` (both ignored by Git). The UI shows the
 current version's filename/date; if no included checkpoint exists, it disables
@@ -147,6 +153,14 @@ A prompt may be up to 2048 UTF-8 bytes; the server rejects longer input with `41
 the backend. `CHAT_TIMEOUT_MS` (default 30 s) bounds a single run, `CHAT_CACHE_SIZE` (default 64)
 bounds the exact-response cache, and `TRAIN_TIMEOUT_MS` (default none) is an optional deployment
 policy for training.
+
+`NOEMA_V3_LIR_BACKEND` pins how a LIR program is executed: `compiled` builds each one once into the
+private work directory and spawns the ELF, `vm` routes every run through `lir run --backend=vm`, and
+an unrecognised value aborts startup rather than silently choosing one. Left unset, the server
+probes at startup - it compiles and runs a one-line program, and only a host that prints `PROBE_OK`
+takes the compiled path, since the zero-dependency ELF emitter targets x86_64-linux and a temp
+directory mounted `noexec` can build but not exec. `/api/health` reports per program which spelling
+it actually got (`native-x86_64-o2` or `vm`), so the label cannot claim a binary that is not there.
 
 ### Why the numbers are trustworthy
 

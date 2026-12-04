@@ -144,13 +144,22 @@ pub const IROp = enum {
     call_syscall,
     call_memcpy,
     call_memset,
+    /// @sha256(data: *u8, len: i64, out: *u8) -> void. Writes the 32-byte
+    /// SHA-256 digest of data[0..len] to out[0..32]. args = {data, len, out}.
+    call_sha256,
     call_printptr,
     call_malloc,
     call_free,
     call_ptr_add,
-    // Bounds-hoist guard: args[0] = base ptr vreg. Emitted in a loop preheader
-    // by hoistBoundsChecks; succeeds only when the whole buffer the loop will
-    // touch provably lies inside the heap. Purely a codegen marker.
+    // Bounds-hoist guard: args[0] = start address vreg; the length is `imm`
+    // when arg_count == 1, or the runtime vreg args[1] when arg_count == 2.
+    // Emitted only by the sound span hoist (Issue #2 Option A, see the
+    // BOUNDS-HOIST section in ir_opt.zig), which proves every access it
+    // unchecks lies inside [start, start+len). Backends lower it to the same
+    // chunk verifier the per-access path uses (__lir_chk_ptr_n / lir_chk_ptr_n
+    // / resolveSlice), so the range is checked once per loop entry instead of
+    // once per access. The old heap-range form it replaces could not prove
+    // that loop-varying accesses stay inside their chunk and is gone.
     bounds_hoist_guard,
     call_read_byte,
     call_write_byte,
@@ -173,6 +182,9 @@ pub const IROp = enum {
     call_open,
     call_read,
     call_write,
+    call_pread, // positional read: pread(fd, buf, count, offset) -> bytes read (stateless, thread-safe)
+    call_pwrite, // positional write: pwrite(fd, buf, count, offset) -> bytes written
+    call_lseek, // reposition: lseek(fd, offset, whence) -> new offset
     call_close,
     call_unlink,
     call_mkdir,
@@ -268,6 +280,7 @@ pub const IROp = enum {
             .call_syscall,
             .call_memcpy,
             .call_memset,
+            .call_sha256,
             .call_printptr,
             .call_malloc,
             .call_free,
@@ -285,6 +298,9 @@ pub const IROp = enum {
             .call_open,
             .call_read,
             .call_write,
+            .call_pread,
+            .call_pwrite,
+            .call_lseek,
             .call_close,
             .call_unlink,
             .call_mkdir,
@@ -383,8 +399,22 @@ pub const IRInst = struct {
     arg_count: u8 = 0,
     slot: u16 = 0, // stack slot for load_local / store_local / addr_of / alloca
     field_offset: u16 = 0, // for field_access / field_store
-    // Set by hoistBoundsChecks when a bulk access runs under a preheader guard.
+    // When false (the default, and what every pass except bounds-hoisting
+    // leaves it at) the backends emit the chunk-precise per-access check for
+    // bulk reads/writes. The sound span hoist in ir_opt.zig sets it only for
+    // accesses it proved lie inside the [start, start+len) range that a
+    // `bounds_hoist_guard` on the loop's entry edge verifies at runtime.
     unchecked_access: bool = false,
+    // Only meaningful on `call_malloc`. Set by IRGen when the allocation backs
+    // a struct literal (`S { ... }`), whose block the language never frees:
+    // struct values are immutable aggregates with no destructor and no
+    // user-visible `@free`. freeProvenLocalStructs in ir_opt.zig looks for this
+    // marker and releases the block right after its last provably non-escaping
+    // use, so a struct literal executed inside a loop stops growing RSS. Every
+    // other `call_malloc` (user `@malloc`, arrays, tuples, closures) keeps the
+    // default false and is left alone: those blocks have an owner the user or
+    // another lowering is responsible for.
+    struct_alloc: bool = false,
 };
 
 pub const MAX_INSTS_PER_BLOCK: u32 = 384;
@@ -406,6 +436,25 @@ pub const IRFn = struct {
     owner_struct_plus1: u32 = 0,
     param_slots: [8]u32 = .{0} ** 8,
     param_count: u32 = 0,
+    // Bit pi is set when parameter pi has a pointer-like declared type
+    // (pointer, string, struct, array, map, chan, fn, tuple, or unknown -
+    // the conservative default). fnRetainsArgs in ir_opt.zig only seeds the
+    // parameter alias set from pointer-like parameters: storing a scalar
+    // parameter into memory can never retain a caller's block. Set from
+    // sema's declared parameter types by IRGen; 0xFF (all pointer-like)
+    // whenever sema info is unavailable, preserving the old behaviour.
+    param_ptr_mask: u8 = 0xFF,
+    // Bit pi is set when parameter pi has a STRUCT-VALUE declared type
+    // (sema `.struct_t`), as opposed to a raw pointer (`.ptr`, `.ptr_float`,
+    // `.ptr_byte`) or a scalar. A struct-value parameter is always a valid,
+    // fixed-size, non-null allocation that lives inside one chunk, so the
+    // accesses on it can be span-guarded once at the parameter load instead of
+    // probed per access (ir_opt.zig elideStructParamChecks, section 18.4).
+    // Raw-pointer parameters are nullable and have a runtime length the
+    // compiler cannot see, so they are deliberately NOT in this mask and keep
+    // their per-access checks. 0 (no struct params) whenever sema info is
+    // unavailable - the conservative default that emits no guards.
+    param_struct_mask: u8 = 0,
     blocks: [MAX_BLOCKS_PER_FN]IRBlock = undefined,
     block_count: u16 = 0,
     total_locals: u32 = 0,
@@ -464,6 +513,8 @@ pub const IRModule = struct {
         f.owner_struct_plus1 = owner_struct_plus1;
         @memset(&f.param_slots, 0);
         f.param_count = 0;
+        f.param_ptr_mask = 0xFF;
+        f.param_struct_mask = 0;
         f.block_count = 0;
         f.total_locals = 0;
         f.vreg_count = 1;

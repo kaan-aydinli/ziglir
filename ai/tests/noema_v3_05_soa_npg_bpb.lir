@@ -92,7 +92,8 @@ fn run_training_and_checkpoint_suite(out_flags: *i64) {
 
     let tcfg = Nv3TrainerCfg {
         d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
-        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202603
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 202603,
+        n_levels: NV3_DEFAULT_N_LEVELS
     }
     let tr = nv3_trainer_create(tcfg)
 
@@ -131,7 +132,8 @@ fn run_training_and_checkpoint_suite(out_flags: *i64) {
 
     let tcfg_other = Nv3TrainerCfg {
         d_model: 6, d_k: 4, d_h: 8, conv_k: 3,
-        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 999991
+        coarse_ckpt: 8, fine_ckpt: 2, use_fp32_ckpt: 1, seed: 999991,
+        n_levels: NV3_DEFAULT_N_LEVELS
     }
     let tr_reload = nv3_trainer_create(tcfg_other)
     let ld64 = nv3_trainer_load_npg(tr_reload, p_f64)

@@ -211,40 +211,24 @@ fn nv3_haib_seq_full_fwd_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqG
     @free(dm_work as *u8)
 }
 
-// Two-level segment-checkpointed forward+backward.
-//   coarse_len: Level-1 macro-segment length C1
-//   fine_len:   Level-2 micro-segment length C2
-//   use_fp32_ckpt: if 1, coarse+fine checkpoint pools store HAIB M states in *f32 (4 bytes/cell);
-//                  if 0, stores exact *f64 boundary states.
-fn nv3_haib_seq_two_level_fwd_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad,
-                                  coarse_len: i64, fine_len: i64, use_fp32_ckpt: i64) {
-    var grad = grad_in
+/// The forward half of the two-level scheme, on its own: walks the sequence once,
+/// emits r_out for every position and snapshots the coarse-segment boundary states
+/// into coarse_pool (f32 cells when use_fp32_ckpt, exact f64 otherwise).
+///
+/// This is the *same* loop the checkpointed forward+backward runs - extracted, not
+/// reimplemented - so a forward-only caller and a training caller see bit-identical
+/// reads, including the per-step f32 quantization of the recurrent state, which is
+/// part of the model's numerics and not a checkpointing detail.
+fn nv3_haib_seq_fwd_snap(seq: Nv3HaibSeq, coarse_pool: *u8, m_scratch: *f64,
+                         coarse_len: i64, use_fp32_ckpt: i64) {
     let t_len = seq.t_len
     let mn = seq.d_v * seq.d_k
-    let n_coarse = nv3_div_ceil(t_len, coarse_len)
-    let n_fine_max = nv3_div_ceil(coarse_len, fine_len)
-
-    // Allocate ONLY O(T/C1 + C1/C2 + C2) state buffers (never O(T)).
-    var coarse_bytes = (n_coarse + 1) * mn * 8
-    var fine_bytes = (n_fine_max + 1) * mn * 8
-    if use_fp32_ckpt != 0 {
-        coarse_bytes = (n_coarse + 1) * mn * 4
-        fine_bytes = (n_fine_max + 1) * mn * 4
-    }
-    let coarse_pool = @malloc(coarse_bytes)
-    let fine_pool = @malloc(fine_bytes)
-    let micro_states = @malloc((fine_len + 1) * mn * 8) as *f64
-
-    let m_cur = @malloc(mn * 8) as *f64
+    let m_cur = m_scratch
     let m_nxt = @malloc(mn * 8) as *f64
     let m_zero = @malloc(mn * 8) as *f64
-    let dm_rec = @malloc(mn * 8) as *f64
-    let dm_work = @malloc(mn * 8) as *f64
     nv3_zero(m_zero, mn)
-    nv3_zero(dm_rec, mn)
     nv3_copy(m_cur, seq.m0, mn)
 
-    // Forward pass: emit r_out and snapshot ONLY coarse segment boundaries.
     var t: i64 = 0
     while t < t_len {
         if (t % coarse_len) == 0 {
@@ -270,6 +254,68 @@ fn nv3_haib_seq_two_level_fwd_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3Hai
         }
         t = t + 1
     }
+    @free(m_nxt as *u8)
+    @free(m_zero as *u8)
+}
+
+/// Forward only: produce seq.r_out and nothing else.
+///
+/// Why this exists: `nv3_ek_hnb_level_run` used to call the checkpointed
+/// forward+backward unconditionally, so the three forward-only levels of a step -
+/// and all three levels of an evaluation pass, which never asks for gradients -
+/// paid for the backward's two recomputation sweeps and its reverse pass, writing
+/// results into throwaway buffers. That is roughly three quarters of the level's
+/// cost spent on numbers nobody reads. The reads this produces are bit-identical to
+/// the ones the combined path produced, because both run nv3_haib_seq_fwd_snap.
+fn nv3_haib_seq_fwd_only(seq: Nv3HaibSeq, coarse_len: i64, use_fp32_ckpt: i64) {
+    let mn = seq.d_v * seq.d_k
+    let n_coarse = nv3_div_ceil(seq.t_len, coarse_len)
+    var pool_bytes = (n_coarse + 1) * mn * 8
+    if use_fp32_ckpt != 0 { pool_bytes = (n_coarse + 1) * mn * 4 }
+    let coarse_pool = @malloc(pool_bytes)
+    let m_cur = @malloc(mn * 8) as *f64
+    nv3_haib_seq_fwd_snap(seq, coarse_pool, m_cur, coarse_len, use_fp32_ckpt)
+    @free(coarse_pool)
+    @free(m_cur as *u8)
+}
+
+// Two-level segment-checkpointed forward+backward.
+//   coarse_len: Level-1 macro-segment length C1
+//   fine_len:   Level-2 micro-segment length C2
+//   use_fp32_ckpt: if 1, coarse+fine checkpoint pools store HAIB M states in *f32 (4 bytes/cell);
+//                  if 0, stores exact *f64 boundary states.
+fn nv3_haib_seq_two_level_fwd_bwd(seq: Nv3HaibSeq, dr_seq: *f64, grad_in: Nv3HaibSeqGrad,
+                                  coarse_len: i64, fine_len: i64, use_fp32_ckpt: i64) {
+    var grad = grad_in
+    let t_len = seq.t_len
+    let mn = seq.d_v * seq.d_k
+    let n_coarse = nv3_div_ceil(t_len, coarse_len)
+    let n_fine_max = nv3_div_ceil(coarse_len, fine_len)
+
+    // Allocate ONLY O(T/C1 + C1/C2 + C2) state buffers (never O(T)).
+    var coarse_bytes = (n_coarse + 1) * mn * 8
+    var fine_bytes = (n_fine_max + 1) * mn * 8
+    if use_fp32_ckpt != 0 {
+        coarse_bytes = (n_coarse + 1) * mn * 4
+        fine_bytes = (n_fine_max + 1) * mn * 4
+    }
+    let coarse_pool = @malloc(coarse_bytes)
+    let fine_pool = @malloc(fine_bytes)
+    let micro_states = @malloc((fine_len + 1) * mn * 8) as *f64
+
+    let m_cur = @malloc(mn * 8) as *f64
+    let dm_rec = @malloc(mn * 8) as *f64
+    let dm_work = @malloc(mn * 8) as *f64
+    nv3_zero(dm_rec, mn)
+
+    nv3_haib_seq_fwd_snap(seq, coarse_pool, m_cur, coarse_len, use_fp32_ckpt)
+
+    // Scratch for the backward's own recomputation sweeps: they need a zero state
+    // for reset positions and a next-state buffer to step into. The forward pass
+    // above keeps its own, so a forward-only caller never allocates these.
+    let m_nxt = @malloc(mn * 8) as *f64
+    let m_zero = @malloc(mn * 8) as *f64
+    nv3_zero(m_zero, mn)
 
     // Backward pass: reverse over coarse blocks, recomputing fine checkpoints per coarse block,
     // then reverse over fine blocks, recomputing micro-window states per fine block.

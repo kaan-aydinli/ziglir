@@ -4,8 +4,49 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 const std = @import("std");
+
+/// Hot-loop alignment modulus, in bytes.
+///
+/// Loop headers are padded so their first instruction starts on a
+/// ALIGN_LOOP_MOD boundary. The front end fetches/decodes 16-byte windows and
+/// groups instructions into 32-byte regions, so a loop header that straddles a
+/// region boundary re-decodes on every iteration; the penalty is paid once per
+/// iteration and is invisible in instruction counts.
+///
+/// Measured on the NOEMA v3 trainer (ai/noema_v3/perf/loop_alignment.md):
+/// q6_compute_cost_ms 4467 -> 4177 (-6.5%), faster in 8/9 paired rounds, with
+/// bit-identical training output. 16 was measurably worse than 32 here, 64 was
+/// worse than both, and aligning function entries as well regressed q6 by 9.7%.
+const ALIGN_LOOP_MOD: u32 = 32;
+
+const builtin = @import("builtin");
+
+/// Sampled once per compile, from the machine the compiler is running on.
+///
+/// LIR's native backend already emits code for exactly this machine: a static
+/// ELF with no interpreter, no libc, no dynamic relocations and hand-written
+/// syscalls. Nothing about the artifact is portable to another ABI, so learning
+/// which instructions the host decodes is not a new assumption -- it is the
+/// assumption the backend already makes. What changes is that an instruction
+/// the host lacks must never reach the artifact, because a #UD on someone
+/// else's older CPU is a silent crash. That is why every feature consumed here
+/// is paired with a fail-closed guard in emitStartStub.
+fn hostHasPopcnt() bool {
+    if (builtin.target.cpu.arch != .x86_64) return false;
+    var leaf1: [4]u32 = .{ 0, 0, 0, 0 };
+    // CPUID leaf 1, subleaf 0. The results are written through a pointer
+    // because Zig 0.13 inline asm allows at most one output value.
+    asm volatile ("cpuid\n\tmov %%eax,(%[p])\n\tmov %%ebx,4(%[p])\n\tmov %%ecx,8(%[p])\n\tmov %%edx,12(%[p])"
+        :
+        : [leaf] "{eax}" (@as(u32, 1)),
+          [sub] "{ecx}" (@as(u32, 0)),
+          [p] "r" (@intFromPtr(&leaf1[0])),
+        : "eax", "ebx", "ecx", "edx", "memory");
+    return (leaf1[2] >> 23) & 1 == 1; // CPUID.1:ECX.POPCNT[bit 23]
+}
 const util = @import("util.zig");
 const ir_mod = @import("ir.zig");
+const sha256_blob = @import("sha256_blob.zig");
 
 const IRModule = ir_mod.IRModule;
 const IRFn = ir_mod.IRFn;
@@ -32,6 +73,42 @@ const CALLER_SAVED_POOL = [_]u8{ 8, 9, 10, 6, 7 }; // r8, r9, r10, rsi, rdi (r11
 const CALLEE_SAVED_POOL = [_]u8{ 3, 12, 13, 14, 15 }; // rbx, r12, r13, r14, r15
 const ALL_ALLOC_REGS = [_]u8{ 8, 9, 10, 6, 7, 3, 12, 13, 14, 15 };
 const NO_REG: u8 = 0xFF;
+
+/// No SSE register currently holds this vreg's f64 value.
+const NO_XMM: u8 = 0xFF;
+/// SSE registers owned by the f64 register cache. xmm0..xmm3 are the emitter's
+/// own scratch: every SSE sequence it already emits (the f64 arithmetic below,
+/// the sqrt/round/floor builtins) works in those four, and so do the runtime
+/// routines at the end of this file. xmm4..xmm15 are untouched by all of that,
+/// which is also what lets a bounds-check trap call run without disturbing a
+/// cached value: the trap routines stay inside xmm0..xmm3.
+const FP_XMM_FIRST: u8 = 4;
+const FP_XMM_LAST: u8 = 15;
+const FP_XMM_COUNT: usize = FP_XMM_LAST - FP_XMM_FIRST + 1;
+/// How many literal factors one loop may keep in SSE registers across its back
+/// edge. Four is what the inner loops of the training kernels use, and it leaves
+/// eight of the twelve cache registers to the round-robin.
+const FP_PIN_MAX: usize = 4;
+/// How many blocks outside a pinned loop may jump into its header. Each one is a
+/// place the loads have to be emitted, and a loop with more entries than this is
+/// left alone rather than given a longer tail of loads.
+const FP_PIN_MAX_PREDS: usize = 8;
+/// How many phi webs one loop may keep in SSE registers of their own, how many
+/// vregs one web may have, and how far the merge that builds them is willing to
+/// look. A web is the set of f64 vregs that the copies lowering one loop-carried
+/// variable tie together - the header phi, a value per arm and the latch copy -
+/// and they hold the same number at different points of one iteration, so they
+/// share one register.
+const FP_WEB_MAX: usize = 3;
+const FP_WEB_MAX_MEMBERS: usize = 8;
+const FP_WEB_CAND_MAX: usize = 8;
+const FP_WEB_MAX_EDGES: usize = 32;
+/// Pins and webs together. Twelve cache registers minus this is what the
+/// round-robin still has for a loop's intermediates, and four is the least that
+/// leaves a chain of the usual length unevicted.
+const FP_RESERVE_MAX: usize = 8;
+/// "This vreg belongs to no phi web", the u8 counterpart of NO_XMM.
+const NO_WEB: u8 = 0xFF;
 
 const MAX_CODE_BYTES = 2097152;
 const MAX_RODATA_BYTES = 262144;
@@ -80,6 +157,7 @@ const TargetKind = enum(u8) {
     str_to_float_fn,
     sin_fn,
     cos_fn,
+    sha256_fn,
     map_new_fn,
     map_set_fn,
     map_get_fn,
@@ -211,6 +289,10 @@ pub const IRCodegen = struct {
     str_to_float_offset: u32 = 0,
     sin_offset: u32 = 0,
     cos_offset: u32 = 0,
+    // Offset of the copied SHA-256 machine-code blob in the runtime section,
+    // and the rodata offset of its 64-entry round-constant table K.
+    sha256_offset: u32 = 0,
+    sha256_k_rodata_off: u32 = 0,
     map_new_offset: u32 = 0,
     map_set_offset: u32 = 0,
     map_get_offset: u32 = 0,
@@ -241,6 +323,25 @@ pub const IRCodegen = struct {
     // Per-vreg allocation state (for current function)
     vreg_reg: [MAX_VREGS]u8 = undefined,
     vreg_spill_slot: [MAX_VREGS]u32 = undefined,
+    // ── addressing-mode fold state (see planAddrFolds) ──────────────────
+    // Keyed by the `call_ptr_add` result vreg. `vreg_fold_base[v] == 0`
+    // means v is not folded and the ordinary paths run.
+    vreg_fold_base: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
+    vreg_fold_idx: [MAX_VREGS]u16 = .{0} ** MAX_VREGS,
+    vreg_fold_scale: [MAX_VREGS]u8 = .{0} ** MAX_VREGS,
+    vreg_fold_disp: [MAX_VREGS]i32 = .{0} ** MAX_VREGS,
+    /// Set when the folded access is a byte access rather than a 64-bit one, so
+    /// the emitter picks `movzbl`/`movb` instead of `mov`. Decided together with
+    /// the rest of the fold in planAddrFolds and read only by
+    /// emitFoldedMemAccess; the two can never disagree about the width because
+    /// there is one table.
+    vreg_fold_byte: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
+    /// A vreg whose defining instruction is folded into a memory operand and
+    /// therefore must not be emitted at all.
+    vreg_fold_away: [MAX_VREGS]bool = .{false} ** MAX_VREGS,
+    /// Registers this function's allocator handed to a vreg. Scratch picks
+    /// stay away from them, which the unfolded paths cannot promise.
+    reg_is_allocated: [16]bool = .{false} ** 16,
     vreg_def_cnt: [MAX_VREGS]u16 = undefined,
     vreg_last_use: [MAX_VREGS]u32 = undefined,
     vreg_start: [MAX_VREGS]u32 = undefined,
@@ -257,6 +358,12 @@ pub const IRCodegen = struct {
     /// register holds the same bits. 0 means "not a duplicate".
     vreg_keep_const_dup: [MAX_VREGS]u16 = undefined,
     vreg_copy_hint: [MAX_VREGS]u16 = undefined,
+    /// Set when `r = select (x > neg x) ? x : neg x` was recognised as |x| and
+    /// `r` was folded onto `x`'s register. The emitter reads this as the
+    /// authority on whether to fuse: the allocator has already merged the two
+    /// live ranges, so emitting the three instructions one at a time would
+    /// write the result over a value the generic `.select` path still reads.
+    vreg_abs_alias: [MAX_VREGS]u16 = undefined,
     vreg_pref_hw_reg: [MAX_VREGS]u8 = undefined,
     /// Magic multipliers of constant divisors used inside a loop, parked in a
     /// callee-saved register for the whole function (one `movabs` at entry
@@ -271,8 +378,95 @@ pub const IRCodegen = struct {
     pending_keep_const_vregs: [MAX_VREGS]u16 = undefined,
     pending_keep_const_count: usize = 0,
     cur_keep_const_count: usize = 0,
+    /// ── f64 SSE register cache ────────────────────────────────────────
+    /// The floating-point ops below hold f64 values as bit patterns in GPR
+    /// vregs, so each add/mul costs two `movq` to get its operands into xmm and
+    /// one more to put the result back: three moves per arithmetic instruction.
+    /// A numeric loop spends most of its body on them.
+    ///
+    /// This cache keeps f64 values in xmm4..xmm15 instead. Three rules make it
+    /// sound, and the invariant they maintain is: *a cached vreg's GPR home
+    /// holds its current value whenever the cache does not.*
+    ///
+    ///   * Only a vreg whose every definition is an op this cache implements is
+    ///     ever given an SSE register, plus wide f64 constants, which are
+    ///     immutable and have no home to go stale.
+    ///   * A cached vreg that anything outside the cache can read or write is
+    ///     "escaped": every store also writes the GPR home through, so whoever
+    ///     reads it finds the right value. Only a provably private value is
+    ///     left in xmm alone.
+    ///   * Every xmm register is caller-saved, so the cache is emptied before
+    ///     any op that can clobber it. A vreg live across such an op is escaped
+    ///     by the allocator's own `vreg_crosses_call` analysis, so its home is
+    ///     current and emptying the cache costs no code at all.
+    ///
+    /// An evicted value with no current home is written back first, which is
+    /// what keeps the invariant true across evictions.
+    fp_xmm: [MAX_VREGS]u8 = undefined,
+    /// vreg currently held in each SSE register, 0 when the register is free.
+    fp_xmm_owner: [16]u16 = undefined,
+    /// Round-robin hand for choosing an eviction victim, so a loop cycling
+    /// through more values than there are registers does not always punish the
+    /// same one.
+    fp_xmm_clock: u8 = FP_XMM_FIRST,
+    /// vreg holds an f64 value produced by an op the cache implements.
+    fp_vreg: [MAX_VREGS]bool = undefined,
+    /// vreg's f64 value can be touched outside the cache: write the GPR home
+    /// through at every store.
+    fp_escaped: [MAX_VREGS]bool = undefined,
+    /// Block that defines each cached vreg.
+    fp_def_block: [MAX_VREGS]u16 = undefined,
+    /// Kill switch, kept so the cache can be measured against the GPR path.
+    fp_xmm_cache_on: bool = true,
+    /// The one loop in this function whose literal factors stay in SSE registers
+    /// across its back edge, as the block interval `fp_pin_lo..fp_pin_hi`, with
+    /// `fp_pin_lo == 0xFFFF` for none. The loads are emitted in the tails of the
+    /// blocks outside the interval that jump into its header, which is what makes
+    /// them cost once per entry into the loop instead of once per iteration.
+    fp_pin_lo: u16 = 0xFFFF,
+    fp_pin_hi: u16 = 0,
+    fp_pin_count: u8 = 0,
+    fp_pin_vreg: [FP_PIN_MAX]u16 = undefined,
+    fp_pin_xmm: [FP_PIN_MAX]u8 = undefined,
+    /// The blocks outside the interval that jump into the header.
+    fp_pin_preds: [FP_PIN_MAX_PREDS]u16 = undefined,
+    fp_pin_npreds: u8 = 0,
+    /// The SSE registers the pins occupy, so `fpCacheAcquire` never hands one of
+    /// them out as an eviction victim while the loop is being emitted.
+    fp_pin_mask: u16 = 0,
+    /// True while a block of the pinned interval is being emitted.
+    fp_pin_active: bool = false,
+    /// Kill switch for the pins, for the same reason as `fp_xmm_cache_on`.
+    fp_pin_on: bool = true,
+    /// The phi webs of the pinned loop: the register each web keeps its value in,
+    /// the member whose home the entry load reads, and the members themselves.
+    /// Reserved registers are in `fp_pin_mask` together with the pins, so one
+    /// bitmask keeps the cache off both.
+    fp_web_count: usize = 0,
+    fp_web_reg: [FP_WEB_MAX]u8 = undefined,
+    fp_web_entry: [FP_WEB_MAX]u16 = undefined,
+    fp_web_nmem: [FP_WEB_MAX]usize = undefined,
+    fp_web_mem: [FP_WEB_MAX][FP_WEB_MAX_MEMBERS]u16 = undefined,
+    /// Web index per vreg, or NO_WEB. Filled per function by analyzeFpWebs.
+    fp_vreg_web: [MAX_VREGS]u8 = undefined,
+    /// Per web member: does anything the register cannot serve read this home?
+    /// A member read after the loop, or read inside it by an op that goes through
+    /// the GPR path, has to be stored on every definition. One that nothing but
+    /// the web's own SSE instructions ever reads is not stored at all, which is
+    /// what turns the loop's remaining traffic back into arithmetic.
+    fp_web_publish: [MAX_VREGS]bool = undefined,
+    /// Kill switch for the webs, independent of the pins so that a regression can
+    /// be narrowed to one of the two.
+    fp_web_on: bool = true,
+    /// Linearised position of the instruction being emitted, on the same
+    /// numbering the allocator uses for `vreg_last_use`.
+    cur_inst_pos: u32 = 0,
     cur_rcx_const: ?i64 = null,
     cur_r11_const: ?i64 = null,
+    /// True when the host decodes POPCNT and the module actually uses it, so
+    /// emitStartStub knows whether the artifact requires the instruction.
+    cpu_popcnt: bool = false,
+    uses_popcount: bool = false,
     cur_shrink_shared: bool = false,
     cur_shrink_ret_vreg: u16 = 0,
     cur_shrink_ret_imm: i64 = 0,
@@ -281,9 +475,6 @@ pub const IRCodegen = struct {
 
     deferred_div64: [256]DeferredDiv64 = undefined,
     deferred_div64_count: usize = 0,
-
-    // null = not probed yet; cached because the probe is a getenv per access
-    opt_trap_ceil: ?bool = null,
 
     deferred_ptr_cold: [4096]DeferredPtrCold = undefined,
     deferred_ptr_cold_count: usize = 0,
@@ -299,13 +490,45 @@ pub const IRCodegen = struct {
         // cleared explicitly or the loops index the arrays out of bounds.
         self.deferred_ptr_cold_count = 0;
         self.deferred_div64_count = 0;
-        self.opt_trap_ceil = null;
         self.code_len = 0;
         self.overflowed = false;
         self.invalid_reference = false;
         self.rodata_len = 0;
         self.string_count = 0;
         @memset(&self.string_hash_slots, 0);
+        // The f64 register cache is cleared here for the same reason: the start
+        // stub emits a call before any function has been analysed, and the drop
+        // that call triggers has to find an empty cache rather than poison.
+        @memset(&self.fp_xmm, NO_XMM);
+        @memset(&self.fp_xmm_owner, 0);
+        @memset(&self.fp_vreg, false);
+        @memset(&self.fp_escaped, false);
+        @memset(&self.fp_def_block, 0xFFFF);
+        self.fp_xmm_clock = FP_XMM_FIRST;
+        self.cur_inst_pos = 0;
+        // A bool read out of uninitialised heap memory is not `true`, so the
+        // switch has to be set here like everything else above. `LIR_NO_FP_XMM`
+        // turns the cache off without a rebuild, which is how the two spellings
+        // of a numeric program get compared: same source, same compiler, one
+        // environment variable apart.
+        self.fp_xmm_cache_on = std.posix.getenv("LIR_NO_FP_XMM") == null;
+        self.fp_pin_on = std.posix.getenv("LIR_NO_FP_PIN") == null;
+        self.fp_web_on = std.posix.getenv("LIR_NO_FP_WEB") == null;
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        self.fp_pin_lo = 0xFFFF;
+        self.fp_pin_hi = 0;
+        self.fp_pin_count = 0;
+        self.fp_pin_npreds = 0;
+        self.fp_pin_mask = 0;
+        self.fp_pin_active = false;
+        @memset(&self.fp_pin_vreg, 0);
+        @memset(&self.fp_pin_xmm, NO_XMM);
+        @memset(&self.fp_pin_preds, 0xFFFF);
+        @memset(&self.fp_web_reg, NO_XMM);
+        @memset(&self.fp_web_entry, 0);
+        @memset(&self.fp_web_nmem, 0);
+        for (&self.fp_web_mem) |*w| @memset(w, 0);
         self.src = source;
         self.ir = module;
         self.fn_count = 0;
@@ -321,6 +544,8 @@ pub const IRCodegen = struct {
         self.str_to_float_offset = 0;
         self.sin_offset = 0;
         self.cos_offset = 0;
+        self.sha256_offset = 0;
+        self.sha256_k_rodata_off = 0;
         self.map_new_offset = 0;
         self.map_set_offset = 0;
         self.map_get_offset = 0;
@@ -344,6 +569,8 @@ pub const IRCodegen = struct {
         self.cur_shrink_ret_imm = 0;
         self.cur_shrink_ret_is_imm = false;
         self.cur_shrink_cont_bi = 0xFFFF;
+        self.uses_popcount = false;
+        self.cpu_popcnt = hostHasPopcnt();
         self.reloc_count = 0;
     }
 
@@ -427,6 +654,19 @@ pub const IRCodegen = struct {
     fn popReg(self: *IRCodegen, r: u8) void {
         if (r >= 8) self.emit8(0x41);
         self.emit8(0x58 + (r & 7));
+    }
+
+    fn emitNegReg(self: *IRCodegen, reg: u8) void {
+        self.emit8(if (reg >= 8) 0x49 else 0x48);
+        self.emit8(0xF7);
+        self.emit8(0xD8 | (reg & 7)); // NEG r/m64 (F7 /3)
+    }
+
+    fn emitCmovRegReg(self: *IRCodegen, dst: u8, src: u8, cc: u8) void {
+        self.emitRex(dst, src);
+        self.emit8(0x0F);
+        self.emit8(0x40 | cc);
+        self.emitModRM(3, dst, src);
     }
 
     fn movRegReg(self: *IRCodegen, dst: u8, src: u8) void {
@@ -606,6 +846,11 @@ pub const IRCodegen = struct {
     }
 
     fn emitCallReloc(self: *IRCodegen, target_kind: TargetKind, target_id: u32) void {
+        // Safety net for the helper calls emitted inside an arm that is not
+        // itself call-clobbering. By the time control gets here the arm's own
+        // drop has usually already run, so this is normally a no-op; the runtime
+        // routines it targets stay inside xmm0..xmm3 in any case.
+        self.fpCacheDropAll();
         const op_pos = self.code_len;
         self.emit8(0xE8);
         self.emit32(0);
@@ -799,8 +1044,15 @@ pub const IRCodegen = struct {
             .call_syscall,
             .call_memcpy,
             .call_memset,
+            .call_sha256,
             .call_malloc,
             .call_free,
+            // A span guard calls __lir_chk_ptr_n, so it clobbers the SSE file
+            // exactly like any other call. Listing it here keeps the codegen's
+            // fpCacheDropAll and the allocator's vreg_crosses_call (which share
+            // this predicate) consistent for guards placed inline (section
+            // 18.4), not only in their own block.
+            .bounds_hoist_guard,
             .call_array_new,
             .call_array_push,
             .call_array_get,
@@ -903,6 +1155,31 @@ pub const IRCodegen = struct {
         }
     }
 
+
+    /// `mov [base + idx*scale + disp], src` - the store twin of
+    /// emitMemLoadIdxScaleDisp. Same SIB rules: rsp can never be the index, and
+    /// rbp/r13 as the base forces the mod=01 form with a zero disp8.
+    fn emitMemStoreIdxScaleDisp(self: *IRCodegen, base: u8, idx: u8, scale_log2: u2, disp: i32, src: u8) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x48;
+        if (src >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0x89);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
     fn emitNopPadding(self: *IRCodegen, pad: usize) void {
         var p = pad;
         while (p > 0) {
@@ -999,6 +1276,84 @@ pub const IRCodegen = struct {
         }
     }
 
+    /// `movzbl disp(base,index,scale), dst` - the folded byte load. REX.W is
+    /// what makes the zero-extension 64-bit wide, and REX.R/X/B reach r8..r15;
+    /// the source is a memory operand, so the legacy high-byte registers
+    /// (ah/ch/dh/bh, which an REX-less encoding would select for 4..7) cannot
+    /// appear here.
+    fn emitMemLoadByteIdxScaleDisp(self: *IRCodegen, dst: u8, base: u8, idx: u8, scale_log2: u2, disp: i32) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x48; // REX.W: movzbl zero-extends all the way to 64 bits
+        if (dst >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0x0F);
+        self.emit8(0xB6);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((dst & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// `movb src, disp(base,index,scale)` - the store twin. Here `src` *is* an
+    /// 8-bit register operand, so REX is emitted unconditionally: without it a
+    /// `src` of 4..7 would store ah/ch/dh/bh instead of spl/bpl/sil/dil.
+    fn emitMemStoreByteIdxScaleDisp(self: *IRCodegen, base: u8, idx: u8, scale_log2: u2, disp: i32, src: u8) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x40;
+        if (src >= 8) rex |= 0x04;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0x88);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84 | ((src & 7) << 3));
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// `movb $imm8, disp(base,index,scale)` - a byte store of a constant with a
+    /// folded address, which is what a buffer-clearing loop wants: one
+    /// instruction, no register holding the value and none holding the address.
+    fn emitMemStoreByteImmIdxScaleDisp(self: *IRCodegen, base: u8, idx: u8, scale_log2: u2, disp: i32, imm8: u8) void {
+        std.debug.assert(idx != 4);
+        var rex: u8 = 0x40;
+        if (idx >= 8) rex |= 0x02;
+        if (base >= 8) rex |= 0x01;
+        self.emit8(rex);
+        self.emit8(0xC6);
+        if (disp == 0 and (base & 7) != 5) {
+            self.emit8(0x04); // ModRM mod=00 reg=0 rm=SIB
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+        } else if (disp >= -128 and disp <= 127) {
+            self.emit8(0x44);
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit8(@bitCast(@as(i8, @intCast(disp))));
+        } else {
+            self.emit8(0x84);
+            self.emit8((@as(u8, scale_log2) << 6) | ((idx & 7) << 3) | (base & 7));
+            self.emit32(@bitCast(disp));
+        }
+        self.emit8(imm8);
+    }
+
     fn emitMemStoreByteImm(self: *IRCodegen, base: u8, imm8: u8) void {
         if (base >= 8) self.emit8(0x41);
         self.emit8(0xC6);
@@ -1048,6 +1403,31 @@ pub const IRCodegen = struct {
         var ai: usize = 0;
         while (ai < inst.arg_count and ai < inst.args.len) : (ai += 1) {
             if (inst.args[ai] == v) return true;
+        }
+        return false;
+    }
+
+    /// `instReadsVreg`, extended with the operands a planned address fold moves
+    /// to the access site. A folded `@read_u64`/`@write_u64`/`@read_u8`/
+    /// `@write_u8` reads its base and its index where the *access* sits, not
+    /// where the `@ptr_add` it replaced sat, and neither vreg appears in the
+    /// access's `args` - so a scan that only reads the IR operands concludes an
+    /// access does not touch a vreg it is about to read out of a SIB operand.
+    /// The live-range builder has the same exception for the same reason; this
+    /// is its read-side twin.
+    fn instReadsVregFolded(self: *const IRCodegen, inst: IRInst, v: u16) bool {
+        if (v == 0) return false;
+        if (instReadsVreg(inst, v)) return true;
+        // Which ops can fold is decided once, in planAddrFolds; `fa` has a
+        // non-zero entry exactly when this access is one of them. Testing the
+        // table rather than an op list here means a newly foldable width cannot
+        // be read by the emitter while this scan still believes the access
+        // leaves the vreg alone.
+        if (inst.arg_count >= 1) {
+            const fa = inst.args[0];
+            if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
+                if (self.vreg_fold_base[fa] == v or self.vreg_fold_idx[fa] == v) return true;
+            }
         }
         return false;
     }
@@ -1178,6 +1558,13 @@ pub const IRCodegen = struct {
         }
         var used_in_loop: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
         var used_as_call_arg: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        // True while every use seen so far is `d = copy v`. A copy loads its
+        // source straight into the destination's register, so an elided
+        // constant materialises there with one `movabs` - exactly the one
+        // instruction a kept register would have spent on `mov`. Any other use
+        // (an arithmetic operand, a call argument) needs the value in a
+        // register of its own first, and that is the instruction keeping saves.
+        var copy_only_use: [MAX_VREGS]bool = .{true} ** MAX_VREGS;
 
         for (0..ir_fn.block_count) |bi| {
             const blk = &ir_fn.blocks[bi];
@@ -1196,12 +1583,14 @@ pub const IRCodegen = struct {
                 }
                 if (inst.src1 > 0 and inst.src1 < MAX_VREGS) {
                     use_cnt[inst.src1] = use_cnt[inst.src1] +| 1;
+                    if (inst.op != .copy) copy_only_use[inst.src1] = false;
                     if (inst.op != .ret and !(isCommutative(inst.op) and self.vreg_const_known[inst.src1] and fitsI32NonMin(self.vreg_const_imm[inst.src1]))) {
                         non_foldable[inst.src1] = true;
                     }
                 }
                 if (inst.src2 > 0 and inst.src2 < MAX_VREGS) {
                     use_cnt[inst.src2] = use_cnt[inst.src2] +| 1;
+                    copy_only_use[inst.src2] = false;
                     if (self.vreg_const_known[inst.src2]) {
                         const imm = self.vreg_const_imm[inst.src2];
                         const ok = (isFoldableRhsBinOp(inst.op) and fitsI32NonMin(imm)) or
@@ -1213,6 +1602,7 @@ pub const IRCodegen = struct {
                     const a = inst.args[ai];
                     if (a > 0 and a < MAX_VREGS) {
                         use_cnt[a] = use_cnt[a] +| 1;
+                        copy_only_use[a] = false;
                         if (inst.op != .call) non_foldable[a] = true;
                     }
                 }
@@ -1240,8 +1630,19 @@ pub const IRCodegen = struct {
             // one use is not inside a loop. "One static use" inside a loop body
             // means one `movabs` per iteration, which for a wide literal is
             // real per-iteration work and ten bytes of hot code.
+            //
+            // A single use that is only a copy is cheap inside a loop too. The
+            // k-means `best_d` seed is `v240 = copy v90` in the per-point
+            // preheader: keeping i64::MAX in a register emitted `mov %r12,%rdi`
+            // per point, eliding it emits `movabs $0x7fff...,%rdi` per point -
+            // the same one instruction - but keeping also held a callee-saved
+            // register for the whole function. The centroid loop runs inside
+            // that function with four array bases and a loop-carried point value
+            // competing for the same five registers, and it lost: the inner loop
+            // paid a spill, a reload and a store per centroid to park a literal
+            // that was never read there.
             const single_use_is_cheap = use_cnt[v] <= 1 and
-                !(used_in_loop[v] and !used_as_call_arg[v]);
+                (!(used_in_loop[v] and !used_as_call_arg[v]) or copy_only_use[v]);
             if (foldable or !non_foldable[v] or single_use_is_cheap) {
                 self.vreg_elided_const[v] = true;
                 continue;
@@ -1496,6 +1897,418 @@ pub const IRCodegen = struct {
         };
     }
 
+
+    // ═══════════════════════════════════════════════════════════
+    // Addressing-mode fold
+    // ═══════════════════════════════════════════════════════════
+    //
+    // `@read_u64(@ptr_add(base, i * 8))` asks for three machine values: the
+    // scaled offset, the pointer, and the loaded word. x86 computes
+    // `[base + index*scale + disp]` inside the memory operand itself, so with
+    // the fold the pointer and the scaled offset never exist: two vregs leave
+    // the allocator's problem, and the load is one instruction instead of a
+    // shift, an add and - whenever those two vregs lost the fight for one of
+    // the ten allocatable registers - a store/reload pair around them.
+    //
+    // The decision is taken once, in planAddrFolds, before live ranges are
+    // measured. The emitter reads the same table, so planning and emission can
+    // never disagree about whether an instruction exists; a disagreement would
+    // read a vreg the allocator was told to skip.
+
+    /// How often each vreg is read anywhere in the function.
+    fn countVregUses(ir_fn: *const IRFn, out: *[MAX_VREGS]u16) void {
+        const n: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
+        @memset(out[0..n], 0);
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                if (inst.src1 > 0 and inst.src1 < MAX_VREGS) out[inst.src1] +|= 1;
+                if (inst.src2 > 0 and inst.src2 < MAX_VREGS) out[inst.src2] +|= 1;
+                for (0..@min(inst.arg_count, inst.args.len)) |ai| {
+                    if (inst.args[ai] > 0 and inst.args[ai] < MAX_VREGS) out[inst.args[ai]] +|= 1;
+                }
+            }
+        }
+    }
+
+    /// The one definition of `v`, when it sits in block `bi` strictly before
+    /// instruction `before`. Same-block-only keeps the folded access reading
+    /// exactly the value the unfolded one would have read.
+    fn singleDefBefore(self: *const IRCodegen, ir_fn: *const IRFn, v: u16, bi: usize, before: usize) ?IRInst {
+        if (v == 0 or v >= MAX_VREGS) return null;
+        if (self.vreg_def_cnt[v] != 1) return null;
+        for (0..ir_fn.block_count) |ob| {
+            const blk = &ir_fn.blocks[ob];
+            for (0..blk.inst_count) |oi| {
+                if (blk.insts[oi].dest != v) continue;
+                if (ob != bi or oi >= before) return null;
+                return blk.insts[oi];
+            }
+        }
+        return null;
+    }
+
+    /// The index of the instruction in `blk` that defines `v` strictly before
+    /// `before`, or null if there is none. Only used for vregs whose single
+    /// definition singleDefBefore has already established.
+    fn defIndexOf(blk: *const IRBlock, v: u16, before: usize) ?usize {
+        if (v == 0) return null;
+        for (0..@min(before, blk.inst_count)) |oi| {
+            if (blk.insts[oi].dest == v) return oi;
+        }
+        return null;
+    }
+
+    /// rotateLoops moves the induction-variable step to the top of the body, so
+    /// between the `call_ptr_add` that formed the address and the access that
+    /// folds it the offset register can already have moved on:
+    ///
+    ///     addr = @ptr_add(sieve, q)   // wants q
+    ///     q = q + 1                   // the register now holds q+1
+    ///     count += @read_u8(addr)     // folds against the register => q+1
+    ///
+    /// Folding naively there reads one element late, which is both a wrong
+    /// answer and a read one past the span the bounds-hoist guard proved.
+    ///
+    /// Only one shape can be compensated. When the window redefines the offset
+    /// itself as `idx = idx + c`, the register the access reads holds idx+c no
+    /// matter how the allocator placed it, and the wanted address
+    /// `[base + (idx_new - c)*scale]` is `[base + idx_new*scale - c*scale]`, so
+    /// the displacement absorbs the drift exactly.
+    ///
+    /// An instruction that merely *reads* the offset needs no reaction here,
+    /// however tempting it looks. Out of SSA the step usually arrives as
+    ///
+    ///     addr = @ptr_add(a, q)
+    ///     t = q + 1          // a different vreg, dead at the copy below
+    ///     v = @read_u8(addr)
+    ///     q = t
+    ///
+    /// and since `t` is a two-address add of `q` with no later reader of `q`,
+    /// the allocator would like to run it in place on q's own register - which
+    /// would leave the access reading q+1. What stops it is not this scan but
+    /// instReadsVregFolded: the folded access counts as a reader of the offset
+    /// at its own position, so the in-place alias is refused and `t` gets a
+    /// register of its own. Live ranges cover the rest, because the offset
+    /// stays live to the access. Refusing the fold here as well would only
+    /// throw away the win: measured on a 64-bit accumulate-and-step loop, it
+    /// cost both of the loop's folded accesses and left the shift and the add
+    /// standing. The base, which nothing else guards, is never allowed to move.
+    ///
+    /// Returns the displacement correction to add, or null to refuse the fold.
+    fn foldWindowAdjust(self: *const IRCodegen, blk: *const IRBlock, from: usize, to: usize, base: u16, idx: u16, scale: u8) ?i32 {
+        var drift: i64 = 0;
+        var ii = from + 1;
+        while (ii < to) : (ii += 1) {
+            const inst = blk.insts[ii];
+            const d = inst.dest;
+            if (d == base) return null;
+            if (idx == 0) continue;
+            if (d != idx) continue;
+            // The offset itself is redefined here, so the register the access
+            // reads holds the new value; only a constant step can be undone.
+            if (inst.op != .add) return null;
+            const a = inst.src1;
+            const b = inst.src2;
+            if (a == idx and b > 0 and b < MAX_VREGS and self.vreg_const_known[b]) {
+                drift += @as(i64, @bitCast(self.vreg_const_imm[b]));
+            } else if (b == idx and a > 0 and a < MAX_VREGS and self.vreg_const_known[a]) {
+                drift += @as(i64, @bitCast(self.vreg_const_imm[a]));
+            } else return null;
+        }
+        if (drift == 0) return 0;
+        const scaled: i64 = drift << @intCast(scale);
+        const back: i64 = -scaled;
+        if (back < std.math.minInt(i32) or back > std.math.maxInt(i32)) return null;
+        return @intCast(back);
+    }
+
+    /// Decide every addressing-mode fold in this function.
+    fn planAddrFolds(self: *IRCodegen, ir_fn: *const IRFn, fused: *[MAX_VREGS]bool) void {
+        const n: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
+        @memset(self.vreg_fold_base[0..n], 0);
+        @memset(self.vreg_fold_idx[0..n], 0);
+        @memset(self.vreg_fold_scale[0..n], 0);
+        @memset(self.vreg_fold_disp[0..n], 0);
+        @memset(self.vreg_fold_away[0..n], false);
+        @memset(self.vreg_fold_byte[0..n], false);
+        var use_cnt: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        countVregUses(ir_fn, &use_cnt);
+        // Uses of an offset expression that a fold consumed. When that reaches the
+        // total, the shift or multiply itself is dead and goes too.
+        var folded_off_uses: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        @memset(folded_off_uses[0..n], 0);
+
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const acc = blk.insts[ii];
+                // The 64-bit forms and the byte forms. Both address memory, so
+                // both have an addressing mode to fold into; a byte load with an
+                // index is exactly `movzbl disp(base,index,scale)`. The u32
+                // forms stay out because nothing in the corpus uses them and
+                // every width added here is another encoding to audit.
+                const is_byte: bool = switch (acc.op) {
+                    .call_read_byte, .call_write_byte => true,
+                    .call_read_u64, .call_write_u64 => false,
+                    else => continue,
+                };
+                if (acc.arg_count < 1) continue;
+                if ((acc.op == .call_write_u64 or acc.op == .call_write_byte) and acc.arg_count < 2) continue;
+                const addr = acc.args[0];
+                if (addr == 0 or addr >= MAX_VREGS) continue;
+                // One reader only. Anything else still needs the pointer as a
+                // value, so it has to be materialised regardless.
+                if (use_cnt[addr] != 1) continue;
+                const pa = self.singleDefBefore(ir_fn, addr, bi, ii) orelse continue;
+                if (pa.op != .call_ptr_add or pa.arg_count < 2) continue;
+                const base = pa.args[0];
+                const off = pa.args[1];
+                if (base == 0 or base >= MAX_VREGS) continue;
+                if (off == 0 or off >= MAX_VREGS) continue;
+                if (base == off) continue; // SIB wants two distinct registers
+
+                var idx: u16 = off;
+                var scale: u8 = 0;
+                var disp: i32 = 0;
+                var consumed_off = false;
+                if (off < MAX_VREGS and self.vreg_const_known[off]) {
+                    // A byte access folded onto a constant offset would need a
+                    // base+disp byte encoding for no real gain (the pointer is
+                    // loop-invariant anyway), so leave that shape unfolded.
+                    if (is_byte) continue;
+                    // A constant offset is a displacement, not an index.
+                    const cv = self.vreg_const_imm[off];
+                    if (!fitsI32NonMin(cv)) continue;
+                    idx = 0;
+                    disp = @intCast(cv);
+                } else if (self.singleDefBefore(ir_fn, off, bi, ii)) |sd| {
+                    // `i << s` and `i * 2^s` are the scale field of the addressing
+                    // mode; x86 multiplies for free, so the shift stops existing.
+                    var sh: u8 = 0;
+                    var src: u16 = 0;
+                    if (sd.op == .shl and sd.src2 > 0 and sd.src2 < MAX_VREGS and
+                        self.vreg_const_known[sd.src2] and self.vreg_const_imm[sd.src2] >= 1 and
+                        self.vreg_const_imm[sd.src2] <= 3)
+                    {
+                        sh = @intCast(self.vreg_const_imm[sd.src2]);
+                        src = sd.src1;
+                    } else if (sd.op == .mul) {
+                        const s1c = sd.src1 > 0 and sd.src1 < MAX_VREGS and self.vreg_const_known[sd.src1];
+                        const s2c = sd.src2 > 0 and sd.src2 < MAX_VREGS and self.vreg_const_known[sd.src2];
+                        if (s1c != s2c) {
+                            const cv = if (s1c) self.vreg_const_imm[sd.src1] else self.vreg_const_imm[sd.src2];
+                            const lg: ?u8 = switch (cv) {
+                                2 => 1,
+                                4 => 2,
+                                8 => 3,
+                                else => null,
+                            };
+                            if (lg) |l| {
+                                sh = l;
+                                src = if (s1c) sd.src2 else sd.src1;
+                            }
+                        }
+                    }
+                    if (src > 0 and src < MAX_VREGS and src != base) {
+                        idx = src;
+                        scale = sh;
+                        // Not recorded yet: the window check below can still
+                        // refuse this fold, and an offset counted as consumed
+                        // by a fold that never happened is dropped by the
+                        // second sweep while the unfolded `call_ptr_add` still
+                        // needs it - the store then adds a zero offset.
+                        consumed_off = true;
+                    }
+                }
+
+                // The fold reads base and idx at the *access*, not where the
+                // pointer expression sat. Walk the window in between: refuse if
+                // the base moved or the offset moved by anything but a constant
+                // step, and otherwise let the displacement absorb that step.
+                const pa_ii = defIndexOf(blk, addr, ii) orelse continue;
+                var win = pa_ii;
+                if (idx != 0 and idx != off) {
+                    // The index is the pre-shift value, read by the shift that
+                    // defined `off`, which sits at or before the `call_ptr_add`.
+                    if (defIndexOf(blk, off, ii)) |sd_ii| win = @min(win, sd_ii);
+                }
+                const adj = self.foldWindowAdjust(blk, win, ii, base, idx, scale) orelse continue;
+                const disp_sum: i64 = @as(i64, disp) + @as(i64, adj);
+                if (disp_sum < std.math.minInt(i32) or disp_sum > std.math.maxInt(i32)) continue;
+                disp = @intCast(disp_sum);
+                if (consumed_off) folded_off_uses[off] +|= 1;
+
+                self.vreg_fold_base[addr] = base;
+                self.vreg_fold_idx[addr] = idx;
+                self.vreg_fold_scale[addr] = scale;
+                self.vreg_fold_disp[addr] = disp;
+                self.vreg_fold_byte[addr] = is_byte;
+                self.vreg_fold_away[addr] = true;
+                fused[addr] = true;
+            }
+        }
+
+        // Second sweep: an offset expression every one of whose readers was folded
+        // away is dead. Dropping it returns a register to the values a hot loop
+        // actually needs, which is the point of the fold.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                const d = inst.dest;
+                if (d == 0 or d >= MAX_VREGS) continue;
+                if (inst.op != .shl and inst.op != .mul) continue;
+                if (folded_off_uses[d] == 0 or folded_off_uses[d] != use_cnt[d]) continue;
+                fused[d] = true;
+                self.vreg_fold_away[d] = true;
+            }
+        }
+    }
+
+    /// A scratch register for the fold. rax and r11 are never handed to a vreg,
+    /// rcx and rdx only by the div/mod hardware preference, so this always finds
+    /// one; the second pass exists only so a fold can never fail halfway through
+    /// emitting, after planning already removed the instructions it replaces.
+    fn pickScratchReg(self: *const IRCodegen, taken: u16) u8 {
+        for ([_]u8{ 0, 1, 2, 11 }) |r| {
+            if ((taken & (@as(u16, 1) << @intCast(r))) != 0) continue;
+            if (self.reg_is_allocated[r]) continue;
+            if (self.isParkedMagicReg(r)) continue;
+            return r;
+        }
+        for ([_]u8{ 0, 1, 2, 11 }) |r| {
+            if ((taken & (@as(u16, 1) << @intCast(r))) != 0) continue;
+            return r;
+        }
+        return 0;
+    }
+
+    /// The register an address operand reads from: its own when the allocator gave
+    /// it one, otherwise a scratch loaded with it.
+    fn foldOperandReg(self: *IRCodegen, v: u16, taken: *u16) u8 {
+        if (v < MAX_VREGS) {
+            if (self.vregPhys(v)) |r| return r;
+        }
+        const s = self.pickScratchReg(taken.*);
+        self.loadVregToReg(v, s);
+        taken.* |= @as(u16, 1) << @intCast(s);
+        return s;
+    }
+
+    /// Emit an access whose address planAddrFolds folded, at the width the plan
+    /// recorded (64-bit or byte). Returns false when this access is not folded,
+    /// so the caller runs its ordinary path.
+    fn emitFoldedMemAccess(self: *IRCodegen, inst: IRInst, is_write: bool) bool {
+        if (inst.arg_count < 1) return false;
+        const addr = inst.args[0];
+        if (addr == 0 or addr >= MAX_VREGS) return false;
+        const base_v = self.vreg_fold_base[addr];
+        if (base_v == 0) return false;
+        if (is_write and inst.arg_count < 2) return false;
+        const idx_v = self.vreg_fold_idx[addr];
+        const scale: u2 = @intCast(self.vreg_fold_scale[addr]);
+        const disp = self.vreg_fold_disp[addr];
+        const is_byte = self.vreg_fold_byte[addr];
+
+        var taken: u16 = 0;
+        const base_reg = self.foldOperandReg(base_v, &taken);
+        // rsp is not in any allocator pool and not in the scratch list, so it
+        // can never come back as an index; emitMemLoadIdxScaleDisp asserts the
+        // same invariant the unfolded paths already rely on.
+        // NO_REG, not 0, marks "this access has no index register". rax is
+        // register 0 and it is the first scratch pickScratchReg offers, so an
+        // index that has to be reloaded from a spill slot arrives here *as* 0.
+        // Testing the register for 0 instead of the vreg silently dropped the
+        // index and emitted `mov (%base)` for `base[idx]` - a wrong element and
+        // no trap, because the address is still inside its chunk. The checked
+        // path below never had this bug: it branches on `idx_v`, not on the
+        // register.
+        const idx_reg: u8 = if (idx_v != 0) self.foldOperandReg(idx_v, &taken) else NO_REG;
+
+        var mem_base = base_reg;
+        var mem_idx: u8 = idx_reg; // NO_REG when the access has no index
+        var mem_scale: u2 = scale;
+        var mem_disp = disp;
+        if (!inst.unchecked_access) {
+            // The probe wants the address in a register, so one `lea` stands in
+            // for the shift, the add and any spill traffic around them. base and
+            // idx are dead once it is computed, which frees their scratches for
+            // the value a store still has to load.
+            const probe = self.pickScratchReg(taken);
+            if (idx_v == 0) {
+                self.emitLeaRegDisp(probe, base_reg, disp);
+            } else {
+                self.emitLeaRegIdxScaleDisp(probe, base_reg, idx_reg, scale, disp);
+            }
+            self.emitPtrTrapN(probe, if (is_byte) 1 else 8);
+            mem_base = probe;
+            mem_idx = NO_REG;
+            mem_scale = 0;
+            mem_disp = 0;
+            taken = @as(u16, 1) << @intCast(probe);
+        }
+
+        if (!is_write) {
+            const dst_reg: u8 = self.vregPhys(inst.dest) orelse self.pickScratchReg(taken);
+            if (is_byte) {
+                if (mem_idx == NO_REG) {
+                    self.emitMemLoadByte(dst_reg, mem_base);
+                } else {
+                    self.emitMemLoadByteIdxScaleDisp(dst_reg, mem_base, mem_idx, mem_scale, mem_disp);
+                }
+            } else if (mem_idx == NO_REG) {
+                self.emitMemLoadDisp(dst_reg, mem_base, mem_disp);
+            } else {
+                self.emitMemLoadIdxScaleDisp(dst_reg, mem_base, mem_idx, mem_scale, mem_disp);
+            }
+            if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+            return true;
+        }
+
+        const val_v = inst.args[1];
+        // A byte store of a constant needs no register for the value at all:
+        // `movb $imm8, disp(base,index,scale)` is one instruction. Buffer
+        // clearing - the marking loops of 03_sieve - is exactly this shape.
+        if (is_byte and val_v > 0 and val_v < MAX_VREGS and self.vreg_const_known[val_v]) {
+            const imm8: u8 = @truncate(@as(u64, @bitCast(self.vreg_const_imm[val_v])));
+            if (mem_idx == NO_REG) {
+                self.emitMemStoreByteImm(mem_base, imm8);
+            } else {
+                self.emitMemStoreByteImmIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, imm8);
+            }
+        } else {
+            var val_reg: u8 = NO_REG;
+            if (val_v > 0 and val_v < MAX_VREGS) val_reg = self.vregPhys(val_v) orelse NO_REG;
+            if (val_reg == NO_REG) {
+                val_reg = self.pickScratchReg(taken);
+                taken |= @as(u16, 1) << @intCast(val_reg);
+                self.loadVregToReg(val_v, val_reg);
+            }
+            if (is_byte) {
+                if (mem_idx == NO_REG) {
+                    self.emitMemStoreByte(mem_base, val_reg);
+                } else {
+                    self.emitMemStoreByteIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+                }
+            } else if (mem_idx == NO_REG) {
+                self.emitMemStoreDisp(mem_base, val_reg, mem_disp);
+            } else {
+                self.emitMemStoreIdxScaleDisp(mem_base, mem_idx, mem_scale, mem_disp, val_reg);
+            }
+        }
+        if (inst.dest != 0) {
+            if (self.vregPhys(inst.dest)) |dr| {
+                self.xorReg(dr, dr);
+            } else {
+                const z = self.pickScratchReg(taken);
+                self.xorReg(z, z);
+                self.storeRegToVreg(z, inst.dest);
+            }
+        }
+        return true;
+    }
     fn allocRegsForFn(self: *IRCodegen, ir_fn: *const IRFn) void {
         // Reset only the live vreg range. Every one of these arrays is indexed by
         // a vreg belonging to the function currently being compiled (<= vreg_count),
@@ -1510,6 +2323,7 @@ pub const IRCodegen = struct {
         @memset(self.vreg_end[0..n_vregs], 0);
         @memset(self.vreg_crosses_call[0..n_vregs], false);
         @memset(self.vreg_copy_hint[0..n_vregs], 0);
+        @memset(self.vreg_abs_alias[0..n_vregs], 0);
         @memset(self.vreg_pref_hw_reg[0..n_vregs], NO_REG);
 
         self.pending_keep_const_count = 0;
@@ -1531,6 +2345,37 @@ pub const IRCodegen = struct {
         var pos: u32 = 0;
         var vreg_weight: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
         var vreg_fused_skip: [MAX_VREGS]bool = .{false} ** MAX_VREGS;
+        // Use counts for the mul(3,5,9)+add fusion guard below. The fusion may
+        // only suppress a multiply's live range when the multiply has a single
+        // reader (the add it fuses into); see the guard at the fusion site.
+        var mul_fuse_use_cnt: [MAX_VREGS]u16 = undefined;
+        countVregUses(ir_fn, &mul_fuse_use_cnt);
+
+        // `t = x OP c` immediately followed by `x = copy t` is what destructSSA
+        // leaves behind for an in-place update: SSA names the new value `t`
+        // because `x` may only be defined once per path, and the copy then puts
+        // it back. On the machine that is `lea 0x1(%r8),%r10; mov %r10,%r8` -
+        // two instructions and a whole register for a value that is dead the
+        // moment it is copied. The live-range model cannot see the sharing on
+        // its own: `x` is read before the update in the same loop body, so the
+        // back-edge pass stretches its range over the whole loop and it
+        // overlaps `t`'s. Recording the alias here and resolving it once every
+        // register is handed out is what lets the copy disappear.
+        var in_place_alias: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var in_place_use_cnt: [MAX_VREGS]u16 = undefined;
+        countVregUses(ir_fn, &in_place_use_cnt);
+
+        // Absolute-value candidates, keyed by the select's destination: the
+        // vreg holding `x` and the position of the `neg`. Whether the alias is
+        // taken is decided after every live range is final, because it depends
+        // on `x` dying exactly at the select.
+        var abs_cand_x: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        var abs_cand_pos: [MAX_VREGS]u32 = .{0} ** MAX_VREGS;
+
+        // Decided before any live range is measured: a folded pointer and its
+        // scaled offset are not values any more, so they must not compete for
+        // a register or extend one.
+        self.planAddrFolds(ir_fn, &vreg_fused_skip);
 
         for (0..ir_fn.block_count) |bi| {
             block_start_pos[bi] = pos;
@@ -1552,8 +2397,90 @@ pub const IRCodegen = struct {
                     if (two_addr_s1 > 0 and two_addr_s1 < MAX_VREGS and !self.vreg_elided_const[two_addr_s1]) {
                         if (self.vreg_copy_hint[inst.dest] == 0) self.vreg_copy_hint[inst.dest] = two_addr_s1;
                     }
+                    // The temporary may only be read by the copy that writes the
+                    // operand back, or sharing the operand's register would
+                    // overwrite a value some later instruction still needs.
+                    if (two_addr_s1 > 0 and two_addr_s1 < MAX_VREGS and
+                        two_addr_s1 != inst.dest and in_place_use_cnt[inst.dest] == 1 and
+                        !self.vreg_elided_const[inst.dest] and !self.vreg_keep_const_reg[inst.dest] and
+                        !vreg_fused_skip[inst.dest] and !vreg_fused_skip[two_addr_s1] and
+                        ii + 1 < blk.inst_count)
+                    {
+                        // The write-back copy does not have to be the very next
+                        // instruction. `destructSSA` groups a loop body's updates
+                        // and then their copies, so `acc = acc + x` arrives as
+                        // three defs followed by three copies:
+                        //
+                        //     [9]  v13 = add v51, v12       [13] v51 = copy v13
+                        //     [11] v17 = add v52, v16       [14] v52 = copy v17
+                        //     [12] v20 = add v53, v19       [15] v53 = copy v20
+                        //
+                        // An adjacent-only match left every one of those a
+                        // `lea`/`mov` pair where the source says `add`; in
+                        // 08_bitmix that was five of the hot loop's twenty-seven
+                        // instructions. Sharing the operand's register across the
+                        // gap is still sound. The copy is in the same block, so
+                        // no branch can skip it, and the scan below refuses the
+                        // alias the moment anything reads the operand, writes the
+                        // operand, or redefines the temporary before the copy
+                        // runs - which is also what keeps `t = add a, 1; a =
+                        // copy b; b = copy t` shapes out of it. Those reads go
+                        // through `instReadsVregFolded`, not `instReadsVreg`:
+                        // an access whose address was folded reads its base and
+                        // index at the access site and names neither in its
+                        // args, and 02_nbody's accumulation loop has exactly
+                        // that in the gap. Liveness here is
+                        // interval-based and the operand is used at both ends of
+                        // the gap, so its interval already spans every position
+                        // in between and no other vreg can be handed the
+                        // register mid-gap.
+                        var q: usize = ii + 1;
+                        while (q < blk.inst_count) : (q += 1) {
+                            const nq = blk.insts[q];
+                            if (nq.op == .copy and nq.dest == two_addr_s1 and nq.src1 == inst.dest) {
+                                in_place_alias[inst.dest] = two_addr_s1;
+                                break;
+                            }
+                            if (nq.dest == two_addr_s1 or nq.dest == inst.dest) break;
+                            if (self.instReadsVregFolded(nq, two_addr_s1)) break;
+                        }
+                    }
                 }
-                if (ii + 1 < blk.inst_count and isCmpOp(inst.op) and (blk.insts[ii + 1].op == .cond_jump or blk.insts[ii + 1].op == .select) and
+                // `t = neg x ; c = cmp_gt x, t ; r = select c ? x : t` is how
+                // `@max(d, 0 - d)` reaches codegen. `neg` already leaves the
+                // sign of -x in the flags, so one `cmovg` replaces the compare
+                // and the two moves that feed the select - but only if the
+                // result lands in the register `x` already occupies, which has
+                // to be arranged here, while the positions are known.
+                if (inst.op == .neg and ii + 2 < blk.inst_count and
+                    inst.src1 > 0 and inst.src1 < MAX_VREGS and
+                    inst.dest > 0 and inst.dest < MAX_VREGS and
+                    self.vreg_def_cnt[inst.dest] == 1 and self.vreg_def_cnt[inst.src1] == 1 and
+                    !self.vreg_elided_const[inst.src1])
+                {
+                    const ac = blk.insts[ii + 1];
+                    const as = blk.insts[ii + 2];
+                    if (ac.op == .cmp_gt and ac.src1 == inst.src1 and ac.src2 == inst.dest and
+                        ac.dest > 0 and ac.dest < MAX_VREGS and self.vreg_def_cnt[ac.dest] == 1 and
+                        as.op == .select and as.src1 == ac.dest and as.src2 == inst.src1 and
+                        as.dest > 0 and as.dest < MAX_VREGS and as.dest != inst.src1 and
+                        as.arg_count > 0 and as.args[0] == inst.dest and
+                        !self.vreg_elided_const[as.dest] and !self.vreg_keep_const_reg[as.dest])
+                    {
+                        abs_cand_x[as.dest] = inst.src1;
+                        abs_cand_pos[as.dest] = pos;
+                    }
+                }
+                // An FP comparison is admitted here only for the one consumer
+                // the emitter actually fuses, `.cond_jump`. Marking a bool that
+                // the emitter goes on to materialise anyway leaves it with no
+                // register and no home to be stored to, which is how the first
+                // version of this condition - copied from the integer case,
+                // where `.select` is fused too - corrupted the value. The
+                // single-use scan below is what makes this agree with the
+                // emitter's own `vreg_last_use[dest] == pos + 1` test.
+                const fp_branch_fuse = isFpBranchFusable(inst.op) and blk.insts[ii + 1].op == .cond_jump;
+                if (ii + 1 < blk.inst_count and (isCmpOp(inst.op) or fp_branch_fuse) and (blk.insts[ii + 1].op == .cond_jump or blk.insts[ii + 1].op == .select) and
                     inst.dest > 0 and inst.dest < MAX_VREGS and blk.insts[ii + 1].src1 == inst.dest and
                     self.vreg_def_cnt[inst.dest] == 1)
                 {
@@ -1612,7 +2539,27 @@ pub const IRCodegen = struct {
                     if (is_mc and is_ac) {
                         const mval = self.vreg_const_imm[inst.src2];
                         if (mval == 3 or mval == 5 or mval == 9) {
-                            if (fitsI32NonMin(self.vreg_const_imm[other_v])) {
+                            // Suppressing the multiply's live range is only sound
+                            // when the fused lea is actually emitted. The emitter
+                            // (compileIRInst, "Fused mul(3,5,9) + add imm") fuses
+                            // only when the add is the multiply's LAST use - it
+                            // additionally requires next.dest == mul.dest or
+                            // vreg_last_use[mul.dest] == cur_pos + 1. If anything
+                            // else also reads the multiply (an overflow/bounds
+                            // guard `add v11, big` is the common case), that guard
+                            // fails, the emitter falls back to a separate mul+add,
+                            // and a suppressed live range leaves the multiply with
+                            // no register: the lea parks the product in a scratch
+                            // register that is then dead, while every consumer
+                            // reads the never-initialised home as zero. This is a
+                            // silent miscompile (see
+                            // ai/noema_v3/native_addr_miscompile_repro.lir:
+                            // offs[5 + 3*k] collapses to offs[5] every iteration).
+                            // Requiring a single use makes the skip fire exactly
+                            // when the fusion does: with use_cnt == 1 the add is
+                            // the only reader, so vreg_last_use[mul.dest] is the
+                            // add's position (cur_pos + 1) and the emitter fuses.
+                            if (fitsI32NonMin(self.vreg_const_imm[other_v]) and mul_fuse_use_cnt[inst.dest] == 1) {
                                 vreg_fused_skip[inst.dest] = true;
                             }
                         }
@@ -1665,6 +2612,33 @@ pub const IRCodegen = struct {
                         call_pos_count += 1;
                     } else if (pos < overflow_call_min_pos) {
                         overflow_call_min_pos = pos;
+                    }
+                }
+                // A folded access reads its base and its index *here*, not
+                // where the `call_ptr_add` it replaced sat. The two positions
+                // can be separated by real work - `cen[q] = s / m` computes the
+                // quotient between building the pointer and using it - and a
+                // live range that ends at the pointer would let the allocator
+                // hand that register to the instruction in between. Extending
+                // both operands to the access is what keeps the folded form
+                // reading the values it was planned against.
+                // Deliberately keyed on the fold table, not on an op list: the
+                // emitter folds whatever planAddrFolds marked, so the live
+                // ranges have to cover exactly that set and no less.
+                if (inst.arg_count >= 1) {
+                    const fa = inst.args[0];
+                    if (fa > 0 and fa < MAX_VREGS and self.vreg_fold_base[fa] != 0) {
+                        const fold_ops = [2]u16{ self.vreg_fold_base[fa], self.vreg_fold_idx[fa] };
+                        for (fold_ops) |fv| {
+                            if (fv == 0 or fv >= MAX_VREGS or self.vreg_elided_const[fv]) continue;
+                            max_vreg = @max(max_vreg, @as(u32, fv));
+                            self.vreg_last_use[fv] = pos;
+                            if (!vreg_fused_skip[fv]) {
+                                self.vreg_start[fv] = @min(self.vreg_start[fv], pos);
+                                self.vreg_end[fv] = @max(self.vreg_end[fv], pos);
+                                vreg_weight[fv] +|= 1;
+                            }
+                        }
                     }
                 }
                 pos += 1;
@@ -1733,11 +2707,34 @@ pub const IRCodegen = struct {
             }
         }
 
+        // Apply the absolute-value aliases now that every range is final. `x`
+        // must die at the select - the fused form writes the result over it -
+        // and its range then becomes the pair's range, so one register covers
+        // both and nothing else can be handed it in between.
+        var abs_alias: [MAX_VREGS]u16 = .{0} ** MAX_VREGS;
+        for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |rv| {
+            const xv = abs_cand_x[rv];
+            if (xv == 0 or xv >= MAX_VREGS) continue;
+            if (self.vreg_last_use[xv] != abs_cand_pos[rv] + 2) continue;
+            if (self.vreg_start[xv] > self.vreg_end[xv]) continue;
+            if (self.vreg_start[rv] > self.vreg_end[rv]) continue;
+            self.vreg_start[xv] = @min(self.vreg_start[xv], self.vreg_start[rv]);
+            self.vreg_end[xv] = @max(self.vreg_end[xv], self.vreg_end[rv]);
+            vreg_weight[xv] +|= vreg_weight[rv];
+            abs_alias[rv] = @intCast(xv);
+            self.vreg_abs_alias[rv] = @intCast(xv);
+        }
+
         var order: [MAX_VREGS]u16 = undefined;
         var order_count: usize = 0;
         var v: u32 = 1;
         while (v <= max_vreg) : (v += 1) {
             if (self.vreg_elided_const[v] or vreg_fused_skip[v] or self.vreg_start[v] > self.vreg_end[v]) continue;
+            // An in-place alias takes its operand's register once every register
+            // is decided; asking for one of its own in the meantime only holds a
+            // register it is about to give back, and holding it can be what
+            // pushes a real value out.
+            if (in_place_alias[v] != 0 or abs_alias[v] != 0) continue;
             for (call_positions[0..call_pos_count]) |cp| {
                 if (self.vreg_start[v] < cp and cp < self.vreg_end[v]) {
                     self.vreg_crosses_call[v] = true;
@@ -1768,20 +2765,46 @@ pub const IRCodegen = struct {
                             }
                         }
                     }
-                } else if ((inst.op == .@"mod" or inst.op == .umod) and
-                    !(inst.src2 > 0 and inst.src2 < MAX_VREGS and self.vreg_const_known[inst.src2]))
-                {
-                    if (inst.dest > 0 and inst.dest < MAX_VREGS and !self.vreg_crosses_call[inst.dest]) {
-                        if (self.vreg_pref_hw_reg[inst.dest] == NO_REG) {
-                            self.vreg_pref_hw_reg[inst.dest] = 2; // RDX for remainder
-                        }
-                    }
-                    if (inst.src2 > 0 and inst.src2 < MAX_VREGS and !self.vreg_crosses_call[inst.src2]) {
-                        if (self.vreg_pref_hw_reg[inst.src2] == NO_REG) {
-                            self.vreg_pref_hw_reg[inst.src2] = 1; // RCX for divisor
-                        }
-                    }
                 }
+                // No hardware preference is recorded for div/mod operands. x86-64
+                // needs the dividend in rax:rdx but takes the divisor from *any*
+                // general register, and the emitter below already moves the divisor
+                // into rcx at the point of use, so homing it in rcx (or the remainder
+                // in rdx) saved at most one mov per operation. What it cost was far
+                // more: rcx and rdx are the emitter's reserved scratch registers
+                // (see ALL_ALLOC_REGS / the scratch note above), and dozens of
+                // emission paths write them unconditionally. A vreg homed in one of
+                // them was therefore silently overwritten anywhere else in the
+                // function - a divisor of `x % d` became 0 after an unrelated
+                // inlined zero-fill wrote its constant through rcx, which traps on
+                // the division-by-zero check instead of computing the remainder.
+                // Keeping rcx/rdx out of the allocator's hands makes that whole
+                // class impossible rather than patching each scratch site.
+            }
+        }
+
+        // Live ranges are known now, so the peak number of simultaneously live
+        // vregs can be measured. Two budgets below read it: how many registers a
+        // parked magic multiplier may take, and how many wide constants may be
+        // promised one. It has to be measured *before* those constants stretch
+        // their own ranges over the whole function, or the stretch hides the
+        // pressure the program itself already has.
+        var peak_live: u32 = 0;
+        {
+            var live_delta: [MAX_VREGS + 2]i32 = .{0} ** (MAX_VREGS + 2);
+            const span = @min(@as(usize, pos) + 2, MAX_VREGS);
+            for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |lv| {
+                if (self.vreg_elided_const[lv] or vreg_fused_skip[lv]) continue;
+                if (self.vreg_start[lv] > self.vreg_end[lv]) continue;
+                const ls: usize = @min(self.vreg_start[lv], @as(u32, @intCast(MAX_VREGS - 1)));
+                const le: usize = @min(self.vreg_end[lv] + 1, @as(u32, @intCast(MAX_VREGS - 1)));
+                live_delta[ls] += 1;
+                live_delta[le] -= 1;
+            }
+            var run: i32 = 0;
+            for (0..span) |lp| {
+                run += live_delta[lp];
+                if (run > 0 and @as(u32, @intCast(run)) > peak_live) peak_live = @intCast(run);
             }
         }
 
@@ -1797,19 +2820,35 @@ pub const IRCodegen = struct {
         // constants than that was a correctness bug: the extras received no
         // register, yet both the prologue materialisation and the defining
         // `const_int` instruction skipped them, so every later read saw whatever
-        // happened to be in the register the allocator reused. Function entry
-        // holds no live values, so the count of live values at position zero
-        // plus the kept constants is a safe upper bound on the pressure.
+        // happened to be in the register the allocator reused.
+        //
+        // Function entry holds no live values, so the count of live values at
+        // position zero plus the kept constants is a safe upper bound on the
+        // callee-saved pressure.
         var live_at_entry: u32 = 0;
         for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |lv| {
             if (self.vreg_elided_const[lv] or vreg_fused_skip[lv]) continue;
             if (self.vreg_start[lv] > self.vreg_end[lv]) continue;
             if (self.vreg_start[lv] == 0) live_at_entry += 1;
         }
-        const kept_room: usize = if (live_at_entry + 1 >= CALLEE_SAVED_POOL.len)
+        const callee_room: usize = if (live_at_entry + 1 >= CALLEE_SAVED_POOL.len)
             0
         else
             @as(usize, CALLEE_SAVED_POOL.len - 1 - live_at_entry);
+        // ... and only while the function has a register to spare. A kept
+        // constant is live from entry to return, so it is live at the peak too:
+        // promising one when the program already needs more registers than exist
+        // does not remove a `movabs`, it decides *who* gets spilled instead -
+        // and the greedy pass spills whatever is cheapest by weight, which in a
+        // nested loop is the value the inner loop reads every iteration.
+        // k-means peaks at 14 live vregs against 10 allocatable registers; the
+        // golden-ratio literal it kept in rbx is read once per point, while the
+        // centroid loop it starved reloaded a spilled value once per centroid.
+        const pressure_room: usize = if (peak_live >= ALL_ALLOC_REGS.len)
+            0
+        else
+            ALL_ALLOC_REGS.len - peak_live;
+        const kept_room: usize = @min(callee_room, pressure_room);
         // The list is ordered most-used first; keep as many as the register
         // budget allows. A constant that is not kept is fully elided-or-plain
         // (see below), so a partial selection stays consistent: only `kept_n`
@@ -1848,29 +2887,6 @@ pub const IRCodegen = struct {
             }
         }
 
-        // Live ranges are known now, so the peak number of simultaneously live
-        // vregs can be measured. That is what decides whether the allocator has
-        // a register to spare for a parked magic multiplier: reserving one in a
-        // loop that already runs at capacity only trades a `movabs` for spill
-        // traffic, which is a net loss.
-        var peak_live: u32 = 0;
-        {
-            var live_delta: [MAX_VREGS + 2]i32 = .{0} ** (MAX_VREGS + 2);
-            const span = @min(@as(usize, pos) + 2, MAX_VREGS);
-            for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |lv| {
-                if (self.vreg_elided_const[lv] or vreg_fused_skip[lv]) continue;
-                if (self.vreg_start[lv] > self.vreg_end[lv]) continue;
-                const ls: usize = @min(self.vreg_start[lv], @as(u32, @intCast(MAX_VREGS - 1)));
-                const le: usize = @min(self.vreg_end[lv] + 1, @as(u32, @intCast(MAX_VREGS - 1)));
-                live_delta[ls] += 1;
-                live_delta[le] -= 1;
-            }
-            var run: i32 = 0;
-            for (0..span) |lp| {
-                run += live_delta[lp];
-                if (run > 0 and @as(u32, @intCast(run)) > peak_live) peak_live = @intCast(run);
-            }
-        }
         // Kept constants and parked magic multipliers compete for the same five
         // callee-saved registers. Budget them together: whatever the kept
         // constants left over is what parking may use, otherwise the two
@@ -2017,7 +3033,52 @@ pub const IRCodegen = struct {
             }
         }
 
+        // Resolve the in-place aliases now that every register is decided: the
+        // temporary takes the operand's register, so the arithmetic lands
+        // straight in it and the copy emits nothing (`movRegReg` skips a move
+        // onto itself). An alias is dropped when the operand was spilled - there
+        // is no register to share - when the operand's register holds a parked
+        // magic multiplier, which the update would clobber, or when the
+        // temporary itself crosses a call and so needs a callee-saved register
+        // of its own.
+        for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |av| {
+            const asrc = in_place_alias[av];
+            if (asrc == 0 or asrc >= MAX_VREGS) continue;
+            const sr = self.vreg_reg[asrc];
+            if (!self.vreg_crosses_call[av] and sr != NO_REG and !self.isParkedMagicReg(sr)) {
+                self.vreg_reg[av] = sr;
+            } else {
+                // The alias did not hold. The temporary was left out of the
+                // allocation order above, so it still has neither a register nor
+                // a slot - and a vreg with neither reads back as zero.
+                self.vreg_spill_slot[av] = ir_fn.total_locals + next_spill;
+                next_spill += 1;
+            }
+        }
+
+        // The absolute-value result takes the register its operand already
+        // holds; the merged range above is what makes that safe. If the operand
+        // was spilled there is nothing to share and the pair falls back to a
+        // slot of its own - the emitter's non-aliased path still saves the
+        // compare, it just cannot save the move.
+        for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |av| {
+            const asrc = abs_alias[av];
+            if (asrc == 0 or asrc >= MAX_VREGS) continue;
+            const sr = self.vreg_reg[asrc];
+            if (sr != NO_REG and !self.isParkedMagicReg(sr)) {
+                self.vreg_reg[av] = sr;
+            } else {
+                self.vreg_spill_slot[av] = ir_fn.total_locals + next_spill;
+                next_spill += 1;
+            }
+        }
+
         self.cur_num_spills = next_spill - 1;
+        @memset(&self.reg_is_allocated, false);
+        for (1..@min(@as(usize, max_vreg) + 1, MAX_VREGS)) |rv| {
+            const ar = self.vreg_reg[rv];
+            if (ar != NO_REG and ar < 16) self.reg_is_allocated[ar] = true;
+        }
         self.cur_callee_count = 0;
         for (CALLEE_SAVED_POOL) |r| {
             if ((used_callee_mask & (@as(u16, 1) << @intCast(r))) != 0) {
@@ -2101,11 +3162,1147 @@ pub const IRCodegen = struct {
 
     fn storeRegToVreg(self: *IRCodegen, hw_reg: u8, vreg: u16) void {
         if (vreg == 0 or vreg >= MAX_VREGS) return;
+        // Writing the GPR home behind the cache's back: whatever the cache held
+        // for this vreg is no longer the value the home now has, so let it go.
+        // Dropping is enough to keep the invariant - the caller is putting the
+        // current value into the home right now.
+        self.fpCacheDropVreg(vreg);
         if (self.vregPhys(vreg)) |phys| {
             self.movRegReg(phys, hw_reg);
         } else {
             const slot = self.vreg_spill_slot[vreg];
             if (slot > 0) self.storeRegToSlot(hw_reg, slot);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // f64 SSE register cache
+    // ═══════════════════════════════════════════════════════════
+
+    /// Does this op produce an f64 value the cache is allowed to hold?
+    fn isFpArithOp(op: IROp) bool {
+        return switch (op) {
+            .fadd, .fsub, .fmul, .fdiv, .itof => true,
+            else => false,
+        };
+    }
+
+    /// Does this op read its f64 operands through the cache? Anything else reads
+    /// the GPR home, so a vreg it reads has to keep that home current.
+    fn isFpCachedReadOp(op: IROp) bool {
+        return switch (op) {
+            // `.ftoi` reads its f64 operand through the cache too, so a chain
+            // that ends by converting back to an integer reads the last SSE
+            // register directly rather than forcing the value home and loading it
+            // into a GPR first. The operand stays cached, which also lets the
+            // arithmetic that produced it skip its write-through when nothing
+            // else reads the home.
+            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge, .ftoi => true,
+            else => false,
+        };
+    }
+
+    /// REX for an SSE operand pair. `w` is set only for the 66-prefixed movq
+    /// forms, where the operand size is what selects the 64-bit GPR; the
+    /// F2/F3-prefixed moves and arithmetic ignore it and are emitted without it,
+    /// as the surrounding sequences already do.
+    fn emitRexSse(self: *IRCodegen, w: bool, reg: u8, rm: u8) void {
+        var rex: u8 = if (w) @as(u8, 0x48) else @as(u8, 0x40);
+        if (reg >= 8) rex |= 0x04;
+        if (rm >= 8) rex |= 0x01;
+        if (rex != 0x40) self.emit8(rex);
+    }
+
+    /// movq xmm<dst>, r64<src> — 66 REX.W 0F 6E /r
+    fn movqGprToXmm(self: *IRCodegen, xmm_dst: u8, gpr_src: u8) void {
+        self.emit8(0x66);
+        self.emitRexSse(true, xmm_dst, gpr_src);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emitModRM(3, xmm_dst, gpr_src);
+    }
+
+    /// movq r64<dst>, xmm<src> — 66 REX.W 0F 7E /r
+    fn movqXmmToGpr(self: *IRCodegen, gpr_dst: u8, xmm_src: u8) void {
+        self.emit8(0x66);
+        self.emitRexSse(true, xmm_src, gpr_dst);
+        self.emit8(0x0F);
+        self.emit8(0x7E);
+        self.emitModRM(3, xmm_src, gpr_dst);
+    }
+
+    /// movsd xmm<dst>, xmm<src> — F2 0F 10 /r. The prefix is what separates
+    /// this from movss (F3), which moves 32 bits and zeroes the rest of the
+    /// register: on an f64 bit pattern that silently halves the value.
+    fn movsdXmmXmm(self: *IRCodegen, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// addsd / subsd / mulsd / divsd xmm<dst>, xmm<src> — F2 0F <op> /r
+    fn sse2ArithXmm(self: *IRCodegen, op: IROp, xmm_dst: u8, xmm_src: u8) void {
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm_dst, xmm_src);
+        self.emit8(0x0F);
+        self.emit8(switch (op) {
+            .fadd => @as(u8, 0x58),
+            .fsub => @as(u8, 0x5C),
+            .fmul => @as(u8, 0x59),
+            .fdiv => @as(u8, 0x5E),
+            else => @as(u8, 0x58),
+        });
+        self.emitModRM(3, xmm_dst, xmm_src);
+    }
+
+    /// ucomisd, with the same operand order the GPR sequence uses: for the two
+    /// "less than" flavours the operands are swapped so that the seta/setae the
+    /// caller emits yields false on NaN.
+    fn ucomisdXmm(self: *IRCodegen, op: IROp, s1_xmm: u8, s2_xmm: u8) void {
+        const swap = (op == .fcmp_lt or op == .fcmp_le);
+        const a: u8 = if (swap) s2_xmm else s1_xmm;
+        const b: u8 = if (swap) s1_xmm else s2_xmm;
+        self.emit8(0x66);
+        self.emitRexSse(false, a, b);
+        self.emit8(0x0F);
+        self.emit8(0x2E);
+        self.emitModRM(3, a, b);
+    }
+
+    /// The comparison the SSE cache cannot serve: both operands are moved into
+    /// xmm0/xmm1 from their GPR homes and compared there. xmm0 and xmm1 are the
+    /// emitter's scratch and the cache only ever holds xmm4..xmm15, so this
+    /// cannot disturb a cached value.
+    fn emitUcomisdFromGprs(self: *IRCodegen, inst: IRInst) void {
+        const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
+            self.loadVregToReg(inst.src1, 0);
+            break :blk 0;
+        };
+        const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
+            self.loadVregToReg(inst.src2, 1);
+            break :blk 1;
+        };
+        // movq xmm0, s1_reg; movq xmm1, s2_reg
+        self.emit8(0x66);
+        self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emit8(0xC0 | (s1_reg & 7));
+        self.emit8(0x66);
+        self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
+        self.emit8(0x0F);
+        self.emit8(0x6E);
+        self.emit8(0xC8 | (s2_reg & 7));
+        if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
+            // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
+            self.emit8(0x66);
+            self.emit8(0x0F);
+            self.emit8(0x2E);
+            self.emit8(0xC8);
+        } else {
+            // ucomisd xmm0, xmm1
+            self.emit8(0x66);
+            self.emit8(0x0F);
+            self.emit8(0x2E);
+            self.emit8(0xC1);
+        }
+    }
+
+    /// Frame displacement of a spill slot, shared with loadSlotToReg so the two
+    /// encodings cannot drift apart.
+    fn slotDisp(self: *const IRCodegen, slot: u32) i32 {
+        const eff_slot: u32 = slot + @as(u32, if (self.cur_canary_active) 1 else 0);
+        return -@as(i32, @intCast(eff_slot)) * 8;
+    }
+
+    /// movsd xmm<reg>, [rbp + disp] — F2 0F 10 /r
+    fn movsdXmmFromSlot(self: *IRCodegen, xmm: u8, slot: u32) void {
+        const disp = self.slotDisp(slot);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm, 5);
+        self.emit8(0x0F);
+        self.emit8(0x10);
+        if (disp >= -128 and disp <= 127) {
+            self.emit8(0x45 | ((xmm & 7) << 3));
+            self.emit8(@intCast(disp & 0xFF));
+        } else {
+            self.emit8(0x85 | ((xmm & 7) << 3));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    /// movsd [rbp + disp], xmm<reg> — F2 0F 11 /r
+    fn movsdSlotFromXmm(self: *IRCodegen, slot: u32, xmm: u8) void {
+        const disp = self.slotDisp(slot);
+        self.emit8(0xF2);
+        self.emitRexSse(false, xmm, 5);
+        self.emit8(0x0F);
+        self.emit8(0x11);
+        if (disp >= -128 and disp <= 127) {
+            self.emit8(0x45 | ((xmm & 7) << 3));
+            self.emit8(@intCast(disp & 0xFF));
+        } else {
+            self.emit8(0x85 | ((xmm & 7) << 3));
+            self.emit32(@bitCast(disp));
+        }
+    }
+
+    fn fpCacheReset(self: *IRCodegen, n_vregs: usize) void {
+        @memset(self.fp_xmm[0..n_vregs], NO_XMM);
+        @memset(self.fp_xmm_owner[0..16], 0);
+        self.fp_xmm_clock = FP_XMM_FIRST;
+    }
+
+    /// Release the SSE register holding `vreg` without writing anything back.
+    fn fpCacheDropVreg(self: *IRCodegen, vreg: u16) void {
+        if (vreg == 0 or vreg >= MAX_VREGS) return;
+        // A web member is not released at its last use inside the loop: the next
+        // iteration reads it again, and the register is reserved for the web for
+        // as long as the interval is being emitted. Forgetting it here would make
+        // the next read reload the home, which is the round trip the reservation
+        // exists to remove.
+        if (self.fp_pin_active and self.fpWebOf(vreg) != NO_WEB) return;
+        const x = self.fp_xmm[vreg];
+        if (x == NO_XMM) return;
+        self.fp_xmm[vreg] = NO_XMM;
+        if (self.fp_xmm_owner[x] == vreg) self.fp_xmm_owner[x] = 0;
+    }
+
+    /// Write an SSE register's f64 into `vreg`'s home, whichever form the
+    /// allocator gave it - a GPR that carries the bits, or a spill slot. Does
+    /// nothing when the vreg has no home to write.
+    fn fpStoreHomeFromXmm(self: *IRCodegen, vreg: u16, xmm: u8) void {
+        if (vreg == 0 or vreg >= MAX_VREGS) return;
+        if (self.vregPhys(vreg)) |phys| {
+            self.movqXmmToGpr(phys, xmm);
+            return;
+        }
+        const slot = self.vreg_spill_slot[vreg];
+        if (slot > 0) self.movsdSlotFromXmm(slot, xmm);
+    }
+
+    /// Write a cached value back to its GPR home, then release the register.
+    ///
+    /// Only one kind of value can have a stale home: an FP result that the
+    /// analysis proved private, whose store deliberately skipped the GPR. Every
+    /// other cached value is a wide constant, and a constant's home is
+    /// materialised by its own definition or parked by the prologue - writing
+    /// the SSE register back over it would replace a value that is correct on
+    /// every path with one that was loaded on this path only. So constants are
+    /// simply dropped, and an escaped result is dropped too because its home was
+    /// written through at the store.
+    fn fpCacheWriteBack(self: *IRCodegen, vreg: u16) void {
+        const x = self.fp_xmm[vreg];
+        if (x == NO_XMM) return;
+        if (self.fp_vreg[vreg] and !self.fp_escaped[vreg]) {
+            self.fpStoreHomeFromXmm(vreg, x);
+        }
+        self.fpCacheDropVreg(vreg);
+    }
+
+    /// Empty the cache at a point where the instruction stream carries on
+    /// afterwards. A private FP result has no home store - the register is its
+    /// only copy - so every one of them has to be written back first, or the
+    /// reads that follow would go to a home nobody ever wrote. A pinned or web
+    /// register is left to the machinery that owns it.
+    fn fpCacheFlushAll(self: *IRCodegen) void {
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            const v = self.fp_xmm_owner[x];
+            if (v == 0 or v >= MAX_VREGS) continue;
+            self.fpCacheWriteBack(v);
+        }
+        self.fpCacheDropAll();
+    }
+
+    /// Forget every cached value, emitting nothing. Safe at any op that can
+    /// clobber the SSE registers: a vreg live across such an op is escaped, so
+    /// its home is already current, and one that is not live across it is never
+    /// read again.
+    fn fpCacheDropAll(self: *IRCodegen) void {
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            const v = self.fp_xmm_owner[x];
+            if (v == 0) continue;
+            self.fp_xmm[v] = NO_XMM;
+            self.fp_xmm_owner[x] = 0;
+        }
+        // One register carries every member of a web, and an owner slot names
+        // only one of them, so the rest are cleared here rather than left
+        // pointing at a register the loop is no longer emitting.
+        for (0..self.fp_web_count) |w| {
+            for (self.fp_web_mem[w][0..self.fp_web_nmem[w]]) |m| {
+                self.fp_xmm[m] = NO_XMM;
+            }
+        }
+    }
+
+    fn fpCacheAssign(self: *IRCodegen, vreg: u16, x: u8) u8 {
+        self.fp_xmm[vreg] = x;
+        self.fp_xmm_owner[x] = vreg;
+        return x;
+    }
+
+    /// Reserve an SSE register for `vreg`. A register reserved for a pinned loop
+    /// constant is never handed out anywhere in the function, not just inside the
+    /// loop: the loads are emitted at the end of a predecessor block, ahead of
+    /// its terminator, and an operand of that very terminator must not claim the
+    /// register the loads have just filled. `protect` is a bitmask of registers
+    /// that must not be evicted, because the instruction being emitted already
+    /// loaded an operand into them. Returns null when nothing can be reserved
+    /// and the caller has to fall back to its GPR sequence.
+    fn fpCacheAcquire(self: *IRCodegen, vreg: u16, protect: u16) ?u8 {
+        if (vreg == 0 or vreg >= MAX_VREGS) return null;
+        if (self.fp_xmm[vreg] != NO_XMM) return self.fp_xmm[vreg];
+        for (FP_XMM_FIRST..FP_XMM_LAST + 1) |x| {
+            if (self.fp_xmm_owner[x] != 0) continue;
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            return self.fpCacheAssign(vreg, @intCast(x));
+        }
+        var tried: usize = 0;
+        while (tried < FP_XMM_COUNT) : (tried += 1) {
+            const x = self.fp_xmm_clock;
+            self.fp_xmm_clock = if (x >= FP_XMM_LAST) FP_XMM_FIRST else x + 1;
+            if ((protect & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            if ((self.fp_pin_mask & (@as(u16, 1) << @intCast(x))) != 0) continue;
+            const victim = self.fp_xmm_owner[x];
+            if (victim == 0 or victim == vreg) continue;
+            self.fpCacheWriteBack(victim);
+            return self.fpCacheAssign(vreg, x);
+        }
+        return null;
+    }
+
+    /// Read a vreg's f64 value out of wherever the allocator put it.
+    fn fpLoadHomeToXmm(self: *IRCodegen, vreg: u16, xmm_dst: u8) bool {
+        if (self.vregPhys(vreg)) |phys| {
+            self.movqGprToXmm(xmm_dst, phys);
+            return true;
+        }
+        if (self.vreg_elided_const[vreg]) {
+            self.mov64imm(0, @bitCast(self.vreg_const_imm[vreg]));
+            self.movqGprToXmm(xmm_dst, 0);
+            return true;
+        }
+        const slot = self.vreg_spill_slot[vreg];
+        if (slot > 0) {
+            self.movsdXmmFromSlot(xmm_dst, slot);
+            return true;
+        }
+        return false;
+    }
+
+    /// Resolve an f64 operand to an SSE register, in order of preference: the
+    /// register the value already occupies, which costs no instruction at all; a
+    /// register of its own when the value is an immutable constant, which costs
+    /// one load now and nothing for the rest of the loop; and finally `scratch`,
+    /// which costs one load here. Returns null when the value cannot be brought
+    /// into an SSE register at all, and the caller falls back to its GPR path.
+    ///
+    /// `protect` is a bitmask of registers that must survive, because the
+    /// instruction being emitted already holds something in them.
+    fn fpOperandXmm(self: *IRCodegen, vreg: u16, scratch: u8, protect: u16) ?u8 {
+        if (vreg == 0 or vreg >= MAX_VREGS) return null;
+        const held = self.fp_xmm[vreg];
+        if (held != NO_XMM) return held;
+        // The language has no float literal opcode: an f64 constant is a
+        // `.const_int` whose immediate is the bit pattern, so `vreg_const_known`
+        // is what marks a value as immutable here. Such a vreg deserves an SSE
+        // register of its own even when the allocator parked it in a GPR or
+        // spilled it to a slot, because a loop reads the same literal factors
+        // over and over.
+        if (self.vreg_const_known[vreg]) {
+            if (self.fpCacheAcquire(vreg, protect)) |xc| {
+                if (xc != scratch and self.fpLoadHomeToXmm(vreg, xc)) return xc;
+                self.fpCacheDropVreg(vreg);
+            }
+        }
+        if (!self.fpLoadHomeToXmm(vreg, scratch)) return null;
+        return scratch;
+    }
+
+    /// Bring `vreg`'s f64 value into `xmm_dst` itself, which is what the first
+    /// operand of a binary SSE op needs: the instruction writes its destination,
+    /// so the value has to be there rather than merely reachable.
+    fn fpLoadToXmm(self: *IRCodegen, vreg: u16, xmm_dst: u8, protect: u16) bool {
+        if (vreg == 0 or vreg >= MAX_VREGS) return false;
+        const held = self.fp_xmm[vreg];
+        if (held == xmm_dst) return true;
+        if (held != NO_XMM) {
+            self.movsdXmmXmm(xmm_dst, held);
+            return true;
+        }
+        if (self.vreg_const_known[vreg]) {
+            if (self.fpCacheAcquire(vreg, protect)) |xc| {
+                if (xc != xmm_dst and self.fpLoadHomeToXmm(vreg, xc)) {
+                    self.movsdXmmXmm(xmm_dst, xc);
+                    return true;
+                }
+                self.fpCacheDropVreg(vreg);
+            }
+        }
+        return self.fpLoadHomeToXmm(vreg, xmm_dst);
+    }
+
+    /// Publish an FP result: `xmm_src` holds `vreg`'s new value and belongs to
+    /// it. An escaped vreg also gets the write-through to its GPR home, because
+    /// something outside the cache reads it from there.
+    fn fpPublish(self: *IRCodegen, vreg: u16, xmm_src: u8) void {
+        if (!self.fp_escaped[vreg]) return;
+        self.fpStoreHomeFromXmm(vreg, xmm_src);
+    }
+
+    /// Emit an f64 add/sub/mul/div entirely in SSE registers. Returns false when
+    /// the cache cannot serve it, and the caller then emits its GPR sequence.
+    fn fpEmitArith(self: *IRCodegen, inst: IRInst) bool {
+        if (!self.fp_xmm_cache_on) return false;
+        const d = inst.dest;
+        if (d == 0 or d >= MAX_VREGS) return false;
+        // A dest whose web has a reserved register writes that register, so
+        // `s = s + x` is one in-place addsd instead of a copy out and a copy back,
+        // and a first operand from the same web is already there. For any other
+        // dest an in-place update would overwrite one of its own operands, and
+        // `d == src2` stays rejected even for a web member because SSE arithmetic
+        // writes its first operand, which would reverse the order.
+        const d_web = self.fpWebRegHere(d);
+        if (d == inst.src2) return false;
+        if (d == inst.src1 and d_web == null) return false;
+        if (!self.fp_vreg[d]) return false;
+        if (self.vreg_fold_away[d]) return false;
+        // A vreg with no home cannot be written back when it is evicted, so
+        // there would be nothing to reload from later.
+        if (self.vregPhys(d) == null and self.vreg_spill_slot[d] == 0) return false;
+        const s1 = inst.src1;
+        const s2 = inst.src2;
+
+        // A first operand that is already in SSE and dies right here hands its
+        // register over to the result. That is what turns a chain like x*c+d into
+        // two arithmetic instructions with no move in between, instead of
+        // copying every intermediate into a fresh register.
+        const h1: u8 = if (s1 != 0 and s1 < MAX_VREGS) self.fp_xmm[s1] else NO_XMM;
+        var xr: u8 = NO_XMM;
+        if (d_web) |rx| {
+            // The result has to land in the web's register, so the first operand
+            // is brought there. When it is a member of the same web it is already
+            // there and this costs nothing; when it is a temporary that dies here,
+            // the handover below has already computed it into this very register.
+            xr = rx;
+            if (!self.fpLoadToXmm(s1, xr, @as(u16, 1) << @intCast(xr))) return false;
+        } else if (h1 != NO_XMM and s1 != s2 and !self.vreg_const_known[s1] and
+            self.vreg_last_use[s1] == self.cur_inst_pos)
+        {
+            xr = h1;
+            self.fp_xmm[s1] = NO_XMM;
+            self.fp_xmm[d] = xr;
+            self.fp_xmm_owner[xr] = d;
+        } else {
+            xr = self.fpCacheAcquire(d, 0) orelse return false;
+            if (!self.fpLoadToXmm(s1, xr, @as(u16, 1) << @intCast(xr))) {
+                self.fpCacheDropVreg(d);
+                return false;
+            }
+        }
+        const s2r = self.fpOperandXmm(s2, 0, @as(u16, 1) << @intCast(xr)) orelse {
+            // Declining here is not the same as declining at the top: `xr`
+            // already holds the first operand, and when the handover above gave
+            // this register to the result it also released the operand's own, so
+            // the caller's repair would find nothing cached to write back. Store
+            // it from the register that holds it, or a private first operand
+            // would reach the GPR fallback with a home nobody ever wrote.
+            self.fpStoreHomeFromXmm(s1, xr);
+            self.fpCacheDropVreg(d);
+            return false;
+        };
+        const s1_taken = (h1 != NO_XMM and xr == h1);
+        self.sse2ArithXmm(inst.op, xr, s2r);
+        // A web member's home is written whether or not the analysis considers
+        // the value escaped: from here on the register is what the loop reads, so
+        // the home is the only copy anybody else can see.
+        if (d_web != null) self.fpWebStoreHome(d, xr) else self.fpPublish(d, xr);
+        // Release an operand that dies here. Freeing the register is the cheap
+        // half of this; the load-bearing half is that a cached value never
+        // outlives the vreg it belongs to. An in-place alias reuses a register
+        // the moment its owner is dead, so a value left in the cache past its
+        // last use could be written back over a home the allocator has already
+        // handed to something else.
+        if (!s1_taken and s1 != 0 and s1 < MAX_VREGS and !self.vreg_const_known[s1] and
+            self.vreg_last_use[s1] == self.cur_inst_pos) self.fpCacheDropVreg(s1);
+        if (s2 != 0 and s2 < MAX_VREGS and !self.vreg_const_known[s2] and
+            self.vreg_last_use[s2] == self.cur_inst_pos) self.fpCacheDropVreg(s2);
+        return true;
+    }
+
+    /// Put an f64 comparison's two operands in SSE registers and run ucomisd,
+    /// leaving the flags for the caller's setcc sequence. Returns false when the
+    /// cache cannot serve it. A comparison consumes its operands and defines no
+    /// f64, so nothing is claimed for a result and nothing is evicted for one.
+    fn fpEmitCompare(self: *IRCodegen, inst: IRInst) bool {
+        if (!self.fp_xmm_cache_on) return false;
+        if (inst.src1 == 0 or inst.src1 >= MAX_VREGS) return false;
+        if (inst.src2 == 0 or inst.src2 >= MAX_VREGS) return false;
+        // Both operands are compared where they already sit; xmm0 and xmm1 are
+        // scratch for the ones that are not in a register yet.
+        const a = self.fpOperandXmm(inst.src1, 0, 0) orelse return false;
+        const b = self.fpOperandXmm(inst.src2, 1, @as(u16, 1) << @intCast(a)) orelse return false;
+        self.ucomisdXmm(inst.op, a, b);
+        // Same last-use release as in fpEmitArith.
+        for ([2]u16{ inst.src1, inst.src2 }) |v| {
+            if (v == 0 or v >= MAX_VREGS) continue;
+            if (self.vreg_const_known[v]) continue;
+            if (self.vreg_last_use[v] == self.cur_inst_pos) self.fpCacheDropVreg(v);
+        }
+        return true;
+    }
+
+    /// Pick one loop in this function whose literal factors are worth keeping in
+    /// SSE registers across the back edge, and the registers to keep them in.
+    ///
+    /// The cache is emptied at every block boundary because a value loaded on one
+    /// path cannot be assumed resident on another. A constant differs in the one
+    /// respect that matters here: its home is never written, so loading it early
+    /// is always right, and leaving the loop owes nothing. That is what makes
+    /// this safe where pinning a loop-carried *value* would not be, since that one
+    /// would need a write-back at every exit of the loop.
+    ///
+    /// Residency still has to hold on every path into the loop, so the interval
+    /// has to be entered only through its header: the back edge preserves the
+    /// registers because nothing in the interval clobbers the SSE file or leaves
+    /// for an out-of-line region that comes back, and the blocks outside the
+    /// interval that jump into the header get the loads at the end of their own
+    /// body, and a constant qualifies only when the allocator's live range for it
+    /// covers every one of those tails, so a load cannot read a home that has not
+    /// been written yet on that path, or one that has already been handed to
+    /// somebody else.
+    fn analyzeFpPins(self: *IRCodegen, ir_fn: *const IRFn) void {
+        self.fp_pin_lo = 0xFFFF;
+        self.fp_pin_hi = 0;
+        self.fp_pin_count = 0;
+        self.fp_pin_npreds = 0;
+        self.fp_pin_mask = 0;
+        self.fp_pin_active = false;
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        @memset(&self.fp_web_publish, false);
+        if (!self.fp_xmm_cache_on) return;
+        if (!self.fp_pin_on and !self.fp_web_on) return;
+        const nb = ir_fn.block_count;
+        if (nb < 2 or nb > ir_mod.MAX_BLOCKS_PER_FN) return;
+        // The same interval view of a loop the constant analysis uses: a back
+        // edge is a terminator target whose block index is not after the block it
+        // sits in, and the loop is the interval between the two. Header 0 is
+        // skipped because nothing inside the function jumps into it, so there is
+        // no tail to put the loads in - and its terminator is the one the
+        // shrink-wrap path rewrites.
+        // compileFn builds `block_base_pos` later than this runs, and the
+        // numbering is the same cumulative sum of instruction counts.
+        var base: [ir_mod.MAX_BLOCKS_PER_FN]u32 = .{0} ** ir_mod.MAX_BLOCKS_PER_FN;
+        {
+            var acc: u32 = 0;
+            for (0..nb) |b| {
+                base[b] = acc;
+                acc += ir_fn.blocks[b].inst_count;
+            }
+        }
+        var latch: u16 = 1;
+        while (latch < nb) : (latch += 1) {
+            const lblk = &ir_fn.blocks[latch];
+            if (lblk.inst_count == 0) continue;
+            const term = lblk.insts[lblk.inst_count - 1];
+            var back: [2]u16 = .{ 0xFFFF, 0xFFFF };
+            if (term.op == .jump and term.target_block <= latch) back[0] = term.target_block;
+            if (term.op == .cond_jump) {
+                if (term.target_block <= latch) back[0] = term.target_block;
+                if (term.alt_block <= latch) back[1] = term.alt_block;
+            }
+            for (back) |hdr| {
+                if (hdr == 0xFFFF or hdr < 1 or hdr >= nb) continue;
+                if (self.tryPinLoop(ir_fn, hdr, latch, &base)) return;
+            }
+        }
+    }
+
+    /// Check one candidate loop interval and, if it qualifies, record the pins.
+    fn tryPinLoop(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16, base: []const u32) bool {
+        const nb = ir_fn.block_count;
+        var np: u8 = 0;
+        var plist: [FP_PIN_MAX_PREDS]u16 = undefined;
+        for (0..nb) |p| {
+            const pblk = &ir_fn.blocks[p];
+            if (pblk.inst_count == 0) continue;
+            const pt = pblk.insts[pblk.inst_count - 1];
+            var succ: [2]u16 = .{ 0xFFFF, 0xFFFF };
+            if (pt.op == .jump) succ[0] = pt.target_block;
+            if (pt.op == .cond_jump) {
+                succ[0] = pt.target_block;
+                succ[1] = pt.alt_block;
+            }
+            const inside = (p >= lo and p <= hi);
+            for (succ) |t| {
+                if (t == 0xFFFF or t >= nb) continue;
+                if (t == lo) {
+                    if (inside) continue; // the back edge
+                    if (np == FP_PIN_MAX_PREDS) return false;
+                    plist[np] = @intCast(p);
+                    np += 1;
+                }
+                // An edge from outside into the interior of the interval would
+                // reach a block that assumes the pins are already loaded.
+                if (t > lo and t <= hi and !inside) return false;
+            }
+        }
+        if (np == 0) return false;
+        var fp_ops: usize = 0;
+        var cnt: usize = 0;
+        var vr: [FP_PIN_MAX]u16 = undefined;
+        var bi: u16 = lo;
+        while (bi <= hi) : (bi += 1) {
+            const blk = &ir_fn.blocks[bi];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (isCallClobberingOp(inst.op)) return false;
+                switch (inst.op) {
+                    // The 64-bit division helpers are emitted out of line and
+                    // jump back into the block, so the SSE file would not
+                    // survive them. Trap bodies do not come back, and the
+                    // runtime routines stay inside xmm0..xmm3.
+                    .div, .udiv, .@"mod", .umod => return false,
+                    else => {},
+                }
+                if (!isFpCachedReadOp(inst.op)) continue;
+                fp_ops += 1;
+                for ([2]u16{ inst.src1, inst.src2 }) |v| {
+                    if (v == 0 or v >= MAX_VREGS) continue;
+                    if (!self.vreg_const_known[v]) continue;
+                    if (!self.constHomeCovers(ir_fn, v, plist[0..np], base)) continue;
+                    var seen = false;
+                    for (vr[0..cnt]) |u| {
+                        if (u == v) seen = true;
+                    }
+                    if (seen or cnt == FP_PIN_MAX) continue;
+                    vr[cnt] = v;
+                    cnt += 1;
+                }
+            }
+        }
+        // The loop-carried values of the same interval, as phi webs. This runs
+        // before the decision so that a loop with nothing to pin but something to
+        // carry is still worth claiming.
+        self.analyzeFpWebs(ir_fn, lo, hi);
+        if (fp_ops < 2) return false;
+        const keep = if (self.fp_pin_on) cnt else 0;
+        if (keep == 0 and self.fp_web_count == 0) return false;
+        self.fp_pin_lo = lo;
+        self.fp_pin_hi = hi;
+        self.fp_pin_count = @intCast(keep);
+        self.fp_pin_npreds = np;
+        for (0..np) |i| self.fp_pin_preds[i] = plist[i];
+        // Reserved from the top of the range down, so the round-robin hand that
+        // starts at FP_XMM_FIRST keeps the low registers for a loop's
+        // intermediates: a low xmm number needs no REX.B, which makes every
+        // instruction reading it a byte shorter.
+        var next_x: usize = FP_XMM_LAST + 1;
+        for (0..keep) |i| {
+            self.fp_pin_vreg[i] = vr[i];
+            next_x -= 1;
+            const x: u8 = @intCast(next_x);
+            self.fp_pin_xmm[i] = x;
+            self.fp_pin_mask |= @as(u16, 1) << @intCast(x);
+        }
+        // A web that does not fit below the pins is dropped rather than allowed to
+        // squeeze the cache: the cache serves a loop's intermediates, and
+        // evicting one of those to make room costs more than the web saves.
+        while (keep + self.fp_web_count > FP_RESERVE_MAX) self.fpWebDropLast();
+        for (0..self.fp_web_count) |w| {
+            next_x -= 1;
+            const x: u8 = @intCast(next_x);
+            self.fp_web_reg[w] = x;
+            self.fp_pin_mask |= @as(u16, 1) << @intCast(x);
+        }
+        return true;
+    }
+
+    /// Is a constant's home readable at the tail of every block that jumps into
+    /// the pinned loop, which is where its load is going to be emitted?
+    ///
+    /// `vreg_start` and `vreg_end` are the allocator's live range for the value:
+    /// the span of linearised positions in which the register or the slot it chose
+    /// holds it. Covering every tail position with that span is the whole proof -
+    /// the home has been written by then, and it has not been handed to somebody
+    /// else yet. A constant with neither a register nor a slot is re-materialised
+    /// from its immediate, which needs no home at all, but that spelling goes
+    /// through rax and a pin load must not clobber a GPR at the end of a block,
+    /// so it is left out.
+    fn constHomeCovers(self: *const IRCodegen, ir_fn: *const IRFn, v: u16, preds: []const u16, base: []const u32) bool {
+        if (self.vregPhys(v) == null and self.vreg_spill_slot[v] == 0) return false;
+        for (preds) |p| {
+            const cnt = ir_fn.blocks[p].inst_count;
+            if (cnt == 0) return false;
+            const tail = base[p] + cnt - 1;
+            if (self.vreg_start[v] > tail or self.vreg_end[v] < tail) return false;
+        }
+        return true;
+    }
+
+    /// Does this vreg hold an f64? A copy carries no type of its own and a web
+    /// has to be made of floating-point values only, so the answer comes from the
+    /// operations around it: whatever an SSE arithmetic op produces, or whatever
+    /// one of the ops the cache implements reads.
+    fn isFpValueVreg(self: *const IRCodegen, ir_fn: *const IRFn, v: u16) bool {
+        if (v == 0 or v >= MAX_VREGS) return false;
+        if (self.vreg_const_known[v]) return false;
+        if (self.fp_vreg[v]) return true;
+        for (0..ir_fn.block_count) |b| {
+            const blk = &ir_fn.blocks[b];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (isFpArithOp(inst.op) and inst.dest == v) return true;
+                if (isFpCachedReadOp(inst.op) and (inst.src1 == v or inst.src2 == v)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn webHas(mem: []const u16, v: u16) bool {
+        for (mem) |m| {
+            if (m == v) return true;
+        }
+        return false;
+    }
+
+    /// Find the phi webs of the loop tryPinLoop is about to claim, and record for
+    /// each the member whose home the entry load reads.
+    ///
+    /// A loop-carried variable reaches the emitter as several vregs tied together
+    /// by the copies that lower it: the header phi, one value per arm, and the
+    /// latch copy that carries the result round the back edge. Every one of those
+    /// crossings is a GPR round trip today - the definition stores to the home and
+    /// the next read loads it back - and that load sits on the dependency chain
+    /// which sets the loop's pace, so removing it is worth more than removing the
+    /// constant loads the pins remove. The stores stay, deliberately: with a home
+    /// current at every point, an instruction the SSE path declines to serve, a
+    /// read by an op the cache does not implement, and everything after the loop
+    /// exits still find the right number there. That is what makes this safe
+    /// without proving anything about the paths out of the loop.
+    fn analyzeFpWebs(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16) void {
+        self.fp_web_count = 0;
+        @memset(&self.fp_vreg_web, NO_WEB);
+        @memset(&self.fp_web_publish, false);
+        if (!self.fp_web_on or !self.fp_xmm_cache_on) return;
+
+        // The copies inside the interval are the edges of the webs.
+        var ea: [FP_WEB_MAX_EDGES]u16 = undefined;
+        var eb: [FP_WEB_MAX_EDGES]u16 = undefined;
+        var ne: usize = 0;
+        var bi: u16 = lo;
+        while (bi <= hi) : (bi += 1) {
+            const blk = &ir_fn.blocks[bi];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                if (inst.op != .copy) continue;
+                const src = inst.src1;
+                const dst = inst.dest;
+                // A copy this analysis cannot place is a copy whose home it would
+                // have to keep current, and a web that contains a value of some
+                // other type would put a bit pattern in an SSE register. Either
+                // way the whole loop is left alone rather than guessed at.
+                if (src == 0 or dst == 0 or src >= MAX_VREGS or dst >= MAX_VREGS) return;
+                if (!self.isFpValueVreg(ir_fn, src) or !self.isFpValueVreg(ir_fn, dst)) continue;
+                if (ne == FP_WEB_MAX_EDGES) return;
+                ea[ne] = src;
+                eb[ne] = dst;
+                ne += 1;
+            }
+        }
+        if (ne == 0) return;
+
+        // Merge the edges that share a vreg. Nothing here is subtle, it is a
+        // union-find over at most FP_WEB_MAX_EDGES pairs, and any shape that does
+        // not fit the arrays gives the loop up instead of being truncated.
+        var wmem: [FP_WEB_CAND_MAX][FP_WEB_MAX_MEMBERS]u16 = undefined;
+        var wcnt: [FP_WEB_CAND_MAX]usize = .{0} ** FP_WEB_CAND_MAX;
+        var wn: usize = 0;
+        for (0..ne) |e| {
+            var ws: usize = FP_WEB_CAND_MAX;
+            var wd: usize = FP_WEB_CAND_MAX;
+            for (0..wn) |w| {
+                if (webHas(wmem[w][0..wcnt[w]], ea[e])) ws = w;
+                if (webHas(wmem[w][0..wcnt[w]], eb[e])) wd = w;
+            }
+            if (ws == FP_WEB_CAND_MAX and wd == FP_WEB_CAND_MAX) {
+                if (wn == FP_WEB_CAND_MAX) return;
+                ws = wn;
+                wn += 1;
+                wmem[ws][0] = ea[e];
+                wmem[ws][1] = eb[e];
+                wcnt[ws] = 2;
+            } else if (wd == FP_WEB_CAND_MAX) {
+                if (wcnt[ws] == FP_WEB_MAX_MEMBERS) return;
+                wmem[ws][wcnt[ws]] = eb[e];
+                wcnt[ws] += 1;
+            } else if (ws == FP_WEB_CAND_MAX) {
+                if (wcnt[wd] == FP_WEB_MAX_MEMBERS) return;
+                wmem[wd][wcnt[wd]] = ea[e];
+                wcnt[wd] += 1;
+            } else if (ws != wd) {
+                if (wcnt[ws] + wcnt[wd] > FP_WEB_MAX_MEMBERS) return;
+                for (wmem[wd][0..wcnt[wd]]) |m| {
+                    if (webHas(wmem[ws][0..wcnt[ws]], m)) continue;
+                    wmem[ws][wcnt[ws]] = m;
+                    wcnt[ws] += 1;
+                }
+                wn -= 1;
+                if (wd != wn) {
+                    wmem[wd] = wmem[wn];
+                    wcnt[wd] = wcnt[wn];
+                }
+            }
+        }
+
+        for (0..wn) |w| {
+            if (self.fp_web_count == FP_WEB_MAX) break;
+            const entry = self.fpWebEntry(ir_fn, lo, hi, wmem[w][0..wcnt[w]]) orelse continue;
+            const k = self.fp_web_count;
+            self.fp_web_entry[k] = entry;
+            self.fp_web_nmem[k] = wcnt[w];
+            for (wmem[w][0..wcnt[w]], 0..) |m, i| {
+                self.fp_web_mem[k][i] = m;
+                self.fp_vreg_web[m] = @intCast(k);
+            }
+            self.fp_web_count += 1;
+        }
+    }
+
+    /// Validate one candidate web, mark which of its members have to keep their
+    /// home current, and return the member whose home the entry load reads: the
+    /// one that is also defined outside the interval, which is the variable's
+    /// value coming in. A web with no such member is never initialised from
+    /// outside the loop, and one with two is ambiguous about which of them the
+    /// register should start with, so both are left alone.
+    fn fpWebEntry(self: *IRCodegen, ir_fn: *const IRFn, lo: u16, hi: u16, mem: []const u16) ?u16 {
+        if (mem.len < 2) return null;
+        for (mem) |m| {
+            if (m == 0 or m >= MAX_VREGS) return null;
+            if (self.vreg_const_known[m] or self.vreg_fold_away[m]) return null;
+            // The home is what the entry load reads, so a member without one
+            // cannot take part even if nothing else would ever look at it.
+            if (self.vregPhys(m) == null and self.vreg_spill_slot[m] == 0) return null;
+            self.fp_web_publish[m] = false;
+        }
+        var entry: u16 = 0;
+        var reads: usize = 0;
+        for (0..ir_fn.block_count) |b| {
+            const inside = (b >= lo and b <= hi);
+            const blk = &ir_fn.blocks[b];
+            for (blk.insts[0..blk.inst_count]) |inst| {
+                const n_reads: usize = 2 + @as(usize, @min(inst.arg_count, inst.args.len));
+                for (mem) |m| {
+                    if (inst.dest == m) {
+                        if (!inside) {
+                            if (entry == 0) entry = m;
+                            if (entry != m) return null;
+                            continue;
+                        }
+                        // Inside the interval a member may only be written by an
+                        // SSE arithmetic op, which the emitter redirects into the
+                        // web's register, or by a copy from its own web, which
+                        // needs no move at all. Anything else - a load, a select,
+                        // a cast - would write the home behind the register's back
+                        // and leave the loop computing with an older number.
+                        if (isFpArithOp(inst.op)) continue;
+                        if (inst.op == .copy and webHas(mem, inst.src1)) continue;
+                        return null;
+                    }
+                    var is_read = false;
+                    for (0..n_reads) |k| {
+                        const v: u16 = switch (k) {
+                            0 => inst.src1,
+                            1 => inst.src2,
+                            else => inst.args[k - 2],
+                        };
+                        if (v == m) is_read = true;
+                    }
+                    if (!is_read) continue;
+                    if (!inside) {
+                        // Read on a path that never sees the register.
+                        self.fp_web_publish[m] = true;
+                        continue;
+                    }
+                    reads += 1;
+                    // A read the SSE path serves comes out of the register, and a
+                    // copy into the same web does not read anything at all. Every
+                    // other read goes to the home, so the home has to be written.
+                    if (isFpCachedReadOp(inst.op)) continue;
+                    if (inst.op == .copy and webHas(mem, inst.dest)) continue;
+                    self.fp_web_publish[m] = true;
+                }
+            }
+        }
+        if (entry == 0 or reads == 0) return null;
+        return entry;
+    }
+
+    /// Drop the last web, which is what happens when the pins and the webs
+    /// together would leave the round-robin too little of the register file.
+    fn fpWebDropLast(self: *IRCodegen) void {
+        if (self.fp_web_count == 0) return;
+        self.fp_web_count -= 1;
+        for (self.fp_web_mem[self.fp_web_count][0..self.fp_web_nmem[self.fp_web_count]]) |m| {
+            self.fp_vreg_web[m] = NO_WEB;
+        }
+    }
+
+    fn fpWebOf(self: *const IRCodegen, v: u16) u8 {
+        if (v == 0 or v >= MAX_VREGS) return NO_WEB;
+        return self.fp_vreg_web[v];
+    }
+
+    /// The SSE register holding `v`'s web, while a block of the interval is being
+    /// emitted. Outside the loop the reserved register holds nothing anybody may
+    /// read and the value lives in its home like any other f64.
+    fn fpWebRegHere(self: *const IRCodegen, v: u16) ?u8 {
+        if (!self.fp_pin_active or self.fp_web_count == 0) return null;
+        const w = self.fpWebOf(v);
+        if (w == NO_WEB or w >= self.fp_web_count) return null;
+        return self.fp_web_reg[w];
+    }
+
+    /// Write a web member's home from the register its web lives in, if anything
+    /// outside the web's own SSE instructions reads that home.
+    fn fpWebStoreHome(self: *IRCodegen, v: u16, x: u8) void {
+        if (!self.fp_web_publish[v]) return;
+        self.fpWebStoreHomeRaw(v, x);
+    }
+
+    fn fpWebStoreHomeRaw(self: *IRCodegen, v: u16, x: u8) void {
+        if (self.vregPhys(v)) |phys| {
+            self.movqXmmToGpr(phys, x);
+            return;
+        }
+        const slot = self.vreg_spill_slot[v];
+        if (slot > 0) self.movsdSlotFromXmm(slot, x);
+    }
+
+    /// A copy whose destination belongs to a web. When the source is a member of
+    /// the same web the register already holds the value, so all that is left is
+    /// the store to the destination's home - one instruction, exactly what the
+    /// GPR copy would have cost, except that the read on the other side of the
+    /// block boundary now costs nothing.
+    fn fpWebCopy(self: *IRCodegen, inst: IRInst) bool {
+        const dst = self.fpWebRegHere(inst.dest) orelse return false;
+        const same_web = self.fpWebOf(inst.src1) == self.fpWebOf(inst.dest);
+        if (!same_web and !self.fpLoadToXmm(inst.src1, dst, @as(u16, 1) << @intCast(dst))) {
+            // The caller emits the GPR copy and then fpWebSyncAfterGpr, which
+            // reads the home that copy has just written.
+            return false;
+        }
+        self.fpWebStoreHome(inst.dest, dst);
+        return true;
+    }
+
+    /// A GPR sequence is about to read this value's home, so the home has to be
+    /// brought up to date first. Two mechanisms leave a value out of its home
+    /// while the SSE path serves it: a loop web, whose stores the interval skips
+    /// because nothing but the web's own instructions read them, and the f64
+    /// cache, which never writes the home of a result the analysis proved
+    /// private - for those the register is the only copy that exists.
+    ///
+    /// Both are sound only for as long as the emitter really does serve every
+    /// read of the value, and that is decided per instruction, here: register
+    /// pressure, a two-address shape, or a missing home makes it decline, and a
+    /// declined op sends the caller down the GPR spelling that reads the home.
+    /// Without this repair that read returns a number nobody ever stored. The
+    /// analysis cannot see the case coming, because it classifies reads by opcode
+    /// and every opcode involved is one the cache implements.
+    ///
+    /// This is the rare path - it runs only where the SSE emitter declined an
+    /// instruction - and it is what lets the common path drop the store entirely.
+    fn fpHomeRepair(self: *IRCodegen, v: u16) void {
+        if (v == 0 or v >= MAX_VREGS) return;
+        if (self.fpWebRegHere(v)) |x| {
+            if (!self.fp_web_publish[v]) self.fpWebStoreHomeRaw(v, x);
+            return;
+        }
+        // Only a private result needs this. A constant's home is materialised by
+        // its own definition and an escaped result was written through when it
+        // was published, and neither is ever changed in the register afterwards,
+        // so their homes are already what the fallback expects - and keeping them
+        // resident costs nothing.
+        if (!self.fp_vreg[v] or self.fp_escaped[v]) return;
+        if (self.fp_xmm[v] == NO_XMM) return;
+        // Write back and release: the value is single-definition, so the register
+        // and the home now hold the same number, and letting go of it costs the
+        // next read a reload instead of leaving a stale home behind.
+        self.fpCacheWriteBack(v);
+    }
+
+    /// A GPR sequence just wrote the home of a web member - a bailed-out
+    /// arithmetic op, or a copy the register could not be brought into. The web's
+    /// register has to follow the home, or the next read inside the loop would
+    /// compute with the number from before the bail-out.
+    fn fpWebSyncAfterGpr(self: *IRCodegen, v: u16) void {
+        const x = self.fpWebRegHere(v) orelse return;
+        _ = self.fpLoadHomeToXmm(v, x);
+    }
+
+    /// Enter the pins and the phi webs into the cache model without emitting
+    /// anything: the loads already ran in a predecessor, or the back edge
+    /// preserved them.
+    fn fpPinsMarkResident(self: *IRCodegen) void {
+        for (0..self.fp_pin_count) |i| {
+            const v = self.fp_pin_vreg[i];
+            self.fp_xmm[v] = self.fp_pin_xmm[i];
+            self.fp_xmm_owner[self.fp_pin_xmm[i]] = v;
+        }
+        for (0..self.fp_web_count) |w| {
+            const r = self.fp_web_reg[w];
+            // Every member of the web points at the one register: they are the
+            // same number at different points of the iteration, and a read of any
+            // of them wants whatever the web holds now.
+            for (self.fp_web_mem[w][0..self.fp_web_nmem[w]]) |m| {
+                self.fp_xmm[m] = r;
+            }
+            self.fp_xmm_owner[r] = self.fp_web_mem[w][0];
+        }
+    }
+
+    /// A pinned loop's loads go immediately before the terminator that jumps into
+    /// it, so that every path into the loop carries them. Hooking the terminator
+    /// rather than "the last instruction" matters: integer compare-and-branch
+    /// fusion consumes the preceding instruction together with `.cond_jump`, so a
+    /// block whose tail is `cmp; cond_jump` never reaches that last instruction
+    /// through the ordinary path. Reloading on every entry also makes a clobber
+    /// inside the loop merely slower, never wrong.
+    fn fpEmitPinLoadsForTarget(self: *IRCodegen, bi: u16, target: u16) void {
+        if (self.fpPinTargetInLoop(target)) self.fpEmitPinLoadsAt(bi);
+    }
+
+    /// A two-way branch enters the loop if either arm does; the arm that leaves
+    /// it pays the loads as well, which costs instructions and nothing else,
+    /// because every entry re-establishes the pins anyway.
+    fn fpEmitPinLoadsForBranch(self: *IRCodegen, bi: u16, br: IRInst) void {
+        if (self.fpPinTargetInLoop(br.target_block) or self.fpPinTargetInLoop(br.alt_block)) {
+            self.fpEmitPinLoadsAt(bi);
+        }
+    }
+
+    fn fpPinTargetInLoop(self: *const IRCodegen, target: u16) bool {
+        if (self.fp_pin_lo == 0xFFFF or self.fp_pin_npreds == 0) return false;
+        return target >= self.fp_pin_lo and target <= self.fp_pin_hi;
+    }
+
+    fn fpEmitPinLoadsAt(self: *IRCodegen, bi: u16) void {
+        if (!self.isPinPred(bi)) return;
+        self.fpCacheDropAll();
+        self.fpEmitPinLoads();
+    }
+
+    /// The loads themselves, at the end of a block that jumps into the loop. A
+    /// constant in a register is one `movq`, one in a slot is one `movsd`, and
+    /// neither clobbers a GPR - which is why the re-materialised spelling is not
+    /// eligible for a pin. A web is loaded the same way, from the home of the one
+    /// member that is defined outside the loop, and from here on the loop reads
+    /// the register instead of a home.
+    fn fpEmitPinLoads(self: *IRCodegen) void {
+        for (0..self.fp_pin_count) |i| {
+            const v = self.fp_pin_vreg[i];
+            const x = self.fp_pin_xmm[i];
+            if (self.vregPhys(v)) |phys| {
+                self.movqGprToXmm(x, phys);
+            } else if (self.vreg_spill_slot[v] > 0) {
+                self.movsdXmmFromSlot(x, self.vreg_spill_slot[v]);
+            }
+        }
+        for (0..self.fp_web_count) |w| {
+            _ = self.fpLoadHomeToXmm(self.fp_web_entry[w], self.fp_web_reg[w]);
+        }
+    }
+
+    /// Is `bi` one of the blocks whose tail carries the pin loads?
+    fn isPinPred(self: *const IRCodegen, bi: u16) bool {
+        for (self.fp_pin_preds[0..self.fp_pin_npreds]) |p| {
+            if (p == bi) return true;
+        }
+        return false;
+    }
+
+    /// Decide, once per function and after every other vreg analysis has run,
+    /// which f64 values the cache may hold and which of them have to keep their
+    /// GPR home current.
+    fn analyzeFpCache(self: *IRCodegen, ir_fn: *const IRFn) void {
+        const n_vregs: usize = @min(@as(usize, ir_fn.vreg_count) + 2, MAX_VREGS);
+        @memset(self.fp_vreg[0..n_vregs], false);
+        @memset(self.fp_escaped[0..n_vregs], false);
+        @memset(self.fp_def_block[0..n_vregs], 0xFFFF);
+        self.fpCacheReset(n_vregs);
+        if (!self.fp_xmm_cache_on) return;
+
+        // Pass 1: the f64 producers, and how often each one is defined.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                if (!isFpArithOp(inst.op)) continue;
+                const d = inst.dest;
+                if (d == 0 or d >= n_vregs) continue;
+                // Exactly one definition, counted over *every* op and not just
+                // the floating-point ones. A vreg also written by a `copy` -
+                // which is what phi lowering and a loop-carried variable leave
+                // behind - reaches its GPR home through a plain register move
+                // that the cache never sees, so its cached value would outlive
+                // the write that invalidated it.
+                if (self.vreg_def_cnt[d] != 1) continue;
+                if (self.fp_vreg[d]) {
+                    self.fp_escaped[d] = true;
+                    continue;
+                }
+                self.fp_vreg[d] = true;
+                self.fp_def_block[d] = @intCast(bi);
+            }
+        }
+
+        // Pass 2: every read. A read the cache does not implement escapes the
+        // vreg, and so does an implemented read from another block, because
+        // carrying the value there would mean trusting a path this analysis does
+        // not model; the GPR home is what makes that safe.
+        for (0..ir_fn.block_count) |bi| {
+            const blk = &ir_fn.blocks[bi];
+            for (0..blk.inst_count) |ii| {
+                const inst = blk.insts[ii];
+                const cached_read = isFpCachedReadOp(inst.op);
+                const n_reads: usize = 2 + @as(usize, @min(inst.arg_count, inst.args.len));
+                for (0..n_reads) |k| {
+                    const v: u16 = switch (k) {
+                        0 => inst.src1,
+                        1 => inst.src2,
+                        else => inst.args[k - 2],
+                    };
+                    if (v == 0 or v >= n_vregs) continue;
+                    if (!self.fp_vreg[v]) continue;
+                    if (!cached_read or self.fp_def_block[v] != @as(u16, @intCast(bi))) {
+                        self.fp_escaped[v] = true;
+                    }
+                }
+            }
+        }
+
+        // Pass 3: whatever touches a vreg behind the cache's back.
+        for (0..n_vregs) |v| {
+            if (!self.fp_vreg[v]) continue;
+            const vu: u16 = @intCast(v);
+            // Live across a call: the cache is emptied there without writing
+            // anything back, so the home has to carry the value.
+            if (self.vreg_crosses_call[vu]) self.fp_escaped[vu] = true;
+            // Folded into an addressing mode: no definition is emitted at all.
+            if (self.vreg_fold_away[vu]) self.fp_escaped[vu] = true;
+            // An abs fusion reads its operand through the GPR path.
+            if (self.vreg_abs_alias[vu] != 0) self.fp_escaped[vu] = true;
+        }
+        for (0..n_vregs) |i| {
+            const src = self.vreg_abs_alias[i];
+            if (src != 0 and src < n_vregs and self.fp_vreg[src]) self.fp_escaped[src] = true;
+        }
+        // Parameters reach their home from the prologue, not from the cache.
+        for (0..@min(@as(usize, ir_fn.param_count), self.param_target_vreg.len)) |pi| {
+            const pv = self.param_target_vreg[pi];
+            if (pv != 0 and pv < n_vregs) self.fp_escaped[pv] = true;
         }
     }
 
@@ -2133,6 +4330,47 @@ pub const IRCodegen = struct {
             };
         }
         self.fn_count = self.ir.fn_count;
+
+        // Reserve rodata for the SHA-256 round-constant table K (64 x u32,
+        // little-endian), 8-byte aligned, BEFORE any user function is compiled
+        // so @sha256 call sites can emit `lea rcx, [rip + K]`. The blob routine
+        // that consumes it is emitted later with the other runtime routines.
+        {
+            const k_aligned = (@as(usize, self.rodata_len) + 7) & ~@as(usize, 7);
+            while (@as(usize, self.rodata_len) < k_aligned) {
+                self.rodata[self.rodata_len] = 0;
+                self.rodata_len += 1;
+            }
+            self.sha256_k_rodata_off = self.rodata_len;
+            if (@as(usize, self.rodata_len) + 4 * sha256_blob.sha256_k.len > self.rodata.len) {
+                self.overflowed = true;
+            } else {
+                for (sha256_blob.sha256_k) |k| {
+                    std.mem.writeInt(u32, self.rodata[@as(usize, self.rodata_len)..][0..4], k, .little);
+                    self.rodata_len += 4;
+                }
+            }
+        }
+
+        // Does anything in the module actually pop a bit count? The guard below
+        // costs one CPUID at process start, which is nothing next to the work a
+        // program does, but there is no reason to charge it to binaries that
+        // never use the instruction.
+        self.uses_popcount = false;
+        for (0..self.ir.fn_count) |scan_i| {
+            const scan_fn = &self.ir.fns[scan_i];
+            for (0..scan_fn.block_count) |scan_bi| {
+                const scan_b = &scan_fn.blocks[scan_bi];
+                for (0..scan_b.inst_count) |scan_ii| {
+                    if (scan_b.insts[scan_ii].op == .call_popcount) {
+                        self.uses_popcount = true;
+                        break;
+                    }
+                }
+                if (self.uses_popcount) break;
+            }
+            if (self.uses_popcount) break;
+        }
 
         self.emitStartStub();
         self.text_user_start = self.code_len;
@@ -2169,13 +4407,71 @@ pub const IRCodegen = struct {
         // which measured as a 0.92x regression on 11_kmeans while the loop body
         // itself got 14 instructions shorter.
         if (self.overflowed) return;
-        self.emitDeferredPtrCold();
+        self.emitDeferredPtrCold(false);
         if (self.overflowed) return;
 
         self.relaxAndPatch();
     }
 
+    /// Fail-closed host-CPU requirement check, emitted at the top of _start
+    /// before anything else runs.
+    ///
+    /// SECURITY / correctness: this is what makes emitting a host-specific
+    /// instruction safe. Without it a binary built on a POPCNT-capable machine
+    /// and copied to an older one dies with #UD -- an unexplainable SIGILL with
+    /// no diagnostic, indistinguishable from corruption. With it the program
+    /// states the exact unmet requirement on stderr and exits non-zero before
+    /// executing a single user instruction. The check is one CPUID at process
+    /// start; the hot loops carry nothing, which is the whole point of resolving
+    /// the dispatch at compile time instead of branching per call.
+    ///
+    /// The message lives in .rodata (addressed RIP-relative through the reloc
+    /// API, so the instruction-shrink pass keeps it correct) and reuses the
+    /// existing 8-byte-header string table.
+    fn emitCpuFeatureGuard(self: *IRCodegen) void {
+        // mov eax, 1 ; xor ecx, ecx ; cpuid
+        self.emit8(0xB8);
+        self.emit32(1);
+        self.emit8(0x31);
+        self.emit8(0xC9);
+        self.emit8(0x0F);
+        self.emit8(0xA2);
+        // test ecx, 1<<23 (POPCNT)
+        self.emit8(0xF7);
+        self.emit8(0xC1);
+        self.emit32(1 << 23);
+        const j_ok = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz ok
+
+        const msg = "lir: fatal: this binary uses the POPCNT instruction (x86-64, SSE4.2 era)\n" ++
+            "lir: fatal: this CPU does not report it. Rebuild with --cpu=baseline for a\n" ++
+            "lir: fatal: portable software popcount, or with --emit-c for portable C11.\n";
+        const si = self.addString(msg);
+        if (self.overflowed) return;
+        const msg_off: u32 = self.string_offsets[si] + 8; // skip the u64 length header
+        const msg_len: u32 = self.string_lens[si];
+        self.leaRipRodataOffset(6, msg_off); // lea rsi, [rip + msg]
+        self.emit8(0xBA);
+        self.emit32(msg_len); // mov edx, len
+        self.emit8(0xB8);
+        self.emit32(1); // mov eax, 1  (SYS_write)
+        self.emit8(0xBF);
+        self.emit32(2); // mov edi, 2  (stderr)
+        self.emit8(0x0F);
+        self.emit8(0x05); // syscall
+        self.emit8(0xB8);
+        self.emit32(60); // mov eax, 60 (SYS_exit)
+        self.emit8(0xBF);
+        self.emit32(2); // mov edi, 2  (distinct status: unmet CPU requirement)
+        self.emit8(0x0F);
+        self.emit8(0x05); // syscall
+
+        self.relocs[j_ok].target_id = self.code_len;
+    }
+
     fn emitStartStub(self: *IRCodegen) void {
+        // CPUID clobbers eax/ecx/edx, and nothing has been computed yet, so the
+        // guard goes first; the argc load below re-establishes rax.
+        if (self.cpu_popcnt and self.uses_popcount) self.emitCpuFeatureGuard();
         self.emit8(0x48);
         self.emit8(0x8B);
         self.emit8(0x04);
@@ -2207,49 +4503,91 @@ pub const IRCodegen = struct {
         self.emit8(0xE4);
         self.emit8(0xF0); // and rsp, -16
 
-        // Seed per-process cryptographic secrets ([DATA_VADDR+0x70]=heap_secret, [DATA_VADDR+0x78]=stack_canary)
-        // High-entropy instant startup (0 kernel syscalls, 0 latency):
+        // Seed per-process cryptographic secrets ([DATA_VADDR+0x70]=heap_secret,
+        // [DATA_VADDR+0x78]=stack_canary) from the kernel CSPRNG via
+        // getrandom(2), the same source the @random_u64 builtin uses.
+        //
+        // SECURITY (docs/CRITICAL_ISSUES_6.md issue #3): this used to be
+        // rdtsc ^ rsp with a constant 0x0102030405060700 fallback canary —
+        // boot-time TSC values are guessable by any local attacker, which
+        // contradicted the documented "CSPRNG-seeded canaries" guarantee.
+        // There is deliberately no weak fallback: EINTR retries, and any
+        // error, short read, or degenerate zero canary is fail-closed (ud2).
+        self.subRspImm(32); // 16-byte CSPRNG buffer at [rsp]; rsp stays 16-aligned
+        self.emit8(0x48);
+        self.emit8(0x89);
+        self.emit8(0xE7); // mov rdi, rsp
+        self.mov64imm(6, 16); // rsi = 16
+        const gr_loop = self.code_len;
+        self.xorReg(2, 2); // rdx = flags 0
+        self.mov64imm(0, 318); // SYS_getrandom
+        self.syscallInst();
+        self.emitCmpRegImm32(0, -4); // -EINTR
+        _ = self.emitJccReloc(0x4, .code_offset, gr_loop, 0); // je gr_loop (retry)
+        self.emitCmpRegImm32(0, 16); // anything but a full read is fatal
+        const gr_full = self.emitJccReloc(0x4, .code_offset, 0, 0); // je gr_full
         self.emit8(0x0F);
-        self.emit8(0x31); // rdtsc -> edx:eax
-        self.emit8(0x48);
-        self.emit8(0xC1);
-        self.emit8(0xE2);
-        self.emit8(0x20); // shl rdx, 32
-        self.emit8(0x48);
-        self.emit8(0x09);
-        self.emit8(0xD0); // or rax, rdx
-        self.emit8(0x48);
-        self.emit8(0x31);
-        self.emit8(0xE0); // xor rax, rsp
-        self.emit8(0x48);
-        self.emit8(0x83);
-        self.emit8(0xE0);
-        self.emit8(0xF8); // and rax, -8
-        self.mov64imm(1, DATA_VADDR);
-        self.emit8(0x48);
-        self.emit8(0x89);
-        self.emit8(0x41);
-        self.emit8(0x70); // mov [rcx + 0x70], rax
-
-        self.emit8(0x48);
-        self.emit8(0xC1);
-        self.emit8(0xC0);
-        self.emit8(0x11); // rol rax, 17
-        self.emit8(0x48);
-        self.emit8(0xC1);
-        self.emit8(0xE0);
-        self.emit8(0x08); // shl rax, 8 (low byte = 0x00)
-        self.emit8(0x48);
+        self.emit8(0x0B); // ud2 (no CSPRNG, no boot)
+        self.relocs[gr_full].target_id = self.code_len;
+        self.mov64imm(1, DATA_VADDR); // the syscall clobbered rcx
+        self.emit8(0x4C);
+        self.emit8(0x8B);
+        self.emit8(0x04);
+        self.emit8(0x24); // mov r8, [rsp]
+        self.emitAluRegImm32(4, 8, -8); // and r8, -8 — INVARIANT: the low 3 bits of heap_secret
+        // must be zero because slab headers encode the size class in bits 0..2
+        // of (LIVE_SLAB_BASE ^ heap_secret) | class; __lir_free re-derives the
+        // class by XORing the same mask back out. A degenerate all-zero secret
+        // would make every header constant, so fail closed instead.
+        self.emit8(0x4D);
         self.emit8(0x85);
-        self.emit8(0xC0);
-        const can_nz = self.emitJccReloc(0x5, .code_offset, 0, 0);
-        self.mov64imm(0, @bitCast(@as(i64, 0x0102030405060700)));
-        self.relocs[can_nz].target_id = self.code_len;
-        self.emit8(0x48);
+        self.emit8(0xC0); // test r8, r8
+        const sec_nz = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz sec_ok
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2 (fail closed; no weak fallback secret)
+        self.relocs[sec_nz].target_id = self.code_len;
+        self.emit8(0x4C);
         self.emit8(0x89);
         self.emit8(0x41);
-        self.emit8(0x78); // mov [rcx + 0x78], rax
-        // Initialize heap_min ([DATA_VADDR + 0x88]) = -1 and last_user_start ([DATA_VADDR + 0xC0]) = -1
+        self.emit8(0x70); // mov [rcx + 0x70], r8
+        self.emit8(0x4C);
+        self.emit8(0x8B);
+        self.emit8(0x4C);
+        self.emit8(0x24);
+        self.emit8(0x08); // mov r9, [rsp + 8]
+        self.emitAluRegImm32(4, 9, -256); // and r9, ~0xFF — keep a NUL low byte so runaway string writes trip on it (glibc-style canary)
+        self.emit8(0x4D);
+        self.emit8(0x85);
+        self.emit8(0xC9); // test r9, r9
+        const can_nz = self.emitJccReloc(0x5, .code_offset, 0, 0); // jnz can_ok
+        self.emit8(0x0F);
+        self.emit8(0x0B); // ud2 (fail closed; no constant fallback canary)
+        self.relocs[can_nz].target_id = self.code_len;
+        self.emit8(0x4C);
+        self.emit8(0x89);
+        self.emit8(0x49);
+        self.emit8(0x78); // mov [rcx + 0x78], r9
+        // Scrub the CSPRNG buffer off the stack before main() can observe it.
+        self.emit8(0x48);
+        self.emit8(0xC7);
+        self.emit8(0x04);
+        self.emit8(0x24);
+        self.emit32(0); // mov qword [rsp], 0
+        self.emit8(0x48);
+        self.emit8(0xC7);
+        self.emit8(0x44);
+        self.emit8(0x24);
+        self.emit8(0x08);
+        self.emit32(0); // mov qword [rsp + 8], 0
+        self.addRspImm(32);
+        // Initialize heap_min ([DATA_VADDR + 0x88]) = -1 and the four inline
+        // chunk-cache entries' low bounds ([0xC0], [0xD0], [0xE0], [0xF0]) = -1.
+        // The high bounds ([0xC8], [0xD8], [0xE8], [0xF8]) are already 0 from the
+        // zero-filled data page, so (lo=-1, hi=0) makes every entry invalid: any
+        // pointer is `jb` the -1 low bound, so a fresh cache always misses into
+        // the verifier. The cache was single-entry ([0xC0]); it is now four
+        // entries so loops alternating between up to four live chunks stop
+        // thrashing into the full heap verifier (see emitPtrColdBody).
         self.emit8(0x48);
         self.emit8(0xC7);
         self.emit8(0x81);
@@ -2260,6 +4598,21 @@ pub const IRCodegen = struct {
         self.emit8(0x81);
         self.emit32(0xC0);
         self.emit32(0xFFFFFFFF);
+        self.emit8(0x48);
+        self.emit8(0xC7);
+        self.emit8(0x81);
+        self.emit32(0xD0);
+        self.emit32(0xFFFFFFFF);
+        self.emit8(0x48);
+        self.emit8(0xC7);
+        self.emit8(0x81);
+        self.emit32(0xE0);
+        self.emit32(0xFFFFFFFF);
+        self.emit8(0x48);
+        self.emit8(0xC7);
+        self.emit8(0x81);
+        self.emit32(0xF0);
+        self.emit32(0xFFFFFFFF);
 
         self.xorReg(0, 0);
         self.xorReg(1, 1);
@@ -2267,6 +4620,8 @@ pub const IRCodegen = struct {
         self.xorReg(3, 3);
         self.xorReg(6, 6);
         self.xorReg(7, 7);
+        self.xorReg(8, 8); // held heap_secret material
+        self.xorReg(9, 9); // held stack canary material
         self.xorReg(12, 12);
 
         if (self.findFn("main")) |main_fi| {
@@ -2477,6 +4832,11 @@ pub const IRCodegen = struct {
         self.cur_total_locals = ir_fn.total_locals;
         self.deferred_div64_count = 0;
         self.allocRegsForFn(ir_fn);
+        // Runs after allocRegsForFn because it reads the tables that pass fills
+        // in: which constants were elided, which vregs live across a call, which
+        // accesses were folded into an addressing mode.
+        self.analyzeFpCache(ir_fn);
+        self.analyzeFpPins(ir_fn);
         const has_calls = self.detectEntryRegOnlyParams(ir_fn);
         var has_stack_addr_taken = false;
         for (ir_fn.local_addr_taken[0..@min(ir_fn.total_locals, 256)]) |at| {
@@ -2503,6 +4863,37 @@ pub const IRCodegen = struct {
         var shrink_cont_bi: u16 = 0xFFFF;
         var can_shrink = !self.cur_frame_active and self.cur_callee_count > 0 and
             ir_fn.param_count > 0 and ir_fn.param_count <= 6 and ir_fn.block_count >= 3;
+
+        // The shrink state is strictly per function and MUST be cleared here,
+        // unconditionally. The three emitters that act on it (emitFusedBranchTail,
+        // which both fused compare-and-branch paths share, and the .cond_jump arm
+        // below) decide purely from
+        // `cur_shrink_shared and cur_bi == 0`; they have no visibility into
+        // `can_shrink`. Until this reset the fields were written only on the
+        // can_shrink path, so every function that could not shrink inherited the
+        // previous function's state. A function whose entry block happens to end
+        // in a cond_jump then emitted the *previous* function's early return:
+        // it jumped to the previous function's continuation block index and
+        // returned the previous function's shrink_ret_imm. Downstream functions
+        // were silently miscompiled or crashed, depending on what that stale
+        // block index happened to land on.
+        //
+        // This is reachable without any optimizer help -- it only needs one
+        // function that shrinks with a *shared* early-return block (so
+        // shrink_ret_shared is true) followed by one that cannot shrink and
+        // whose B0 ends in a cond_jump. threaded-condition folding produces
+        // exactly that pair routinely, because merging the flag diamond adds a
+        // second edge to the constant-return block and flips it from the
+        // exclusive (shared=false) to the shared form.
+        //
+        // Clearing up front is safe for the shrinking case too: the can_shrink
+        // path repopulates every field below once its own checks pass.
+        self.cur_shrink_shared = false;
+        self.cur_shrink_ret_vreg = 0;
+        self.cur_shrink_ret_imm = 0;
+        self.cur_shrink_ret_is_imm = false;
+        self.cur_shrink_cont_bi = 0xFFFF;
+
         if (can_shrink) {
             for (0..ir_fn.param_count) |pi| {
                 const tv = self.param_target_vreg[pi];
@@ -2846,10 +5237,9 @@ pub const IRCodegen = struct {
             self.cur_rcx_const = null;
             self.cur_r11_const = null;
             if (is_loop_header[bi]) {
-                const rem = self.code_len & 15;
+                const rem = self.code_len % ALIGN_LOOP_MOD;
                 if (rem != 0) {
-                    const pad = 16 - rem;
-                    self.emitNopPadding(pad);
+                    self.emitNopPadding(ALIGN_LOOP_MOD - rem);
                 }
             }
             self.cur_next_emit_bi = if (ord_i + 1 < ir_fn.block_count and !(can_shrink and !self.cur_shrink_shared and ord_i == 1))
@@ -2857,11 +5247,40 @@ pub const IRCodegen = struct {
             else
                 0xFFFF;
             self.block_offsets[fi][bi] = self.code_len;
+            // The cache models what is in the SSE registers at one point in the
+            // instruction stream, and the stream is only guaranteed to run in
+            // emission order *within* a block. Across blocks the CFG can reach a
+            // block by a path that skipped whatever loaded a value, so every
+            // block starts from an empty cache: a value that outlives its block
+            // is escaped by the analysis and is reloaded from its GPR home,
+            // which the write-through keeps current. Costs nothing here - the
+            // chains and the repeated literal factors that pay off are all
+            // inside one block - and it is what makes a constant loaded in a
+            // conditional block unreadable as though it were loaded everywhere.
+            self.fpCacheDropAll();
+            // A block of the pinned loop is the one place the cache does not
+            // start empty: its literal factors were loaded in the tail of
+            // whichever block jumped in, or came round the back edge.
+            self.fp_pin_active = (self.fp_pin_lo != 0xFFFF and bi >= self.fp_pin_lo and bi <= self.fp_pin_hi);
+            if (self.fp_pin_active) self.fpPinsMarkResident();
             const blk = &ir_fn.blocks[bi];
             var ii: u16 = 0;
             while (ii < blk.inst_count) {
                 const cur_pos = block_base_pos[bi] + ii;
                 const inst = blk.insts[ii];
+
+                // planAddrFolds folded this value into a later memory operand:
+                // the addressing mode computes it, so there is nothing to emit
+                // and the allocator was told to skip it.
+                if (inst.dest > 0 and inst.dest < MAX_VREGS and self.vreg_fold_away[inst.dest]) {
+                    switch (inst.op) {
+                        .call_ptr_add, .shl, .mul => {
+                            ii += 1;
+                            continue;
+                        },
+                        else => {},
+                    }
+                }
 
                 // Skip entry load_local already materialized directly by emitParallelRegParamMoves
                 if (bi == 0 and inst.op == .load_local) {
@@ -2976,6 +5395,50 @@ pub const IRCodegen = struct {
                     }
                 }
 
+                // Fused |x|: t = neg x; c = cmp_gt x, t; r = select c ? x : t
+                // -> mov rt, rx; neg rt; cmovg rt, rx. `neg` leaves the sign of
+                // -x in SF, so `cmovg` fires exactly when -x > 0, that is when
+                // x < 0; for x == 0 the zero flag holds it off and for
+                // x == i64::MIN overflow sets SF == OF, which is what the
+                // compare it replaces also concluded. Same four corners, three
+                // instructions instead of five.
+                if (inst.op == .neg and ii + 2 < blk.inst_count and
+                    inst.src1 > 0 and inst.src1 < MAX_VREGS and inst.dest < MAX_VREGS)
+                {
+                    const ac = blk.insts[ii + 1];
+                    const as = blk.insts[ii + 2];
+                    if (as.dest > 0 and as.dest < MAX_VREGS and
+                        self.vreg_abs_alias[as.dest] == inst.src1 and
+                        ac.op == .cmp_gt and ac.src1 == inst.src1 and ac.src2 == inst.dest and
+                        as.op == .select and as.src1 == ac.dest and as.src2 == inst.src1 and
+                        as.arg_count > 0 and as.args[0] == inst.dest)
+                    {
+                        const xr = self.vregPhys(inst.src1);
+                        const rr = self.vregPhys(as.dest);
+                        var taken: u16 = 0;
+                        if (xr) |r| taken |= @as(u16, 1) << @intCast(r);
+                        if (rr) |r| taken |= @as(u16, 1) << @intCast(r);
+                        if (xr != null and rr != null and xr.? == rr.?) {
+                            const rd = rr.?;
+                            const rt = self.pickScratchReg(taken);
+                            self.movRegReg(rt, rd);
+                            self.emitNegReg(rt);
+                            self.emitCmovRegReg(rd, rt, 0xF); // cmovg
+                        } else {
+                            const rd: u8 = rr orelse 0;
+                            taken |= @as(u16, 1) << @intCast(rd);
+                            self.loadVregToReg(inst.src1, rd);
+                            const rt = self.pickScratchReg(taken);
+                            self.movRegReg(rt, rd);
+                            self.emitNegReg(rt);
+                            self.emitCmovRegReg(rd, rt, 0xF); // cmovg
+                            if (rr == null) self.storeRegToVreg(rd, as.dest);
+                        }
+                        ii += 3;
+                        continue;
+                    }
+                }
+
                 // Fused mul(3,5,9) + add imm -> lea dst, [src + src*scale + disp]
                 if (ii + 1 < blk.inst_count) {
                     const next_inst = blk.insts[ii + 1];
@@ -3029,40 +5492,77 @@ pub const IRCodegen = struct {
                         continue;
                     }
 
-                    // Fused compare + select optimization -> cmp / test; cmovcc
-                    if (isCmpOp(inst.op) and next_inst.op == .select and
+                    // Same fusion for the floating-point comparisons whose truth
+                    // is one condition code, which is where the inner loops of
+                    // the training kernels spend their compare.
+                    if (isFpBranchFusable(inst.op) and next_inst.op == .cond_jump and
                         inst.dest != 0 and next_inst.src1 == inst.dest and
                         inst.dest < MAX_VREGS and self.vreg_def_cnt[inst.dest] == 1 and
                         self.vreg_last_use[inst.dest] == cur_pos + 1)
                     {
-                        const eff_op = self.emitCmpOperands(inst.op, inst.src1, inst.src2);
-                        const dst = self.vregPhys(next_inst.dest) orelse 0;
-                        const true_v = next_inst.src2;
-                        const false_v = if (next_inst.arg_count > 0) next_inst.args[0] else 0;
-
-                        if (self.vregPhys(false_v) != dst) {
-                            self.loadVregToRegNoFlags(false_v, dst);
-                        }
-                        const true_phys = self.vregPhys(true_v);
-                        const scratch: u8 = if (true_phys != null and true_phys.? != dst)
-                            true_phys.?
-                        else blk_sc: {
-                            const sc: u8 = if (dst != 1) 1 else 2;
-                            self.loadVregToRegNoFlags(true_v, sc);
-                            break :blk_sc sc;
-                        };
-
-                        const cc = cmpCc(eff_op);
-                        self.emitRex(dst, scratch);
-                        self.emit8(0x0F);
-                        self.emit8(0x40 | cc); // cmov<cc> dst, scratch
-                        self.emitModRM(3, dst, scratch);
-
-                        if (self.vregPhys(next_inst.dest) == null) {
-                            self.storeRegToVreg(dst, next_inst.dest);
-                        }
+                        // fpEmitCompare releases an operand at its last use and
+                        // reads the position from cur_inst_pos, which the loop
+                        // only assigns further down, just before compileIRInst.
+                        self.cur_inst_pos = cur_pos;
+                                        self.compileFusedFcmpBranch(inst, next_inst, @intCast(bi), fi);
                         ii += 2;
                         continue;
+                    }
+
+                    // Fused compare + select optimization -> cmp / test; cmovcc
+                    //
+                    // One compare can feed a whole *run* of selects: that is
+                    // what a diamond assigning several variables turns into
+                    // (see diamondCopiesToSelect in ir_opt.zig). Every cmov in
+                    // the run reads the same flags, so the compare is emitted
+                    // once and each select costs a cmov plus the moves that put
+                    // its two arms in place - never a second test, and never a
+                    // branch to mispredict.
+                    if (isCmpOp(inst.op) and next_inst.op == .select and
+                        inst.dest != 0 and next_inst.src1 == inst.dest and
+                        inst.dest < MAX_VREGS and self.vreg_def_cnt[inst.dest] == 1)
+                    {
+                        var n_sel: u16 = 0;
+                        while (ii + 1 + n_sel < blk.inst_count) : (n_sel += 1) {
+                            const sel = blk.insts[ii + 1 + n_sel];
+                            if (sel.op != .select or sel.src1 != inst.dest or sel.dest == 0) break;
+                        }
+                        // The compare's last reader has to be the run's final
+                        // select, or something else still needs the 0/1 value
+                        // and it would have to be materialised after all.
+                        if (n_sel > 0 and self.vreg_last_use[inst.dest] == cur_pos + n_sel) {
+                            const eff_op = self.emitCmpOperands(inst.op, inst.src1, inst.src2);
+                            const cc = cmpCc(eff_op);
+                            for (0..n_sel) |k| {
+                                const sel = blk.insts[ii + 1 + k];
+                                const dst = self.vregPhys(sel.dest) orelse 0;
+                                const true_v = sel.src2;
+                                const false_v = if (sel.arg_count > 0) sel.args[0] else 0;
+
+                                if (self.vregPhys(false_v) != dst) {
+                                    self.loadVregToRegNoFlags(false_v, dst);
+                                }
+                                const true_phys = self.vregPhys(true_v);
+                                const scratch: u8 = if (true_phys != null and true_phys.? != dst)
+                                    true_phys.?
+                                else blk_sc: {
+                                    const sc: u8 = if (dst != 1) 1 else 2;
+                                    self.loadVregToRegNoFlags(true_v, sc);
+                                    break :blk_sc sc;
+                                };
+
+                                self.emitRex(dst, scratch);
+                                self.emit8(0x0F);
+                                self.emit8(0x40 | cc); // cmov<cc> dst, scratch
+                                self.emitModRM(3, dst, scratch);
+
+                                if (self.vregPhys(sel.dest) == null) {
+                                    self.storeRegToVreg(dst, sel.dest);
+                                }
+                            }
+                            ii += 1 + n_sel;
+                            continue;
+                        }
                     }
 
                     // Fused ptr arithmetic (add / call_ptr_add) + inline memory access (read/write byte/u32/u64)
@@ -3099,7 +5599,12 @@ pub const IRCodegen = struct {
                                 computed_r11 = true;
                             }
                             if (computed_r11) {
-                                self.emitPtrTrapN(11, mem_sz);
+                                // A hoisted span guard (see ir_opt.zig
+                                // BOUNDS-HOIST) already proved this access lies
+                                // inside [start, start+len) of one live chunk,
+                                // so the fused form skips its own probe exactly
+                                // like the unfused one below.
+                                if (!next_inst.unchecked_access) self.emitPtrTrapN(11, mem_sz);
                                 if (!is_mem_write) {
                                     const dst_reg: u8 = self.vregPhys(next_inst.dest) orelse 0;
                                     switch (mem_sz) {
@@ -3282,13 +5787,17 @@ pub const IRCodegen = struct {
                     }
                 }
 
-                self.compileIRInst(inst, @intCast(bi), fi);
+                self.cur_inst_pos = cur_pos;
+                        self.compileIRInst(inst, @intCast(bi), fi);
                 if (self.overflowed) return;
                 ii += 1;
             }
         }
 
         // Emit out-of-line 64-bit division fallbacks so fast 32-bit division has zero taken jumps
+        // Out-of-line region, same as the cold trap bodies: no inherited state.
+        self.fp_pin_active = false;
+        self.fpCacheDropAll();
         for (self.deferred_div64[0..self.deferred_div64_count]) |dd| {
             self.relocs[dd.j_div64].target_id = self.code_len;
             if (!(dd.known_c and dd.known_imm != -1)) {
@@ -3354,6 +5863,32 @@ pub const IRCodegen = struct {
             .ucmp_le => 0x6, // be
             .ucmp_gt => 0x7, // a
             else => 0x4,
+        };
+    }
+
+    /// The floating-point comparisons whose truth is a single condition code,
+    /// in the encoding `emitJccReloc` takes. `ucomisdXmm` has already swapped
+    /// the two "less than" flavours, so `gt` and `lt` are both "above" and `ge`
+    /// and `le` both "above or equal", and both are false when ucomisd reports
+    /// unordered. That is the IEEE behaviour the setcc spelling has, so a fused
+    /// branch and a materialised bool agree on NaN.
+    ///
+    /// `fcmp_eq` and `fcmp_ne` are deliberately absent. Their truth is a
+    /// combination of two flags - equal means ZF set *and* parity clear, because
+    /// the unordered case sets both - which one jcc cannot express, and emitting
+    /// two branches would undo the fallthrough layout the caller depends on.
+    fn isFpBranchFusable(op: IROp) bool {
+        return switch (op) {
+            .fcmp_gt, .fcmp_lt, .fcmp_ge, .fcmp_le => true,
+            else => false,
+        };
+    }
+
+    fn fcmpBranchCc(op: IROp) u8 {
+        return switch (op) {
+            .fcmp_gt, .fcmp_lt => 0x7, // a
+            .fcmp_ge, .fcmp_le => 0x3, // ae
+            else => 0x7,
         };
     }
 
@@ -3426,8 +5961,37 @@ pub const IRCodegen = struct {
     }
 
     fn compileFusedCmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
+        // Before the compare, not before the jump: a pinned loop's loads have to
+        // sit ahead of the pair, because `cmp` and `jcc` only macro-fuse when
+        // they are adjacent, and putting four loads between them costs the
+        // preheader a fused branch on every outer iteration.
+        self.fpEmitPinLoadsForBranch(cur_bi, br_inst);
         const eff_op = self.emitCmpOperands(cmp_inst.op, cmp_inst.src1, cmp_inst.src2);
-        const cc = cmpCc(eff_op);
+        self.emitFusedBranchTail(cmpCc(eff_op), br_inst, cur_bi, fi);
+    }
+
+    /// The floating-point twin of compileFusedCmpBranch. ucomisd already leaves
+    /// the flags the branch needs, so materialising a bool for it costs a setcc,
+    /// a movzx, a store to the vreg home, a reload and a test before the jump -
+    /// five instructions per iteration in a loop that only ever wanted to
+    /// branch, which is most of what separates this emitter's inner loop from
+    /// gcc's. The compare and the branch share one tail with the integer path so
+    /// the two layouts cannot drift apart.
+    fn compileFusedFcmpBranch(self: *IRCodegen, cmp_inst: IRInst, br_inst: IRInst, cur_bi: u16, fi: u32) void {
+        self.fpEmitPinLoadsForBranch(cur_bi, br_inst);
+        if (!self.fpEmitCompare(cmp_inst)) {
+            self.fpHomeRepair(cmp_inst.src1);
+            self.fpHomeRepair(cmp_inst.src2);
+            self.emitUcomisdFromGprs(cmp_inst);
+        }
+        self.emitFusedBranchTail(fcmpBranchCc(cmp_inst.op), br_inst, cur_bi, fi);
+    }
+
+    /// The half of a fused compare-and-branch that depends only on the condition
+    /// code: the shrink-wrapped early return, or the choice between branching on
+    /// the condition and branching on its inverse so that the following block
+    /// stays the fallthrough.
+    fn emitFusedBranchTail(self: *IRCodegen, cc: u8, br_inst: IRInst, cur_bi: u16, fi: u32) void {
         if (self.cur_shrink_shared and cur_bi == 0) {
             const cont_bi = self.cur_shrink_cont_bi;
             if (br_inst.target_block == cont_bi) {
@@ -3569,6 +6133,12 @@ pub const IRCodegen = struct {
     // ═══════════════════════════════════════════════════════════
 
     fn compileIRInst(self: *IRCodegen, inst: IRInst, cur_bi: u16, fi: u32) void {
+        // Every xmm register is caller-saved, so nothing cached may survive an
+        // op that can clobber the SSE file. This is the same op set the
+        // allocator uses for `vreg_crosses_call`, which is what makes emptying
+        // the cache here cost no code: a vreg live across this op is escaped, so
+        // its GPR home is already current and the next read simply reloads.
+        if (isCallClobberingOp(inst.op)) self.fpCacheDropAll();
         switch (inst.op) {
             .const_int => {
                 if (inst.dest > 0 and inst.dest < MAX_VREGS) {
@@ -3611,12 +6181,18 @@ pub const IRCodegen = struct {
             },
             .copy => {
                 if (inst.dest == 0) return;
+                // A copy into a web is where a loop-carried value crosses a block
+                // boundary or comes round the back edge. In the web's register it
+                // costs the store to the destination's home and nothing else.
+                if (self.fpWebCopy(inst)) return;
+                self.fpHomeRepair(inst.src1);
                 if (self.vregPhys(inst.dest)) |rd| {
                     self.loadVregToReg(inst.src1, rd);
                 } else {
                     self.loadVregToReg(inst.src1, 0);
                     self.storeRegToVreg(0, inst.dest);
                 }
+                self.fpWebSyncAfterGpr(inst.dest);
             },
             .select => {
                 if (inst.dest == 0) return;
@@ -3669,7 +6245,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 8);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                 self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
@@ -3679,9 +6255,9 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 8);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = if (ptr_reg == 1) 2 else 1;
+                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
                     self.loadVregToReg(inst.src2, r);
                     break :blk r;
                 };
@@ -3692,11 +6268,13 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                if (inst.field_offset == 0) {
-                    self.emitPtrTrapN(ptr_reg, 8);
-                } else {
-                    self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
-                    self.emitPtrTrapN(11, 8);
+                if (!inst.unchecked_access) {
+                    if (inst.field_offset == 0) {
+                        self.emitPtrTrapN(ptr_reg, 8);
+                    } else {
+                        self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
+                        self.emitPtrTrapN(11, 8);
+                    }
                 }
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                 self.emitMemLoadDisp(dst_reg, ptr_reg, @intCast(inst.field_offset));
@@ -3707,14 +6285,16 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
                 };
-                if (inst.field_offset == 0) {
-                    self.emitPtrTrapN(ptr_reg, 8);
-                } else {
-                    self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
-                    self.emitPtrTrapN(11, 8);
+                if (!inst.unchecked_access) {
+                    if (inst.field_offset == 0) {
+                        self.emitPtrTrapN(ptr_reg, 8);
+                    } else {
+                        self.emitLeaRegDisp(11, ptr_reg, @intCast(inst.field_offset));
+                        self.emitPtrTrapN(11, 8);
+                    }
                 }
                 const val_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    const r: u8 = if (ptr_reg == 1) 2 else 1;
+                    const r: u8 = self.pickScratchReg(@as(u16, 1) << @intCast(ptr_reg));
                     self.loadVregToReg(inst.src2, r);
                     break :blk r;
                 };
@@ -4027,6 +6607,12 @@ pub const IRCodegen = struct {
 
             // ── IEEE-754 Floating-Point (SSE2, f64 bits in 64-bit GPR vregs) ──
             .fadd, .fsub, .fmul, .fdiv => {
+                // Preferred path: the whole op stays in SSE registers, so the
+                // three movq the GPR sequence needs around one arithmetic
+                // instruction disappear.
+                if (self.fpEmitArith(inst)) return;
+                self.fpHomeRepair(inst.src1);
+                self.fpHomeRepair(inst.src2);
                 const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
                     self.loadVregToReg(inst.src1, 0);
                     break :blk 0;
@@ -4065,6 +6651,7 @@ pub const IRCodegen = struct {
                 self.emit8(0x7E);
                 self.emit8(0xC0 | (dst_reg & 7));
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                self.fpWebSyncAfterGpr(inst.dest);
             },
             .fneg => {
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
@@ -4077,37 +6664,15 @@ pub const IRCodegen = struct {
                 if (self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
             },
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => {
-                const s1_reg: u8 = self.vregPhys(inst.src1) orelse blk: {
-                    self.loadVregToReg(inst.src1, 0);
-                    break :blk 0;
-                };
-                const s2_reg: u8 = self.vregPhys(inst.src2) orelse blk: {
-                    self.loadVregToReg(inst.src2, 1);
-                    break :blk 1;
-                };
-                // movq xmm0, s1_reg; movq xmm1, s2_reg
-                self.emit8(0x66);
-                self.emit8(if (s1_reg >= 8) 0x49 else 0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC0 | (s1_reg & 7));
-                self.emit8(0x66);
-                self.emit8(if (s2_reg >= 8) 0x49 else 0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC8 | (s2_reg & 7));
-                if (inst.op == .fcmp_lt or inst.op == .fcmp_le) {
-                    // ucomisd xmm1, xmm0 (swap operands so seta/setae yields false on NaN)
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x2E);
-                    self.emit8(0xC8);
-                } else {
-                    // ucomisd xmm0, xmm1
-                    self.emit8(0x66);
-                    self.emit8(0x0F);
-                    self.emit8(0x2E);
-                    self.emit8(0xC1);
+                // Preferred path: read both operands straight out of the
+                // SSE registers when they are already there, and run ucomisd.
+                if (!self.fpEmitCompare(inst)) {
+                    // The GPR spelling reads both operands out of their homes,
+                    // and a web member whose stores the loop has been skipping
+                    // has a home that is behind the register.
+                    self.fpHomeRepair(inst.src1);
+                    self.fpHomeRepair(inst.src2);
+                    self.emitUcomisdFromGprs(inst);
                 }
                 switch (inst.op) {
                     .fcmp_eq => {
@@ -4151,19 +6716,45 @@ pub const IRCodegen = struct {
             },
             .itof => {
                 self.loadVregToReg(inst.src1, 0);
-                // cvtsi2sd xmm0, rax
-                self.emit8(0xF2);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x2A);
-                self.emit8(0xC0);
-                // movq rax, xmm0
-                self.emit8(0x66);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x7E);
-                self.emit8(0xC0);
-                self.storeRegToVreg(0, inst.dest);
+                var cached = false;
+                if (self.fp_xmm_cache_on and inst.dest != 0 and inst.dest < MAX_VREGS and self.fp_vreg[inst.dest]) {
+                    if (self.fpCacheAcquire(inst.dest, 0)) |xr| {
+                        // cvtsi2sd writes only the low 64 bits of xr and leaves
+                        // the upper half untouched, so the instruction keeps a
+                        // false dependency on whatever wrote xr last. A loop that
+                        // reuses xr for the converted value then serialises every
+                        // iteration on the previous one's arithmetic. The zeroing
+                        // idiom is resolved at rename with no latency and breaks
+                        // that edge, so the conversion only waits for its integer
+                        // source - which is what the GPR round-trip's full-width
+                        // movq achieved, without the three extra moves.
+                        self.emitRexSse(false, xr, xr);
+                        self.emit8(0x0F);
+                        self.emit8(0x57);
+                        self.emitModRM(3, xr, xr); // xorps xr, xr
+                        // cvtsi2sd xr, rax
+                        self.emit8(0xF2);
+                        self.emitRexSse(true, xr, 0);
+                        self.emit8(0x0F);
+                        self.emit8(0x2A);
+                        self.emitModRM(3, xr, 0);
+                        self.fpPublish(inst.dest, xr);
+                        cached = true;
+                    }
+                }
+                if (!cached) {
+                    self.emit8(0xF2);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x2A);
+                    self.emit8(0xC0);
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x7E);
+                    self.emit8(0xC0);
+                    self.storeRegToVreg(0, inst.dest);
+                }
             },
             .uitof => {
                 self.loadVregToReg(inst.src1, 0);
@@ -4219,25 +6810,46 @@ pub const IRCodegen = struct {
                 self.storeRegToVreg(0, inst.dest);
             },
             .ftoi => {
-                self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
-                // movq xmm0, rcx
-                self.emit8(0x66);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0x6E);
-                self.emit8(0xC1);
-                // cvttsd2si rax, xmm0
+                // Bring the f64 operand into an SSE register: from the cache when
+                // it is already there, which is the whole point of treating ftoi
+                // as a cached read, so the conversion reads the last arithmetic
+                // result directly instead of forcing it home and back. When the
+                // cache cannot serve it the home is loaded into xmm0, which is the
+                // spelling this always used, so the fallback is unchanged.
+                var xc: u8 = 0;
+                var from_cache = false;
+                if (self.fp_xmm_cache_on and inst.src1 != 0 and inst.src1 < MAX_VREGS) {
+                    if (self.fpOperandXmm(inst.src1, 0, 0)) |r| {
+                        xc = r;
+                        from_cache = true;
+                    }
+                }
+                if (!from_cache) {
+                    self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
+                    // movq xmm0, rcx
+                    self.emit8(0x66);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0x6E);
+                    self.emit8(0xC1);
+                    xc = 0;
+                }
+                // cvttsd2si rax, xc — F2 REX.W 0F 2C /r (reg=rax, rm=xc)
                 self.emit8(0xF2);
-                self.emit8(0x48);
+                self.emitRexSse(true, 0, xc);
                 self.emit8(0x0F);
                 self.emit8(0x2C);
-                self.emit8(0xC0);
+                self.emitModRM(3, 0, xc);
                 // Trap if cvttsd2si returned INT64_MIN (NaN/Inf/OOB) unless input == -2^63
                 self.mov64imm(11, 0x8000_0000_0000_0000);
                 self.emit8(0x4C);
                 self.emit8(0x39);
                 self.emit8(0xD8); // cmp rax, r11
                 const ftoi_ok1 = self.emitJccReloc(0x5, .code_offset, 0, fi); // jne .ok
+                // The cold path compares the input bit pattern; the cached spelling
+                // has it only in SSE, so bring it to rcx here rather than on the
+                // hot path. The home spelling already left it in rcx.
+                if (from_cache) self.movqXmmToGpr(1, xc);
                 self.mov64imm(11, 0xC3E0_0000_0000_0000);
                 self.emit8(0x4C);
                 self.emit8(0x39);
@@ -4249,6 +6861,11 @@ pub const IRCodegen = struct {
                 self.relocs[ftoi_ok1].target_id = ftoi_done;
                 self.relocs[ftoi_ok2].target_id = ftoi_done;
                 self.storeRegToVreg(0, inst.dest);
+                // Release the operand at its last use, as the arithmetic and
+                // compare paths do, so a dead f64 does not hold a register the
+                // next iteration would otherwise have to evict and write back.
+                if (from_cache and !self.vreg_const_known[inst.src1] and
+                    self.vreg_last_use[inst.src1] == self.cur_inst_pos) self.fpCacheDropVreg(inst.src1);
             },
             .ftou => {
                 self.loadVregToReg(inst.src1, 1); // rcx = raw f64 bits
@@ -4419,11 +7036,13 @@ pub const IRCodegen = struct {
                 self.emit8(0x0B);
             },
             .jump => {
+                self.fpEmitPinLoadsForTarget(cur_bi, inst.target_block);
                 if (inst.target_block != self.cur_next_emit_bi) {
                     _ = self.emitJmpReloc(.block, inst.target_block, fi);
                 }
             },
             .cond_jump => {
+                self.fpEmitPinLoadsForBranch(cur_bi, inst);
                 if (self.vregPhys(inst.src1)) |rs| {
                     self.emitRex(rs, rs);
                     self.emit8(0x85);
@@ -4641,21 +7260,23 @@ pub const IRCodegen = struct {
                 self.compileRegBinOp(add_inst);
             },
             .call_read_byte => {
-                const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
-                    self.loadVregToReg(inst.args[0], 0);
-                    break :blk 0;
-                };
-                self.emitPtrTrapN(ptr_reg, 1);
-                const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
-                self.emitMemLoadByte(dst_reg, ptr_reg);
-                if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                if (!self.emitFoldedMemAccess(inst, false)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 1);
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                    self.emitMemLoadByte(dst_reg, ptr_reg);
+                    if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                }
             },
-            .call_write_byte => {
+            .call_write_byte => if (self.emitFoldedMemAccess(inst, true)) {} else {
                 const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
                     self.loadVregToReg(inst.args[0], 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 1);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 1);
                 const val_v = inst.args[1];
                 if (val_v > 0 and val_v < MAX_VREGS and self.vreg_const_known[val_v]) {
                     const imm8: u8 = @truncate(@as(u64, @bitCast(self.vreg_const_imm[val_v])));
@@ -4758,6 +7379,26 @@ pub const IRCodegen = struct {
                 self.emit8(0xAA);
                 self.popReg(0);
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            .call_sha256 => {
+                // @sha256(data, len, out): rdi=data, rsi=len, rdx=out, rcx=&K.
+                self.emitRegArgsLoad(&inst.args, 3);
+                // Reject a negative length (fail closed; no silent wrap).
+                self.emit8(0x48);
+                self.emit8(0x85);
+                self.emit8(0xF6); // test rsi, rsi
+                const sha_nonneg = self.emitJccReloc(0x9, .code_offset, 0, fi); // jns
+                self.emit8(0x0F);
+                self.emit8(0x0B); // ud2
+                self.relocs[sha_nonneg].target_id = self.code_len;
+                // Bounds-check data[0..len] and out[0..32] before the call.
+                self.emitCheckPtrLenRegs(7, 6); // chk_ptr_n(data, len)
+                self.mov64imm(0, 32); // rax = 32
+                self.emitCheckPtrLenRegs(2, 0); // chk_ptr_n(out, 32)
+                // rcx = &K (round constants reserved in rodata during setup).
+                self.leaRipRodataOffset(1, self.sha256_k_rodata_off);
+                self.emitCallReloc(.sha256_fn, 0);
+                // @sha256 returns void; nothing to store.
             },
 
             // ── Strings ──
@@ -5230,6 +7871,79 @@ pub const IRCodegen = struct {
                 self.emitCheckPtrLenRegs(6, 2);
                 self.relocs[wr_zero].target_id = self.code_len;
                 self.mov64imm(0, 1);
+                self.syscallInst();
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // Positional read: pread(fd, buf, count, offset) -> bytes read.
+            // Stateless (does not mutate the shared file offset) and therefore
+            // safe to call concurrently from multiple OS threads on one fd —
+            // the primitive PB-scale multi-shard streaming ingest relies on.
+            // Args map to the Linux syscall ABI: rdi=fd, rsi=buf, rdx=count,
+            // r10=offset, rax=17 (SYS_pread64). Mirrors call_read's fail-closed
+            // negative-count trap and pointer/length bounds check.
+            .call_pread => {
+                self.loadVregToReg(inst.args[0], 0);
+                self.pushReg(0); // fd
+                self.loadVregToReg(inst.args[1], 0);
+                self.pushReg(0); // buf
+                self.loadVregToReg(inst.args[3], 0);
+                self.pushReg(0); // offset
+                self.loadVregToReg(inst.args[2], 2); // count -> rdx
+                self.popReg(10); // offset -> r10
+                self.popReg(6); // buf -> rsi
+                self.popReg(7); // fd -> rdi
+                self.emit8(0x48);
+                self.emit8(0x85);
+                self.emit8(0xD2); // test rdx, rdx
+                const prd_nonneg = self.emitJccReloc(0x9, .code_offset, 0, fi); // jns
+                self.emit8(0x0F);
+                self.emit8(0x0B); // ud2
+                self.relocs[prd_nonneg].target_id = self.code_len;
+                const prd_zero = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz
+                self.emitCheckPtrLenRegs(6, 2);
+                self.relocs[prd_zero].target_id = self.code_len;
+                self.mov64imm(0, 17); // SYS_pread64
+                self.syscallInst();
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // Positional write: pwrite(fd, buf, count, offset) -> bytes written.
+            // rdi=fd, rsi=buf, rdx=count, r10=offset, rax=18 (SYS_pwrite64).
+            .call_pwrite => {
+                self.loadVregToReg(inst.args[0], 0);
+                self.pushReg(0); // fd
+                self.loadVregToReg(inst.args[1], 0);
+                self.pushReg(0); // buf
+                self.loadVregToReg(inst.args[3], 0);
+                self.pushReg(0); // offset
+                self.loadVregToReg(inst.args[2], 2); // count -> rdx
+                self.popReg(10); // offset -> r10
+                self.popReg(6); // buf -> rsi
+                self.popReg(7); // fd -> rdi
+                self.emit8(0x48);
+                self.emit8(0x85);
+                self.emit8(0xD2); // test rdx, rdx
+                const pwr_nonneg = self.emitJccReloc(0x9, .code_offset, 0, fi); // jns
+                self.emit8(0x0F);
+                self.emit8(0x0B); // ud2
+                self.relocs[pwr_nonneg].target_id = self.code_len;
+                const pwr_zero = self.emitJccReloc(0x4, .code_offset, 0, fi); // jz
+                self.emitCheckPtrLenRegs(6, 2);
+                self.relocs[pwr_zero].target_id = self.code_len;
+                self.mov64imm(0, 18); // SYS_pwrite64
+                self.syscallInst();
+                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+            },
+            // Reposition file offset: lseek(fd, offset, whence) -> new offset.
+            // rdi=fd, rsi=offset, rdx=whence, rax=8 (SYS_lseek).
+            .call_lseek => {
+                self.loadVregToReg(inst.args[0], 0);
+                self.pushReg(0); // fd
+                self.loadVregToReg(inst.args[1], 0);
+                self.pushReg(0); // offset
+                self.loadVregToReg(inst.args[2], 2); // whence -> rdx
+                self.popReg(6); // offset -> rsi
+                self.popReg(7); // fd -> rdi
+                self.mov64imm(0, 8); // SYS_lseek
                 self.syscallInst();
                 if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
             },
@@ -6083,56 +8797,105 @@ pub const IRCodegen = struct {
 
             // ── Portable Bitwise Operations ──
             .call_popcount => {
-                // Baseline x86-64 SWAR popcount (does not require POPCNT CPUID)
-                self.loadVregToReg(inst.args[0], 0);
-                self.movRegReg(1, 0);
-                self.emit8(0x48);
-                self.emit8(0xD1);
-                self.emit8(0xE9); // shr rcx, 1
-                self.mov64imm(2, 0x5555_5555_5555_5555);
-                self.emit8(0x48);
-                self.emit8(0x21);
-                self.emit8(0xD1); // and rcx, rdx
-                self.emit8(0x48);
-                self.emit8(0x29);
-                self.emit8(0xC8); // sub rax, rcx
-                self.mov64imm(2, 0x3333_3333_3333_3333);
-                self.movRegReg(1, 0);
-                self.emit8(0x48);
-                self.emit8(0xC1);
-                self.emit8(0xE9);
-                self.emit8(2); // shr rcx, 2
-                self.emit8(0x48);
-                self.emit8(0x21);
-                self.emit8(0xD0); // and rax, rdx
-                self.emit8(0x48);
-                self.emit8(0x21);
-                self.emit8(0xD1); // and rcx, rdx
-                self.emit8(0x48);
-                self.emit8(0x01);
-                self.emit8(0xC8); // add rax, rcx
-                self.movRegReg(1, 0);
-                self.emit8(0x48);
-                self.emit8(0xC1);
-                self.emit8(0xE9);
-                self.emit8(4); // shr rcx, 4
-                self.emit8(0x48);
-                self.emit8(0x01);
-                self.emit8(0xC8); // add rax, rcx
-                self.mov64imm(2, 0x0F0F_0F0F_0F0F_0F0F);
-                self.emit8(0x48);
-                self.emit8(0x21);
-                self.emit8(0xD0); // and rax, rdx
-                self.mov64imm(2, 0x0101_0101_0101_0101);
-                self.emit8(0x48);
-                self.emit8(0x0F);
-                self.emit8(0xAF);
-                self.emit8(0xC2); // imul rax, rdx
-                self.emit8(0x48);
-                self.emit8(0xC1);
-                self.emit8(0xE8);
-                self.emit8(56); // shr rax, 56
-                if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+                if (self.cpu_popcnt) {
+                    // `popcnt r64, r/m64` takes any two registers, so the count
+                    // can land straight in the register the allocator gave the
+                    // result and read straight from the one holding the
+                    // argument. The old form routed both through rax, which cost
+                    // a move on each side of a single instruction:
+                    //
+                    //     mov %rsi,%rax ; popcnt %rax,%rax ; mov %rax,%r10
+                    //     popcnt %rsi,%r10
+                    //
+                    // In 08_bitmix that is two of the hot loop's twenty-two
+                    // instructions, twenty million times. The CPUID gate, the
+                    // fail-closed guard in emitStartStub and the --cpu=baseline
+                    // opt-out below are untouched: this only re-encodes the
+                    // operands of an instruction that was already guarded.
+                    const src_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    // No register of its own: count into rax, or into rcx when
+                    // rax already holds the argument, and let the store below
+                    // put the result where it belongs.
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse if (src_reg == 0) 1 else 0;
+                    self.emit8(0xF3);
+                    self.emitRex(dst_reg, src_reg);
+                    self.emit8(0x0F);
+                    self.emit8(0xB8);
+                    self.emitModRM(3, dst_reg, src_reg);
+                    if (inst.dest != 0 and self.vregPhys(inst.dest) == null) {
+                        self.storeRegToVreg(dst_reg, inst.dest);
+                    }
+                } else {
+                    // Baseline x86-64 SWAR popcount (does not require POPCNT CPUID)
+                    self.loadVregToReg(inst.args[0], 0);
+                    // popcnt rax, rax — F3 48 0F B8 C0. One instruction with
+                    // 3-cycle latency replaces the 21-instruction SWAR sequence
+                    // below, four of whose `movabs` operands are loop-invariant
+                    // 64-bit masks re-materialised on every iteration because
+                    // they are emitted here rather than existing as IR
+                    // constants the allocator could keep in a register.
+                    //
+                    // On 08_bitmix the hot loop drops from 51 instructions to
+                    // 30; clang -O3 -march=native emits popcnt for the same
+                    // source and reaches 22, so this closes most of that gap.
+                    //
+                    // Gated on a host CPUID sample taken at compile time and
+                    // paired with the fail-closed guard in emitStartStub, so the
+                    // instruction can never appear in a binary that might meet a
+                    // CPU without it. --cpu=baseline keeps the SWAR form for a
+                    // portable artifact.
+                    self.movRegReg(1, 0);
+                    self.emit8(0x48);
+                    self.emit8(0xD1);
+                    self.emit8(0xE9); // shr rcx, 1
+                    self.mov64imm(2, 0x5555_5555_5555_5555);
+                    self.emit8(0x48);
+                    self.emit8(0x21);
+                    self.emit8(0xD1); // and rcx, rdx
+                    self.emit8(0x48);
+                    self.emit8(0x29);
+                    self.emit8(0xC8); // sub rax, rcx
+                    self.mov64imm(2, 0x3333_3333_3333_3333);
+                    self.movRegReg(1, 0);
+                    self.emit8(0x48);
+                    self.emit8(0xC1);
+                    self.emit8(0xE9);
+                    self.emit8(2); // shr rcx, 2
+                    self.emit8(0x48);
+                    self.emit8(0x21);
+                    self.emit8(0xD0); // and rax, rdx
+                    self.emit8(0x48);
+                    self.emit8(0x21);
+                    self.emit8(0xD1); // and rcx, rdx
+                    self.emit8(0x48);
+                    self.emit8(0x01);
+                    self.emit8(0xC8); // add rax, rcx
+                    self.movRegReg(1, 0);
+                    self.emit8(0x48);
+                    self.emit8(0xC1);
+                    self.emit8(0xE9);
+                    self.emit8(4); // shr rcx, 4
+                    self.emit8(0x48);
+                    self.emit8(0x01);
+                    self.emit8(0xC8); // add rax, rcx
+                    self.mov64imm(2, 0x0F0F_0F0F_0F0F_0F0F);
+                    self.emit8(0x48);
+                    self.emit8(0x21);
+                    self.emit8(0xD0); // and rax, rdx
+                    self.mov64imm(2, 0x0101_0101_0101_0101);
+                    self.emit8(0x48);
+                    self.emit8(0x0F);
+                    self.emit8(0xAF);
+                    self.emit8(0xC2); // imul rax, rdx
+                    self.emit8(0x48);
+                    self.emit8(0xC1);
+                    self.emit8(0xE8);
+                    self.emit8(56); // shr rax, 56
+                    if (inst.dest != 0) self.storeRegToVreg(0, inst.dest);
+                }
             },
             .call_clz => {
                 self.loadVregToReg(inst.args[0], 1);
@@ -6671,7 +9434,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.args[0], 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 4);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 4);
                 const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
                 self.emitMemLoadU32(dst_reg, ptr_reg);
                 if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
@@ -6681,7 +9444,7 @@ pub const IRCodegen = struct {
                     self.loadVregToReg(inst.args[0], 0);
                     break :blk 0;
                 };
-                self.emitPtrTrapN(ptr_reg, 4);
+                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 4);
                 const val_reg: u8 = self.vregPhys(inst.args[1]) orelse blk_v: {
                     self.loadVregToReg(inst.args[1], 1);
                     break :blk_v 1;
@@ -6697,68 +9460,68 @@ pub const IRCodegen = struct {
                 }
             },
             .call_read_u64 => {
-                const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
-                    self.loadVregToReg(inst.args[0], 0);
-                    break :blk 0;
-                };
-                // hoistBoundsChecks proved this buffer is entirely inside the
-                // heap for the whole loop, so the per-access check is redundant.
-                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
-                const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
-                self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
-                if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                if (!self.emitFoldedMemAccess(inst, false)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    // hoistBoundsChecks proved this buffer is entirely inside the
+                    // heap for the whole loop, so the per-access check is redundant.
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
+                    const dst_reg: u8 = self.vregPhys(inst.dest) orelse 0;
+                    self.emitMemLoadDisp(dst_reg, ptr_reg, 0);
+                    if (inst.dest != 0 and self.vregPhys(inst.dest) == null) self.storeRegToVreg(dst_reg, inst.dest);
+                }
             },
             .call_write_u64 => {
-                const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
-                    self.loadVregToReg(inst.args[0], 0);
-                    break :blk 0;
-                };
-                if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
-                const val_reg: u8 = self.vregPhys(inst.args[1]) orelse blk_v: {
-                    self.loadVregToReg(inst.args[1], 1);
-                    break :blk_v 1;
-                };
-                self.emitMemStoreDisp(ptr_reg, val_reg, 0);
-                if (inst.dest != 0) {
-                    if (self.vregPhys(inst.dest)) |dr| {
-                        self.xorReg(dr, dr);
-                    } else {
-                        self.xorReg(0, 0);
-                        self.storeRegToVreg(0, inst.dest);
+                if (!self.emitFoldedMemAccess(inst, true)) {
+                    const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
+                        self.loadVregToReg(inst.args[0], 0);
+                        break :blk 0;
+                    };
+                    if (!inst.unchecked_access) self.emitPtrTrapN(ptr_reg, 8);
+                    const val_reg: u8 = self.vregPhys(inst.args[1]) orelse blk_v: {
+                        self.loadVregToReg(inst.args[1], 1);
+                        break :blk_v 1;
+                    };
+                    self.emitMemStoreDisp(ptr_reg, val_reg, 0);
+                    if (inst.dest != 0) {
+                        if (self.vregPhys(inst.dest)) |dr| {
+                            self.xorReg(dr, dr);
+                        } else {
+                            self.xorReg(0, 0);
+                            self.storeRegToVreg(0, inst.dest);
+                        }
                     }
                 }
             },
 
             .bounds_hoist_guard => {
-                // Döngü tabanı için TEK aralık testi. Tam `emitPtrTrapN`
-                // gövdesi (~40 bayt, 4 global yükleme, 3 dallanma) burada
-                // gereksiz: hoist edilen guard döngü girişinde bir kez
-                // koşar ve zaten serbestçe kullanılan erişimleri korur.
+                // Sound span guard (Issue #2 Option A; see the BOUNDS-HOIST
+                // section of ir_opt.zig). The hoisting pass proved that every
+                // access of the loop this guard protects lies inside
+                // [start, start+len), so one call into the chunk verifier
+                // replaces all of their probes:
                 //
-                // Hafif biçim: 2 global yükleme + 1 dallanma.
+                //   __lir_chk_ptr_n(start, len)
                 //
-                //   if (base < heap_min || base > heap_max) -> trap
-                //
-                // Bu, `-O2`'de kalan en büyük maliyetin kaynağıydı:
-                // hoisting üç iç içe döngünün her birine guard koyuyor ve
-                // her guard tam gövdeyi üretiyordu.
-                const ptr_reg: u8 = self.vregPhys(inst.args[0]) orelse blk: {
-                    self.loadVregToReg(inst.args[0], 0);
-                    break :blk 0;
-                };
-                self.emitCmpRegAbs(ptr_reg, @intCast(DATA_VADDR + 0x88)); // heap_min
-                const jb_trap = self.code_len + 1;
-                self.emit8(0x72); // jb .trap
-                self.emit8(0);
-                self.emitCmpRegAbs(ptr_reg, @intCast(DATA_VADDR + 0x90)); // heap_max
-                const jbe_ok = self.code_len + 1;
-                self.emit8(0x76); // jbe .ok
-                const trap_pos = self.code_len;
-                self.code[jb_trap] = @intCast(trap_pos - (jb_trap + 1));
-                self.emit8(0x0F);
-                self.emit8(0x0B); // ud2
-                const ok_pos = self.code_len;
-                self.code[jbe_ok] = @intCast(ok_pos - (jbe_ok + 1));
+                // It accepts exactly what a per-access check accepts — the
+                // whole range inside one live chunk, or the pointer entirely
+                // outside the managed heap — and traps otherwise, so an
+                // out-of-bounds loop still traps; it just traps once, before
+                // the first access, instead of at the access. The helper takes
+                // both operands on the stack and preserves every GPR, and
+                // rax/rcx are scratch here: the register allocator never
+                // assigns a vreg to them. `arg_count == 2` means the length is
+                // a runtime vreg (a loop bound the compiler could not fold);
+                // otherwise `imm` carries it.
+                self.loadVregToReg(inst.args[0], 0);
+                if (inst.arg_count >= 2) {
+                    self.loadVregToReg(inst.args[1], 1);
+                } else {
+                    self.mov64imm(1, @bitCast(inst.imm));
+                }
+                self.emitCheckPtrLenRegs(0, 1);
             },
 
             .nop, .struct_decl, .module_import => {},
@@ -6891,8 +9654,18 @@ pub const IRCodegen = struct {
                 return;
             } else {
                 self.loadVregToReg(s1, rd);
-                self.loadVregToReg(s2, scratch);
-                self.emitBinRegReg(op, rd, scratch);
+                // The right operand is the source of the machine instruction, so
+                // a register it already has is the register to encode - copying
+                // it to a scratch first is a `mov` that computes nothing. This
+                // branch is reached when the *left* operand has no register (it
+                // was spilled, or it is a wide literal being materialised), and
+                // the two cases above only fire when both do.
+                if (r2_opt != null and r2_opt.? != rd) {
+                    self.emitBinRegReg(op, rd, r2_opt.?);
+                } else {
+                    self.loadVregToReg(s2, scratch);
+                    self.emitBinRegReg(op, rd, scratch);
+                }
                 return;
             }
         }
@@ -6981,30 +9754,34 @@ pub const IRCodegen = struct {
         self.emit8(0x0B); // ud2
     }
 
-    /// Measurement-only switch: LIR_TRAP_CEIL=1 compiles away the heap-range
-    /// screen and the verifier call, i.e. an unsound but maximally fast build.
-    /// Used to quantify how much headroom the check machinery still costs.
-    fn trapCeil(self: *IRCodegen) bool {
-        return self.opt_trap_ceil orelse blk: {
-            const v = std.posix.getenv("LIR_TRAP_CEIL") != null;
-            self.opt_trap_ceil = v;
-            break :blk v;
-        };
-    }
-
     /// Pointer check for the hottest access opcodes: the hot path stays inline,
     /// the cold half is parked after the function's last block.
+    ///
+    /// SECURITY: the heap-range screen and the __lir_chk_heap{1,4,8} verifier
+    /// call below are load-bearing runtime bounds checks for every hot memory
+    /// access. There used to be an environment-variable switch here
+    /// (LIR_TRAP_CEIL) that compiled them away for "measurement-only" builds.
+    /// It was removed on purpose: an env var that silently strips memory
+    /// safety from produced binaries leaves no trace in the artifact and is
+    /// indistinguishable from an attack. Nothing in this file may downgrade
+    /// the emitted checks based on ambient configuration; if a future change
+    /// needs an unsafe fast path it must be an explicit opt-in CLI flag that
+    /// (a) refuses ReleaseSafe-like modes, (b) prints a loud warning, and
+    /// (c) embeds a permanent marker in the output binary.
     fn emitPtrTrapN(self: *IRCodegen, reg: u8, access_bytes: u8) void {
         std.debug.assert(reg != 4);
-        if (self.trapCeil() and access_bytes <= 8) {
-            self.emitCmpRegImm32(reg, 4096);
-            self.emit8(0x73);
-            self.emit8(0x02);
-            self.emit8(0x0F);
-            self.emit8(0x0B);
-            return;
+        if (self.deferred_ptr_cold_count >= self.deferred_ptr_cold.len) {
+            // A full table used to mean degrading to the inline trampoline, and
+            // that trampoline calls the verifier between two instructions of the
+            // program. The call empties the SSE cache, and emptying is only sound
+            // for values whose home is current - a private FP result has no home
+            // store at all, so the next read of it computed with a number nobody
+            // had ever written. Flushing the table keeps the call out of the
+            // stream entirely, which is both correct and what the hot path wants.
+            self.flushDeferredPtrColdInline();
         }
         if (self.deferred_ptr_cold_count >= self.deferred_ptr_cold.len) {
+            // Unreachable unless the table cannot be drained.
             self.emitPtrTrapNInline(reg, access_bytes);
             return;
         }
@@ -7040,7 +9817,14 @@ pub const IRCodegen = struct {
     /// Flush the cold bodies deferred since the last call. Must run right after
     /// a function's (or helper routine's) epilogue so they land past every block
     /// that could otherwise fall through into them.
-    fn emitDeferredPtrCold(self: *IRCodegen) void {
+    /// `mid_stream` says whether the instruction stream carries on right after
+    /// these bodies. At a function's end it does not, and forgetting the cache
+    /// costs nothing; in the middle of a function the reads that come next go to
+    /// the homes, so the private values have to be written back on the way out.
+    fn emitDeferredPtrCold(self: *IRCodegen, mid_stream: bool) void {
+        // Out-of-line region: reached by a jump from somewhere inside a block,
+        // so it inherits no SSE register state from the code emitted before it.
+        if (mid_stream) self.fpCacheFlushAll() else self.fpCacheDropAll();
         for (self.deferred_ptr_cold[0..self.deferred_ptr_cold_count]) |dc| {
             const body = self.code_len;
             self.relocs[dc.j_cold1].target_id = body;
@@ -7048,6 +9832,18 @@ pub const IRCodegen = struct {
             self.emitPtrColdBody(dc.reg, dc.access_bytes, dc.resume_pos);
         }
         self.deferred_ptr_cold_count = 0;
+    }
+
+    /// Put the deferred cold bodies here, jumped over, because the table is
+    /// full and the stream has to keep deferring. Each body ends by jumping back
+    /// to its own access, so the only thing the fall-through path needs is one
+    /// jump over the lot - the hot stream stays free of trampolines, and no
+    /// helper call ever lands between two instructions of the program.
+    fn flushDeferredPtrColdInline(self: *IRCodegen) void {
+        if (self.deferred_ptr_cold_count == 0) return;
+        const j_over = self.emitJmpReloc(.code_offset, 0, self.cur_fn_idx);
+        self.emitDeferredPtrCold(true);
+        self.relocs[j_over].target_id = self.code_len;
     }
 
     /// The cold half of the pointer check: NULL / kernel-range / heap-range
@@ -7059,6 +9855,28 @@ pub const IRCodegen = struct {
             8 => .chk_heap8_fn,
             else => .chk_heap1_fn,
         };
+        // 4-entry inline chunk cache scan. The access site already tested entry
+        // e0 ([0xC0..0xC8]) inline; reaching this cold body means e0 missed. Try
+        // e1 ([0xD0]), e2 ([0xE0]), e3 ([0xF0]) before the expensive full
+        // verifier. A hit means `reg` lies within an exactly-verified live chunk
+        // [start, end-8], so the access is safe and we resume it directly -- the
+        // same guarantee the e0 fast path gives, just for three more chunks.
+        // This is what stops loops that alternate between up to four live chunks
+        // (matrix multiply, k-means, n-body) from re-verifying on every access.
+        // All four entries miss -> fall through to the NULL/kernel/heap screen
+        // and the full slab verifier below, which re-installs via FIFO shift.
+        // The jumps use the reloc API (not raw rel8) so the instruction-shrink
+        // pass keeps every distance correct.
+        for ([_]u32{ 0xD0, 0xE0, 0xF0 }) |elo| {
+            self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + elo));
+            const j_next1 = self.emitJccReloc(0x2, .code_offset, 0, self.cur_fn_idx); // jb next
+            self.emitCmpRegAbs(reg, @intCast(DATA_VADDR + elo + 8));
+            const j_next2 = self.emitJccReloc(0x7, .code_offset, 0, self.cur_fn_idx); // ja next
+            _ = self.emitJmpReloc(.code_offset, resume_at, self.cur_fn_idx); // hit -> resume access
+            const next_pos = self.code_len;
+            self.relocs[j_next1].target_id = next_pos;
+            self.relocs[j_next2].target_id = next_pos;
+        }
         self.emitCmpRegImm32(reg, 4096);
         const jb_trap = self.code_len + 1;
         self.emit8(0x72);
@@ -7106,6 +9924,14 @@ pub const IRCodegen = struct {
 
     fn emitPtrTrapNInline(self: *IRCodegen, reg: u8, access_bytes: u8) void {
         std.debug.assert(reg != 4);
+        // This form puts the verifier call between two instructions of the
+        // program, and a call empties the SSE cache on the way out. Emptying is
+        // sound only for values whose home is current: a private FP result has no
+        // home store at all, the register is its only copy, so write those back
+        // first or the next read computes with a number nobody ever stored. The
+        // deferred form needs none of this - its call sits in a cold body the
+        // fall-through path never enters.
+        self.fpCacheFlushAll();
         const trap_kind: TargetKind = switch (access_bytes) {
             4 => .chk_heap4_fn,
             8 => .chk_heap8_fn,
@@ -7307,7 +10133,12 @@ pub const IRCodegen = struct {
         const FREE_COOKIE: u64 = 0x4C49_5246_5245_4500; // "LIRFREE\0"
         const LIVE_SLAB_BASE: u64 = 0x4C49_524C_0000_0000; // "LIRL..." | class
         const LIVE_MMAP_COOKIE: u64 = 0x4C49_524D_0000_0000; // "LIRM\0\0\0\0"
-        const CANARY_SALT: u64 = 0xA5A5_5A5A_1234_5678;
+        // NOTE: the former CANARY_SALT (0xA5A5_5A5A_1234_5678) was removed
+        // (docs/CRITICAL_ISSUES_6.md issue #3): the chunk redzone canary is now
+        // heap_secret ^ req_size, keyed solely by the per-process CSPRNG
+        // secret. A compile-time-public XOR tag contributes no entropy and
+        // only made the scheme look fixed-key; the cookies above remain as
+        // state tags for header word0 (live vs freed), which is not a secret.
         const SLAB_PAYLOAD_END: u32 = 0xFF000; // 1 MiB slab minus 4 KiB chunk-start bitmap page
 
         // ── __lir_add_region(rdi=base, rsi=region_size, rdx=word1) ──
@@ -7893,14 +10724,27 @@ pub const IRCodegen = struct {
         self.emit32(0xA0);
         self.emit8(0); // cmp qword [rax + 0xA0], 0 (is_multithreaded)
         const chk_skip_cache = self.emitJccReloc(0x5, .code_offset, 0, 0); // jne
-        self.emit8(0x4C);
-        self.emit8(0x89);
-        self.emit8(0x90);
-        self.emit32(0xC0); // mov [rax + 0xC0], r10
-        self.emit8(0x4C);
-        self.emit8(0x89);
-        self.emit8(0x88);
-        self.emit32(0xC8); // mov [rax + 0xC8], r9
+        // FIFO shift e0->e1->e2->e3, then install the freshly verified chunk in
+        // e0 (rax = DATA_VADDR, r10 = payload_start, r9 = payload_end). This is
+        // the 4-entry inline chunk cache: every entry holds an exactly-verified
+        // live chunk [start, end-8], free invalidates all four, and the install
+        // is still gated on single-threaded mode, so the security guarantee is
+        // identical to the old single-entry cache -- only the hit rate changes.
+        // r11 is dead here: its caller value is restored by the epilogue pops.
+        self.emitMemLoadDisp(11, 0, 0xE0); // e3 = e2
+        self.emitMemStoreDisp(0, 11, 0xF0);
+        self.emitMemLoadDisp(11, 0, 0xE8);
+        self.emitMemStoreDisp(0, 11, 0xF8);
+        self.emitMemLoadDisp(11, 0, 0xD0); // e2 = e1
+        self.emitMemStoreDisp(0, 11, 0xE0);
+        self.emitMemLoadDisp(11, 0, 0xD8);
+        self.emitMemStoreDisp(0, 11, 0xE8);
+        self.emitMemLoadDisp(11, 0, 0xC0); // e1 = e0
+        self.emitMemStoreDisp(0, 11, 0xD0);
+        self.emitMemLoadDisp(11, 0, 0xC8);
+        self.emitMemStoreDisp(0, 11, 0xD8);
+        self.emitMemStoreDisp(0, 10, 0xC0); // e0 = new chunk (start, end-8)
+        self.emitMemStoreDisp(0, 9, 0xC8);
 
         const chk_done_pos = self.code_len;
         self.relocs[chk_done_skip].target_id = chk_done_pos;
@@ -8142,7 +10986,7 @@ pub const IRCodegen = struct {
         self.emit8(0x42);
         self.emit8(0x10);
         self.emit32(0); // unlock spinlock
-        self.mov64imm(11, CANARY_SALT);
+        self.xorReg(11, 11); // redzone canary = heap_secret ^ req_size (CSPRNG-keyed; the old fixed CANARY_SALT added no entropy)
         self.emit8(0x4D);
         self.emit8(0x31);
         self.emit8(0xC3); // xor r11, r8
@@ -8223,7 +11067,7 @@ pub const IRCodegen = struct {
         self.emit8(0x89);
         self.emit8(0x48);
         self.emit8(0x08); // [rax + 8] = req_size
-        self.mov64imm(11, CANARY_SALT);
+        self.xorReg(11, 11); // redzone canary = heap_secret ^ req_size (CSPRNG-keyed; the old fixed CANARY_SALT added no entropy)
         self.emit8(0x4D);
         self.emit8(0x31);
         self.emit8(0xC3); // xor r11, r8
@@ -8250,10 +11094,25 @@ pub const IRCodegen = struct {
         self.emit32(0xA0);
         self.emit8(0); // cmp qword [r10 + 0xA0], 0
         const m_skip_cache = self.emitJccReloc(0x5, .code_offset, 0, 0); // jne
-        self.emit8(0x49);
-        self.emit8(0x89);
-        self.emit8(0x82);
-        self.emit32(0xC0); // mov [r10 + 0xC0], rax     (chunk start)
+        // FIFO shift e0->e1->e2->e3 (r10 = DATA_VADDR base, r11 = scratch), then
+        // seed e0 with the freshly allocated block. With four entries a program
+        // that mallocs up to four buffers up-front has them ALL cached before the
+        // hot loops start, so those loops never fall into the full verifier. The
+        // shift only touches r11 and memory; rax (chunk start) and r9 (req_size)
+        // survive it. r11 is malloc's own scratch and is zeroed before return.
+        self.emitMemLoadDisp(11, 10, 0xE0); // e3 = e2
+        self.emitMemStoreDisp(10, 11, 0xF0);
+        self.emitMemLoadDisp(11, 10, 0xE8);
+        self.emitMemStoreDisp(10, 11, 0xF8);
+        self.emitMemLoadDisp(11, 10, 0xD0); // e2 = e1
+        self.emitMemStoreDisp(10, 11, 0xE0);
+        self.emitMemLoadDisp(11, 10, 0xD8);
+        self.emitMemStoreDisp(10, 11, 0xE8);
+        self.emitMemLoadDisp(11, 10, 0xC0); // e1 = e0
+        self.emitMemStoreDisp(10, 11, 0xD0);
+        self.emitMemLoadDisp(11, 10, 0xC8);
+        self.emitMemStoreDisp(10, 11, 0xD8);
+        self.emitMemStoreDisp(10, 0, 0xC0); // e0.lo = chunk start (rax)
         self.emitLeaRegIdxScale(11, 0, 9, 0); // r11 = rax + r9
         // Store the chunk END minus the largest inline-checked access size (8),
         // so the hot path can test `ptr <= [0xC8]` with no lea, no scratch
@@ -8262,10 +11121,7 @@ pub const IRCodegen = struct {
         self.emit8(0x83);
         self.emit8(0xEB);
         self.emit8(0x08); // sub r11, 8
-        self.emit8(0x4D);
-        self.emit8(0x89);
-        self.emit8(0x9A);
-        self.emit32(0xC8); // mov [r10 + 0xC8], r11
+        self.emitMemStoreDisp(10, 11, 0xC8); // e0.hi = end - 8
         self.xorReg(11, 11);
         self.relocs[m_skip_cache].target_id = self.code_len;
         self.emit8(0xC3);
@@ -8276,19 +11132,26 @@ pub const IRCodegen = struct {
         self.emit8(0x85);
         self.emit8(0xFF); // test rdi, rdi
         const f_done0 = self.emitJccReloc(0x4, .code_offset, 0, 0);
-        // Invalidate single-thread last-checked chunk cache immediately
-        self.emit8(0x48);
-        self.emit8(0xC7);
-        self.emit8(0x04);
-        self.emit8(0x25);
-        self.emit32(@intCast(DATA_VADDR + 0xC0));
-        self.emit32(0xFFFFFFFF);
-        self.emit8(0x48);
-        self.emit8(0xC7);
-        self.emit8(0x04);
-        self.emit8(0x25);
-        self.emit32(@intCast(DATA_VADDR + 0xC8));
-        self.emit32(0);
+        // Invalidate ALL FOUR inline chunk-cache entries immediately: a freed
+        // chunk must never stay reachable through a cached fast-path hit. Each
+        // entry becomes (lo = -1, hi = 0); no valid pointer satisfies `ptr >= -1`
+        // (unsigned), so every entry misses into the verifier after a free.
+        {
+            const inv = [_]struct { off: u32, imm: u32 }{
+                .{ .off = 0xC0, .imm = 0xFFFFFFFF }, .{ .off = 0xC8, .imm = 0 },
+                .{ .off = 0xD0, .imm = 0xFFFFFFFF }, .{ .off = 0xD8, .imm = 0 },
+                .{ .off = 0xE0, .imm = 0xFFFFFFFF }, .{ .off = 0xE8, .imm = 0 },
+                .{ .off = 0xF0, .imm = 0xFFFFFFFF }, .{ .off = 0xF8, .imm = 0 },
+            };
+            for (inv) |e| {
+                self.emit8(0x48);
+                self.emit8(0xC7);
+                self.emit8(0x04);
+                self.emit8(0x25);
+                self.emit32(@intCast(DATA_VADDR + e.off));
+                self.emit32(e.imm);
+            }
+        }
         self.emitBasicPtrTrap(7);
         // Reject pointers outside [heap_min, heap_max) (e.g. stack/rodata pointers) without touching [ptr-16]
         self.emit8(0x48);
@@ -8395,7 +11258,7 @@ pub const IRCodegen = struct {
         self.emit8(0x39);
         self.emit8(0xD3); // cmp r11, rdx
         _ = self.emitJccReloc(0x7, .code_offset, f_unlock_trap, 0); // ja unlock_trap
-        self.mov64imm(11, CANARY_SALT);
+        self.xorReg(11, 11); // expected redzone canary = heap_secret ^ req_size (must match the alloc path)
         self.emit8(0x4D);
         self.emit8(0x31);
         self.emit8(0xC3); // xor r11, r8
@@ -8501,7 +11364,7 @@ pub const IRCodegen = struct {
         self.emit8(0x39);
         self.emit8(0xD9); // cmp r9, r11
         const f_mmap_big_trap = self.emitJccReloc(0x7, .code_offset, 0, 0); // ja trap
-        self.mov64imm(11, CANARY_SALT);
+        self.xorReg(11, 11); // expected redzone canary = heap_secret ^ req_size (must match the alloc path)
         self.emit8(0x4D);
         self.emit8(0x31);
         self.emit8(0xC3); // xor r11, r8
@@ -10142,6 +13005,14 @@ pub const IRCodegen = struct {
         self.xorReg(0, 0);
         self.emit8(0xC3);
 
+        // ── __lir_sha256(rdi = data, rsi = len, rdx = out, rcx = K) -> void ──
+        // The native backend is freestanding (no libc, no loader), so SHA-256
+        // ships as a precompiled position-independent machine-code blob copied
+        // in verbatim (see sha256_blob.zig). K was reserved in rodata during
+        // compile() setup and is passed in rcx by every call site.
+        self.sha256_offset = self.code_len;
+        for (sha256_blob.sha256_code) |b| self.emit8(b);
+
         // ── __lir_map_new(rdi = flags) -> rax = map_ptr ─────────
         self.map_new_offset = self.code_len;
         self.pushReg(3);
@@ -11083,6 +13954,7 @@ pub const IRCodegen = struct {
             .str_to_float_fn => self.str_to_float_offset,
             .sin_fn => self.sin_offset,
             .cos_fn => self.cos_offset,
+            .sha256_fn => self.sha256_offset,
             .map_new_fn => self.map_new_offset,
             .map_set_fn => self.map_set_offset,
             .map_get_fn => self.map_get_offset,
@@ -11209,6 +14081,7 @@ pub const IRCodegen = struct {
             self.str_to_float_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.str_to_float_offset);
             self.sin_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.sin_offset);
             self.cos_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.cos_offset);
+            self.sha256_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.sha256_offset);
             self.map_new_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.map_new_offset);
             self.map_set_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.map_set_offset);
             self.map_get_offset = remap(self.relocs[0..self.reloc_count], shrink_flags[0..self.reloc_count], shift_prefix[0..self.reloc_count], self.reloc_count, self.map_get_offset);

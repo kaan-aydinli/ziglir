@@ -37,6 +37,8 @@ fn nv3_rmsnorm_backward(dy: *f64, x: *f64, gamma: *f64, grad_in: Nv3RmsnormGrad,
     var grad = grad_in
     nv3_zero(grad.dx, rows * cols)
     nv3_zero(grad.dgamma, cols)
+    let dgamp = grad.dgamma
+    let dxp = grad.dx
     var r: i64 = 0
     while r < rows {
         let base = r * cols
@@ -56,7 +58,7 @@ fn nv3_rmsnorm_backward(dy: *f64, x: *f64, gamma: *f64, grad_in: Nv3RmsnormGrad,
             let xi = x[base + i]
             let dyi = dy[base + i]
             let gi = gamma[i]
-            grad.dgamma[i] = grad.dgamma[i] + dyi * xi * inv_rms
+            dgamp[i] = dgamp[i] + dyi * xi * inv_rms
             dot_dy_gamma_x = dot_dy_gamma_x + dyi * gi * xi
             i = i + 1
         }
@@ -66,7 +68,7 @@ fn nv3_rmsnorm_backward(dy: *f64, x: *f64, gamma: *f64, grad_in: Nv3RmsnormGrad,
             let xi = x[base + i]
             let dyi = dy[base + i]
             let gi = gamma[i]
-            grad.dx[base + i] = grad.dx[base + i] + gi * inv_rms * dyi - coeff * xi * dot_dy_gamma_x
+            dxp[base + i] = dxp[base + i] + gi * inv_rms * dyi - coeff * xi * dot_dy_gamma_x
             i = i + 1
         }
         r = r + 1
@@ -147,16 +149,19 @@ struct Nv3LinearGrad {
 
 fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_dim: i64, out_dim: i64) {
     var grad = grad_in
+    let dbp = grad.db
+    let dwp = grad.dw
+    let dxp = grad.dx
     var ob: i64 = 0
     while (ob + 4) <= out_dim {
-        grad.db[ob] = grad.db[ob] + dy[ob]
-        grad.db[ob + 1] = grad.db[ob + 1] + dy[ob + 1]
-        grad.db[ob + 2] = grad.db[ob + 2] + dy[ob + 2]
-        grad.db[ob + 3] = grad.db[ob + 3] + dy[ob + 3]
+        dbp[ob] = dbp[ob] + dy[ob]
+        dbp[ob + 1] = dbp[ob + 1] + dy[ob + 1]
+        dbp[ob + 2] = dbp[ob + 2] + dy[ob + 2]
+        dbp[ob + 3] = dbp[ob + 3] + dy[ob + 3]
         ob = ob + 4
     }
     while ob < out_dim {
-        grad.db[ob] = grad.db[ob] + dy[ob]
+        dbp[ob] = dbp[ob] + dy[ob]
         ob = ob + 1
     }
     var i: i64 = 0
@@ -174,10 +179,10 @@ fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_di
             let g2 = dy[o + 2]
             let g3 = dy[o + 3]
             let idx = row + o
-            grad.dw[idx] = grad.dw[idx] + g0 * xi
-            grad.dw[idx + 1] = grad.dw[idx + 1] + g1 * xi
-            grad.dw[idx + 2] = grad.dw[idx + 2] + g2 * xi
-            grad.dw[idx + 3] = grad.dw[idx + 3] + g3 * xi
+            dwp[idx] = dwp[idx] + g0 * xi
+            dwp[idx + 1] = dwp[idx + 1] + g1 * xi
+            dwp[idx + 2] = dwp[idx + 2] + g2 * xi
+            dwp[idx + 3] = dwp[idx + 3] + g3 * xi
             d0 = d0 + g0 * w[idx]
             d1 = d1 + g1 * w[idx + 1]
             d2 = d2 + g2 * w[idx + 2]
@@ -188,11 +193,11 @@ fn nv3_linear_backward(dy: *f64, x: *f64, w: *f64, grad_in: Nv3LinearGrad, in_di
         while o < out_dim {
             let go = dy[o]
             let idx = row + o
-            grad.dw[idx] = grad.dw[idx] + go * xi
+            dwp[idx] = dwp[idx] + go * xi
             d_tail = d_tail + go * w[idx]
             o = o + 1
         }
-        grad.dx[i] = d_tail
+        dxp[i] = d_tail
         i = i + 1
     }
 }
@@ -223,11 +228,14 @@ struct Nv3SwiGluDims {
 
 fn nv3_swiglu_forward(x: *f64, p: Nv3SwiGluParams, buf_in: Nv3SwiGluBuf, y: *f64, d: Nv3SwiGluDims) {
     var buf = buf_in
+    let gatep = buf.gate
+    let upp = buf.up
+    let hidp = buf.hidden
     nv3_linear_forward(x, p.wg, p.bg, buf.gate, d.in_dim, d.h_dim)
     nv3_linear_forward(x, p.wu, p.bu, buf.up, d.in_dim, d.h_dim)
     var i: i64 = 0
     while i < d.h_dim {
-        buf.hidden[i] = nv3_silu(buf.gate[i]) * buf.up[i]
+        hidp[i] = nv3_silu(gatep[i]) * upp[i]
         i = i + 1
     }
     nv3_linear_forward(buf.hidden, p.wo, p.bo, y, d.h_dim, d.out_dim)
@@ -252,6 +260,9 @@ fn nv3_swiglu_backward(dy: *f64, x: *f64, p: Nv3SwiGluParams, buf: Nv3SwiGluBuf,
     nv3_zero(g.dbu, d.h_dim)
     nv3_zero(g.dwo, d.h_dim * d.out_dim)
     nv3_zero(g.dbo, d.out_dim)
+    let gatep = buf.gate
+    let upp = buf.up
+    let gdxp = g.dx
 
     let dhidden = @malloc(d.h_dim * 8) as *f64
     nv3_zero(dhidden, d.h_dim)
@@ -264,10 +275,10 @@ fn nv3_swiglu_backward(dy: *f64, x: *f64, p: Nv3SwiGluParams, buf: Nv3SwiGluBuf,
     nv3_zero(dup, d.h_dim)
     var i: i64 = 0
     while i < d.h_dim {
-        let sg = nv3_silu(buf.gate[i])
-        let s = nv3_sigmoid(buf.gate[i])
-        let dsg = s + buf.gate[i] * s * (1.0 - s)
-        dgate[i] = dhidden[i] * buf.up[i] * dsg
+        let sg = nv3_silu(gatep[i])
+        let s = nv3_sigmoid(gatep[i])
+        let dsg = s + gatep[i] * s * (1.0 - s)
+        dgate[i] = dhidden[i] * upp[i] * dsg
         dup[i] = dhidden[i] * sg
         i = i + 1
     }
@@ -282,7 +293,7 @@ fn nv3_swiglu_backward(dy: *f64, x: *f64, p: Nv3SwiGluParams, buf: Nv3SwiGluBuf,
     nv3_linear_backward(dup, x, p.wu, gu, d.in_dim, d.h_dim)
     i = 0
     while i < d.in_dim {
-        g.dx[i] = dx_gate[i] + dx_up[i]
+        gdxp[i] = dx_gate[i] + dx_up[i]
         i = i + 1
     }
 
@@ -334,20 +345,23 @@ fn nv3_causal_depthwise_conv1d_backward(dy: *f64, x: *f64, w: *f64, g_in: Nv3Con
     nv3_zero(g.dx, d.t_len * d.channels)
     nv3_zero(g.dw, d.channels * d.kernel)
     nv3_zero(g.db, d.channels)
+    let gdxp = g.dx
+    let gdwp = g.dw
+    let gdbp = g.db
     var t: i64 = 0
     while t < d.t_len {
         var c: i64 = 0
         while c < d.channels {
             let gout = dy[t * d.channels + c]
-            g.db[c] = g.db[c] + gout
+            gdbp[c] = gdbp[c] + gout
             var k: i64 = 0
             while k < d.kernel {
                 let src_t = t - (d.kernel - 1 - k)
                 if src_t >= 0 {
                     let x_idx = src_t * d.channels + c
                     let w_idx = c * d.kernel + k
-                    g.dw[w_idx] = g.dw[w_idx] + gout * x[x_idx]
-                    g.dx[x_idx] = g.dx[x_idx] + gout * w[w_idx]
+                    gdwp[w_idx] = gdwp[w_idx] + gout * x[x_idx]
+                    gdxp[x_idx] = gdxp[x_idx] + gout * w[w_idx]
                 }
                 k = k + 1
             }
@@ -429,6 +443,61 @@ fn nv3_softmax_ce_backward(dloss: f64, logits: *f64, targets: *i64, loss_weights
         }
         r = r + 1
     }
+}
+
+// Fused softmax cross-entropy: one sweep per row produces both the loss and
+// dlogits. Bit-identical to nv3_softmax_ce_forward followed by
+// nv3_softmax_ce_backward - same max pass, same nv3_exp values accumulated in
+// the same order into the same sum_exp, same lse, same normalisation - but the
+// exp pass runs once per row instead of twice and the backward's duplicate max
+// pass disappears. The exp values are parked in a vocab-sized scratch that is
+// reused across rows, so this costs O(vocab) memory instead of O(rows*vocab).
+// The backward used to write e into dlogits and read it back in the next loop;
+// that round trip was unobservable, so the scratch replaces it.
+fn nv3_softmax_ce_fwd_bwd(dloss: f64, logits: *f64, targets: *i64, loss_weights: *f64, dlogits: *f64, rows: i64, vocab: i64) -> f64 {
+    if rows <= 0 or vocab <= 0 { return 0.0 }
+    nv3_zero(dlogits, rows * vocab)
+    let ex = @malloc(vocab * 8) as *f64
+    var total_loss: f64 = 0.0
+    var r: i64 = 0
+    while r < rows {
+        let base = r * vocab
+        let wt = loss_weights[r]
+        let tgt = targets[r]
+        if wt != 0.0 and tgt >= 0 and tgt < vocab {
+            var maxv = logits[base]
+            var c: i64 = 1
+            while c < vocab {
+                let v = logits[base + c]
+                if v > maxv { maxv = v }
+                c = c + 1
+            }
+            var sum_exp: f64 = 0.0
+            c = 0
+            while c < vocab {
+                let e = nv3_exp(logits[base + c] - maxv)
+                ex[c] = e
+                sum_exp = sum_exp + e
+                c = c + 1
+            }
+            let lse = maxv + nv3_log(sum_exp)
+            total_loss = total_loss + wt * (lse - logits[base + tgt])
+            let inv_sum = 1.0 / sum_exp
+            let scale = dloss * wt
+            c = 0
+            while c < vocab {
+                var grad_c = ex[c] * inv_sum
+                if c == tgt {
+                    grad_c = grad_c - 1.0
+                }
+                dlogits[base + c] = scale * grad_c
+                c = c + 1
+            }
+        }
+        r = r + 1
+    }
+    @free(ex as *u8)
+    return total_loss
 }
 
 fn nv3_bpb_from_nats(total_nats: f64, loss_weights: *f64, rows: i64) -> f64 {

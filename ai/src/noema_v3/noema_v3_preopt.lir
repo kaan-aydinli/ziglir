@@ -244,7 +244,15 @@ fn nv3_preopt_diag_free(st: Nv3PreOptDiag) {
     @free(st.v as *u8)
 }
 
-fn nv3_preopt_diag_step(st_in: Nv3PreOptDiag, grad: *f64, lr: f64, grad_scale: f64) -> i64 {
+// Bias-correction-factor variant: the caller supplies pow1 = beta1^(step+1) and
+// pow2 = beta2^(step+1) precomputed. This exists so the trainer can cache the
+// powers across steps (nv3_pow_int is a naive O(exp) loop; recomputing it per
+// diag slice per step made long runs quadratic - measured ~234 ms/step at step
+// 239k, SCALABILITY_REPORT section 13.4). Supplying the powers changes no
+// arithmetic: bc1/bc2 below are the identical f64 values the naive call
+// produced, so every downstream update is bit-exact. nv3_preopt_diag_step keeps
+// its old signature and old behaviour by computing the powers naively itself.
+fn nv3_preopt_diag_step_bcf(st_in: Nv3PreOptDiag, grad: *f64, lr: f64, grad_scale: f64, pow1: f64, pow2: f64) -> i64 {
     var st = st_in
     let n = st.len
     if grad_scale < 0.0 or nv3_is_finite(lr) == 0 or nv3_is_finite(grad_scale) == 0 or nv3_all_finite(grad, n) == 0 {
@@ -253,8 +261,8 @@ fn nv3_preopt_diag_step(st_in: Nv3PreOptDiag, grad: *f64, lr: f64, grad_scale: f
     }
 
     let next_step = st.step + 1
-    let bc1 = 1.0 - nv3_pow_int(st.beta1, next_step)
-    let bc2 = 1.0 - nv3_pow_int(st.beta2, next_step)
+    let bc1 = 1.0 - pow1
+    let bc2 = 1.0 - pow2
     let decay_keep = 1.0 - lr * st.weight_decay
 
     var i: i64 = 0
@@ -271,4 +279,9 @@ fn nv3_preopt_diag_step(st_in: Nv3PreOptDiag, grad: *f64, lr: f64, grad_scale: f
     }
     st.step = next_step
     return 1
+}
+
+fn nv3_preopt_diag_step(st_in: Nv3PreOptDiag, grad: *f64, lr: f64, grad_scale: f64) -> i64 {
+    return nv3_preopt_diag_step_bcf(st_in, grad, lr, grad_scale,
+        nv3_pow_int(st_in.beta1, st_in.step + 1), nv3_pow_int(st_in.beta2, st_in.step + 1))
 }

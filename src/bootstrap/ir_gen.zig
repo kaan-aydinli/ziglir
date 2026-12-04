@@ -550,6 +550,11 @@ pub const IRGen = struct {
         self.pushScope();
         var p = fn_node.child0;
         var pi: u32 = 0;
+        // Scalar-typed parameters (i64/f64/bool/enum) never seed the
+        // retention analysis; pointer-like or unknown types do. Without sema
+        // info every parameter is conservatively pointer-like.
+        var ptr_mask: u8 = 0;
+        var struct_mask: u8 = 0;
         while (p != 0) : (p = self.ast.nodes[p].child1) {
             if (pi >= 8) {
                 const pn = self.ast.nodes[p];
@@ -558,9 +563,30 @@ pub const IRGen = struct {
             }
             const slot = self.defineLocal(self.nodeText(p));
             self.curFn().param_slots[pi] = slot;
+            var is_ptr = true;
+            var is_struct_val = false;
+            if (self.sema_info) |si| {
+                is_ptr = switch (si.node_types[p]) {
+                    .int, .float, .bool, .enum_t, .void, .never => false,
+                    else => true,
+                };
+                // Only a struct VALUE parameter is a guaranteed-valid,
+                // fixed-size, non-null allocation in one chunk. A raw pointer
+                // (.ptr/.ptr_float/.ptr_byte) is nullable and has a runtime
+                // length the compiler cannot see, so it is excluded - see
+                // section 18.4 and IRFn.param_struct_mask.
+                is_struct_val = switch (si.node_types[p]) {
+                    .struct_t => true,
+                    else => false,
+                };
+            }
+            if (is_ptr) ptr_mask |= @as(u8, 1) << @intCast(pi);
+            if (is_struct_val) struct_mask |= @as(u8, 1) << @intCast(pi);
             pi += 1;
         }
         self.curFn().param_count = pi;
+        self.curFn().param_ptr_mask = if (self.sema_info != null) ptr_mask else 0xFF;
+        self.curFn().param_struct_mask = if (self.sema_info != null) struct_mask else 0;
 
         self.cur_block_idx = self.newBlock();
         if (self.ast.findContract(ast_idx)) |contract| {
@@ -2464,7 +2490,7 @@ pub const IRGen = struct {
                 var margs: [8]u16 = .{0} ** 8;
                 margs[0] = size_v;
                 const ptr_v = self.allocVreg();
-                self.emit(.{ .op = .call_malloc, .dest = ptr_v, .args = margs, .arg_count = 1 });
+                self.emit(.{ .op = .call_malloc, .dest = ptr_v, .args = margs, .arg_count = 1, .struct_alloc = true });
 
                 var fi = node.child2;
                 while (fi != 0) : (fi = self.ast.nodes[fi].child1) {
@@ -3477,6 +3503,8 @@ pub const IRGen = struct {
                 .call_memcpy
             else if (eql(name, "@memset"))
                 .call_memset
+            else if (eql(name, "@sha256"))
+                .call_sha256
             else if (eql(name, "@malloc") or eql(name, "@alloc"))
                 .call_malloc
             else if (eql(name, "@free"))
@@ -3521,6 +3549,12 @@ pub const IRGen = struct {
                 .call_read
             else if (eql(name, "@write"))
                 .call_write
+            else if (eql(name, "@pread"))
+                .call_pread
+            else if (eql(name, "@pwrite"))
+                .call_pwrite
+            else if (eql(name, "@lseek"))
+                .call_lseek
             else if (eql(name, "@close"))
                 .call_close
             else if (eql(name, "@unlink"))
