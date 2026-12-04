@@ -26,6 +26,157 @@ const MAX_TRACKED_VREGS = 4096;
 const MAX_PROMOTED_SLOTS = 256;
 
 
+const StructParamStats = struct { marked: u32 = 0, guards: u32 = 0, fi_dbg: u32 = 0 };
+
+/// Layer 2, SOUND path (section 18.4): one runtime span guard per STRUCT-VALUE
+/// parameter, then elide the per-access bounds probes it covers.
+///
+/// A `struct_t` parameter (IRFn.param_struct_mask) is a struct VALUE: the caller
+/// passes a real, non-null, fixed-size allocation that lives inside one chunk
+/// (the allocator never splits one allocation across chunks). So a single
+/// `bounds_hoist_guard [v, v+max_off)` placed right after the parameter load
+/// verifies exactly what every field/deref probe on `v` verified - region
+/// membership of the whole span, max_off being the largest constant field extent
+/// the function applies (<= the struct size). The guard runs once per call while
+/// the accesses run per loop iteration, so it is heavily amortized.
+///
+/// Raw-pointer parameters (.ptr/.ptr_float/.ptr_byte - e.g. `tele: *f64`) are
+/// NOT in the mask: they may be null, are dereferenced conditionally, and have a
+/// runtime length below the static max offset - guarding them false-trips (the
+/// SIGILL measured in section 18.1). They keep their per-access checks.
+///
+/// The guard keeps a real runtime check, honoring the unchecked_access invariant
+/// (ir.zig); native honors the flag for these four ops since section 17 (Layer
+/// 1). A vreg defined more than once, or passed to call_free, is skipped. The
+/// guard sits right after the unique def, which dominates every use.
+fn elideStructParamChecks(f: *IRFn, st: *StructParamStats) void {
+    if (f.block_count == 0 or f.param_struct_mask == 0) return;
+    var defs: bhDefs = .{};
+    bhBuildDefs(f, &defs);
+
+    // Slots of struct-value parameters.
+    var sslot: [8]u32 = undefined;
+    var nss: u8 = 0;
+    const lim = @min(f.param_count, 8);
+    var pi: u32 = 0;
+    while (pi < lim) : (pi += 1) {
+        if ((f.param_struct_mask & (@as(u8, 1) << @intCast(pi))) == 0) continue;
+        const s = f.param_slots[pi];
+        if (s == 0 or s > 65535) continue;
+        sslot[nss] = s;
+        nss += 1;
+    }
+    if (nss == 0) return;
+
+    var freed: [MAX_TRACKED_VREGS]bool = undefined;
+    @memset(freed[0..], false);
+    var is_base: [MAX_TRACKED_VREGS]bool = undefined;
+    @memset(is_base[0..], false);
+    var maxoff: [MAX_TRACKED_VREGS]i64 = undefined;
+    @memset(maxoff[0..], 0);
+    var guarded: [MAX_TRACKED_VREGS]bool = undefined;
+    @memset(guarded[0..], false);
+
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            if (inst.op == .call_free and inst.arg_count >= 1 and inst.args[0] < MAX_TRACKED_VREGS) {
+                freed[inst.args[0]] = true;
+            }
+        }
+    }
+
+    // pass 1: struct-param base vregs (single def = load_local of a struct slot)
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            if (inst.op != .load_local or inst.slot == 0) continue;
+            const d = inst.dest;
+            if (d == 0 or d >= MAX_TRACKED_VREGS) continue;
+            if (defs.cnt[d] != 1 or freed[d]) continue;
+            var k: u8 = 0;
+            var match = false;
+            while (k < nss) : (k += 1) {
+                if (sslot[k] == inst.slot) {
+                    match = true;
+                    break;
+                }
+            }
+            if (match) is_base[d] = true;
+        }
+    }
+
+    // pass 2: span each base needs
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            const s1 = inst.src1;
+            if (s1 == 0 or s1 >= MAX_TRACKED_VREGS or !is_base[s1]) continue;
+            const need: i64 = switch (inst.op) {
+                .deref_load, .deref_store => 8,
+                .field_access, .field_store => @as(i64, inst.field_offset) + 8,
+                else => continue,
+            };
+            if (need > maxoff[s1]) maxoff[s1] = need;
+        }
+    }
+
+    // pass 3: one guard right after each used base's load (reverse index order)
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        var ii: usize = b.inst_count;
+        while (ii > 0) {
+            ii -= 1;
+            const inst = &b.insts[ii];
+            if (inst.op != .load_local) continue;
+            const d = inst.dest;
+            if (d == 0 or d >= MAX_TRACKED_VREGS or !is_base[d]) continue;
+            if (maxoff[d] <= 0) continue;
+            if (defs.blk[d] != @as(u16, @intCast(bi)) or defs.idx[d] != @as(u16, @intCast(ii))) continue;
+            if (@as(u32, b.inst_count) + 1 > MAX_INSTS_PER_BLOCK) continue;
+            const ins: usize = ii + 1;
+            var k: u16 = b.inst_count;
+            while (k > ins) : (k -= 1) b.insts[k] = b.insts[k - 1];
+            var gargs: [8]u16 = .{0} ** 8;
+            gargs[0] = d;
+            b.insts[ins] = .{
+                .op = .bounds_hoist_guard,
+                .args = gargs,
+                .arg_count = 1,
+                .imm = maxoff[d],
+            };
+            b.inst_count += 1;
+            guarded[d] = true;
+            st.guards += 1;
+            if (std.process.hasEnvVarConstant("LIR_OPTDBG_PROVEN")) {
+                std.debug.print("SGUARD fi={d} base={d} maxoff={d}\n", .{ st.fi_dbg, d, maxoff[d] });
+            }
+        }
+    }
+
+    // pass 4: elide probes on guarded bases
+    for (0..f.block_count) |bi| {
+        const b = &f.blocks[bi];
+        for (0..b.inst_count) |ii| {
+            const inst = &b.insts[ii];
+            const s1 = inst.src1;
+            if (s1 == 0 or s1 >= MAX_TRACKED_VREGS or !guarded[s1]) continue;
+            switch (inst.op) {
+                .deref_load, .deref_store, .field_access, .field_store => {
+                    if (!inst.unchecked_access) {
+                        inst.unchecked_access = true;
+                        st.marked += 1;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}
+
 pub fn optimize(module: *IRModule, level: OptLevel) void {
     if (level == .O0) return;
 
@@ -69,6 +220,22 @@ pub fn optimize(module: *IRModule, level: OptLevel) void {
     // final CFG, and only where the block provably cannot be reachable after
     // its last use. See PROVABLY-LOCAL STRUCT BLOCKS below.
     if (level != .O0) _ = freeProvenLocalStructs(module);
+
+    // Layer 2 (section 18.4): one span guard per struct-value parameter, then
+    // elide the per-access probes it covers. Sound: a struct_t parameter is a
+    // non-null, fixed-size allocation inside one chunk; raw-pointer parameters
+    // are excluded (nullable, dynamic length) and stay checked.
+    if (level == .O2) {
+        var sst = StructParamStats{};
+        var fi_s: u32 = 0;
+        while (fi_s < module.fn_count) : (fi_s += 1) {
+            sst.fi_dbg = fi_s;
+            elideStructParamChecks(&module.fns[fi_s], &sst);
+        }
+        if (std.process.hasEnvVarConstant("LIR_OPTDBG_PROVEN")) {
+            std.debug.print("PROVENDBG guards_inserted={d} accesses_unchecked={d}\n", .{ sst.guards, sst.marked });
+        }
+    }
 
     // Per-function census of the access checks that SURVIVED hoist+dedup:
     // bulk accesses still carrying a per-access probe vs unchecked_access.

@@ -1047,6 +1047,12 @@ pub const IRCodegen = struct {
             .call_sha256,
             .call_malloc,
             .call_free,
+            // A span guard calls __lir_chk_ptr_n, so it clobbers the SSE file
+            // exactly like any other call. Listing it here keeps the codegen's
+            // fpCacheDropAll and the allocator's vreg_crosses_call (which share
+            // this predicate) consistent for guards placed inline (section
+            // 18.4), not only in their own block.
+            .bounds_hoist_guard,
             .call_array_new,
             .call_array_push,
             .call_array_get,

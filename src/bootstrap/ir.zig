@@ -444,6 +444,17 @@ pub const IRFn = struct {
     // sema's declared parameter types by IRGen; 0xFF (all pointer-like)
     // whenever sema info is unavailable, preserving the old behaviour.
     param_ptr_mask: u8 = 0xFF,
+    // Bit pi is set when parameter pi has a STRUCT-VALUE declared type
+    // (sema `.struct_t`), as opposed to a raw pointer (`.ptr`, `.ptr_float`,
+    // `.ptr_byte`) or a scalar. A struct-value parameter is always a valid,
+    // fixed-size, non-null allocation that lives inside one chunk, so the
+    // accesses on it can be span-guarded once at the parameter load instead of
+    // probed per access (ir_opt.zig elideStructParamChecks, section 18.4).
+    // Raw-pointer parameters are nullable and have a runtime length the
+    // compiler cannot see, so they are deliberately NOT in this mask and keep
+    // their per-access checks. 0 (no struct params) whenever sema info is
+    // unavailable - the conservative default that emits no guards.
+    param_struct_mask: u8 = 0,
     blocks: [MAX_BLOCKS_PER_FN]IRBlock = undefined,
     block_count: u16 = 0,
     total_locals: u32 = 0,
@@ -503,6 +514,7 @@ pub const IRModule = struct {
         @memset(&f.param_slots, 0);
         f.param_count = 0;
         f.param_ptr_mask = 0xFF;
+        f.param_struct_mask = 0;
         f.block_count = 0;
         f.total_locals = 0;
         f.vreg_count = 1;

@@ -554,6 +554,7 @@ pub const IRGen = struct {
         // retention analysis; pointer-like or unknown types do. Without sema
         // info every parameter is conservatively pointer-like.
         var ptr_mask: u8 = 0;
+        var struct_mask: u8 = 0;
         while (p != 0) : (p = self.ast.nodes[p].child1) {
             if (pi >= 8) {
                 const pn = self.ast.nodes[p];
@@ -563,17 +564,29 @@ pub const IRGen = struct {
             const slot = self.defineLocal(self.nodeText(p));
             self.curFn().param_slots[pi] = slot;
             var is_ptr = true;
+            var is_struct_val = false;
             if (self.sema_info) |si| {
                 is_ptr = switch (si.node_types[p]) {
                     .int, .float, .bool, .enum_t, .void, .never => false,
                     else => true,
                 };
+                // Only a struct VALUE parameter is a guaranteed-valid,
+                // fixed-size, non-null allocation in one chunk. A raw pointer
+                // (.ptr/.ptr_float/.ptr_byte) is nullable and has a runtime
+                // length the compiler cannot see, so it is excluded - see
+                // section 18.4 and IRFn.param_struct_mask.
+                is_struct_val = switch (si.node_types[p]) {
+                    .struct_t => true,
+                    else => false,
+                };
             }
             if (is_ptr) ptr_mask |= @as(u8, 1) << @intCast(pi);
+            if (is_struct_val) struct_mask |= @as(u8, 1) << @intCast(pi);
             pi += 1;
         }
         self.curFn().param_count = pi;
         self.curFn().param_ptr_mask = if (self.sema_info != null) ptr_mask else 0xFF;
+        self.curFn().param_struct_mask = if (self.sema_info != null) struct_mask else 0;
 
         self.cur_block_idx = self.newBlock();
         if (self.ast.findContract(ast_idx)) |contract| {

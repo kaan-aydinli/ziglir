@@ -2217,3 +2217,103 @@ bilgisi olmadan param base'leri guard'lamak) **ölçüldü ve reddedildi**.
 # sound pivot ölçümü: LIR_OPTDBG_PROVEN=1 ... 2>&1 | grep PROVENDBG  -> 48/461
 # fwd_whole 0.988x, full_step 0.992x (pessimizasyon) -> sevk edilmedi
 ```
+
+## Bölüm 19 — Layer 2 SOUND yolu: struct-value parametre span guard'ı (2026-12-04)
+
+§18 Layer 2'yi parametre base'leri için sound bulmamıştı (raw-pointer `tele: *f64`
+NULL/koşullu → false-trap SIGILL) ve lokal-alloc subset hot path'e değmiyordu.
+§18.4'ün işaret ettiği sound yol uygulandı ve **production'da ölçüldü, doğrulandı,
+sevkedildi.**
+
+### 19.1 Anahtar: sema struct-value param'yi raw-pointer'dan zaten ayırıyor
+
+`SemaType` (sema.zig) `.struct_t` (struct **değer** param: `tr: Nv3EkHnbTrainer`,
+`m: Nv3EkHnbModel`, `batch: Nv3EkHnbBatch`) ile `.ptr`/`.ptr_float`/`.ptr_byte`
+(**raw pointer**: `tele: *f64`) varyantlarını ayırıyor. §18'in hatası ikisini de
+"pointer-like" sayıp (`param_ptr_mask`) aynı tutmaktı. Çözüm: sema'nın bu
+ayrımını IR'ye taşımak.
+
+- **`IRFn.param_struct_mask: u8`** (ir.zig): bit pi yalnız param pi `.struct_t`
+  ise set. sema bilgisi yokken **0** (muhafazakâr: hiç guard emit etme).
+- **ir_gen.zig**: param döngüsünde `si.node_types[p] == .struct_t` ise
+  `struct_mask |= 1<<pi`; `param_ptr_mask`'a paralel kurulur.
+
+### 19.2 Neden struct-value param sound, raw pointer değil
+
+Bir `.struct_t` param bir struct **değeridir**: çağıran gerçek, **non-null**,
+**sabit boy**lu bir allocation geçirir ve allocator **tek bir allocation'ı asla
+chunk'lar arasına bölmez** → `[base, base+struct_size)` tek chunk içindedir.
+`maxoff` (fonksiyonun uyguladığı en büyük sabit field extent) ≤ struct_size
+olduğundan `[base, base+maxoff)` de tek chunk'ta. Guard tam olarak her
+per-access probe'un doğruladığını (aralığın bölge üyeliği) **bir kez** doğrular.
+
+Raw pointer (`.ptr_float` `tele`) NULL olabilir, **koşullu** dereference edilir
+(`if tele != 0`), ve runtime uzunluğu statik maxoff'un altında olabilir → guard
+false-trap eder (§18.1). Bunlar mask'e girmez, per-access check'lerini korur.
+
+**Güvenlik özelliği:** guard bir RUNTIME check'tir; span tek chunk'ta değilse
+**trap eder (gürültülü SIGILL), sessiz bellek-kokuşması DEĞİL.** Elide edilen
+erişimler yalnız guard **geçtikten sonra** elidedir. Yani yanlışlık ancak
+görünür bir crash olarak ortaya çıkar — validation'da yakalanır.
+
+### 19.3 `elideStructParamChecks` (ir_opt.zig)
+
+`freeProvenLocalStructs`'tan sonra, O2'de koşar. Her fonksiyonda:
+1. struct-param slot'larını topla (`param_struct_mask` ∧ `param_slots`).
+2. base = o slot'un **tek-def** `load_local` dest'i (`call_free`'ye giden veya
+   çok-def'li vreg'ler elenir).
+3. her base için `maxoff` = erişilen en büyük `field_offset+8` (deref için 8).
+4. base'in def'inden **hemen sonra** tek `bounds_hoist_guard(base, maxoff)` yerleştir
+   (def tüm kullanımları domine eder → guard tüm elide erişimleri domine eder;
+   blok içinde ters-indeks sırayla eklenir ki kaymalar pozisyonları bozmasın).
+5. guard alan base'lerdeki tüm `field_access/field_store/deref_load/deref_store`
+   → `unchecked_access=true` (Layer 1 ile native artık bu flag'e uyuyor).
+
+Guard çağrı başına **bir kez**, field erişimleri döngü içinde **her iterasyon**
+koşar → guard fazlasıyla amortize edilir. `bounds_hoist_guard` ayrıca
+`isCallClobberingOp`'a eklendi (ir_codegen.zig): guard bir `__lir_chk_ptr_n`
+çağrısı olduğundan SSE dosyasını clobber'lar; bu, codegen'in `fpCacheDropAll`'ı
+ile allocator'ın `vreg_crosses_call`'ını (aynı predicate'i paylaşır) inline
+guard'lar için tutarlı kılar.
+
+### 19.4 Ölçümler (solo, 2-core Xeon 2.60GHz, Zig 0.13, ReleaseFast)
+
+| gate | base (66badda) | Layer 2 (struct-param) | Δ |
+| --- | --- | --- | --- |
+| mem_bisect guard/elision | — | 110 guard / 695 elision | fwd kernel'leri: apply_grads_tele 90/48 · top_fwd_bwd 49/40 · level_run 50/33 · embed_conv 15/16+24/20 · fwd_bwd_acc 96/28 · rev_seq 38/14 |
+| mb binary boyutu | 594.802 B | 488.306 B | −%18 |
+| mb mode 1 fwd_whole | 1,669 ms/iter | 1,496 ms/iter | **1.116x (+%10,4)** |
+| budget-200k (8 MB) | 73,0 / 72,4 s | 67,2 / 67,4 s | **−%7,4**; CKPT `cf62f4d542ba0f17` **bit-bit aynı** |
+| **96 MB bounded (production)** | 384,6 s | **352,7 s** | **−%8,3**; CKPT `1f53dba8c03fb10c` **bit-bit aynı**, RSS 626,0 MB, deep_bad_shards=0 |
+| 8 MB full-mod (production) | n17 3384,8 s · orijinal ref 5113,5 s | **2922,3 s** · RSS ~210 MB plato · EXIT 0 | **−%13,7** (n17'ye göre; §16+§19 birlikte) · orijinal refe göre −%42,8; CKPT `d139119083852e2e` **bit-bit aynı** |
+| suite | 231/0 | **231/0** | native+vm+c, LIR_TEST_JOBS=1, solo — **hiçbir struct param false-trap etmedi** |
+| mem_bisect modları | 1-14 OK (15 önceden bozuk) | **1-14 OK** | mode 15 (linear_forward) baseline'da da SIGILL — önceden var olan harness OOB'u, bu işle ilgisiz |
+
+Kümülatif production (96 MB bounded): v12 396,0 s → §16 383,5 s → **§19 352,7 s**
+(orijinal 405,5 s'e göre **−%13,0**).
+
+### 19.5 Kapsam ve sınırlar (dürüstlük)
+
+- Bu **sound subset**'tir: yalnız struct-**value** param'ler. `ptr_struct`
+  (struct'a pointer), lokal struct alloc'lar (§18.2'de hot path'e değmiyordu),
+  ve raw pointer'lar bilinçli olarak dışarıda — hepsi per-access check'lerini
+  koruyor. §17.5'in 1.55-2x **tavanı** sound değil (tüm check'leri kaldırmayı
+  gerektiriyordu); yakalanan gerçek kazanç 96 MB'da **−%8,3**.
+- `ptr_struct` param'ler (ör. bir struct'a işaret eden ama değer-semantikli
+  olmayan) gelecekte, NULL-olmama kanıtıyla, eklenebilir — ayrı, doğrulanması
+  gereken bir iş.
+
+### 19.6 Tekrar üretim
+
+```
+PATH=/tmp/zigbin:$PATH zig build -Doptimize=ReleaseFast
+./zig-out/bin/lir build ai/noema_v3_upload_trainer.lir -O2 --backend=native -o /tmp/ut_SP
+./zig-out/bin/lir build ai/noema_v3/perf/mem_bisect.lir   -O2 --backend=native -o /tmp/mb_SP
+# guard dökümü: LIR_OPTDBG_PROVEN=1 LIR_OPTDBG_CHECKS=1 ./zig-out/bin/lir build ... 2>&1 | grep -E "PROVENDBG|SGUARD|CHKDBG"
+# suite:        LIR_TEST_JOBS=1 python3 ai/run_tests.py        (231/0)
+# budget-200k:  python3 /tmp/run_ab.py /tmp/ut_SP /tmp/abSP /tmp/p8full/corpus8.tr.txt 200000
+# 96 MB:        python3 ai/noema_v3/perf/run96.py /tmp/ut_SP /tmp/r96SP
+# full-mod:     python3 /tmp/run_full_mon.py /tmp/ut_SP /tmp/fullSP /tmp/p8full/corpus8.tr.txt
+# corpus:       python3 ai/noema_v3/build_pretrain_corpus_at_scale.py --pool-file \
+#                 ai/noema_v3/pretrain_pool_snapshot.txt --out <yol> --target-bytes 8000000|96000000
+```
